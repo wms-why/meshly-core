@@ -1,0 +1,47 @@
+# meshly-core client example: first-class SSH forwarding.
+#
+# `[[ssh]]` publishes this host's sshd to the group; `[[ssh_forward]]`
+# subscribes to a peer's SSH service and forwards it to a local port.
+# Both are wire-compatible with the generic `[[expose]]` / `[[consume]]`
+# sections — the `ssh` table is what lets the GUI and the startup log
+# treat the service as SSH (and what unlocks the ephemeral-port bind).
+#
+# Replace `server_node_id` with the value printed by `meshly-core-client id`
+# on the server host. Each client MUST use a distinct identity_path.
+
+server_node_id = "REPLACE_ME_WITH_SERVER_NODE_ID_FROM_meshly-core-client-id"
+group_token = "long-random-string-shared-with-clients"
+
+[common]
+identity_path = "./keys/ssh-client.key"
+
+[common.logging]
+level = "info"
+
+# Provider side: publish the local sshd as service "home".
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "ssh-secret"
+# Optional login hint. Purely informational: the client logs the
+# command to run, it is never used for authentication.
+user = "ubuntu"
+# Optional QUIC keep-alive override. Omit to keep iroh's default (5s),
+# or set 0 to disable keep-alive while debugging an over-eager reaper.
+# keepalive_secs = 15
+
+# Consumer side: forward a peer's SSH service to a local port.
+# Port 0 asks the OS for any free port, so several SSH forwards can
+# coexist without hand-picking ports. The resolved address is logged at
+# startup and reported under `runtime.consumers.<name>.local_addr` by
+# `meshly-core-client --status`.
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "office-ssh-secret"
+user = "root"
+
+[reconnect]
+initial_backoff_ms = 50
+max_backoff_ms = 5000
+prefer_direct = true

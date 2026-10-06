@@ -45,8 +45,11 @@ meshly-core/
 │   │   └── src/
 │   │       ├── main.rs         # CLI (`run` + `id` subcommands) + dual expose/consume setup
 │   │       ├── expose.rs       # register + ProtocolHandler per service + ControlResponseHandler
-│   │       └── consume.rs      # subscribe + local TCP listener + dial-with-fallback
-└── examples/                   # sample TOML configs (server, client-A, client-B, etc.)
+│   │       ├── handshake.rs    # shared data-plane HMAC handshake (server half)
+│   │       ├── ssh.rs          # [[ssh]] SshHandler + ssh connect-hint rendering
+│   │       ├── consume.rs      # subscribe + local TCP listener + dial-with-fallback
+│   │       └── static_http.rs  # [[static]] HTTP/1.1 file server
+└── examples/                   # sample TOML configs (server, client-A, client-B, client-ssh, …)
 ```
 
 ## Build and test
@@ -124,6 +127,41 @@ Each `[[expose]]` gets one `Router::accept(meshly-core/<name>, handler)`.
 Each `[[consume]]` lazily dials one connection to the provider
 on that ALPN. Reconnect logic in `client::consume::acquire_or_dial`.
 
+### Service kinds and the shared name namespace
+Five client-side tables declare services. They differ only in *what
+they mean to humans and UIs* — the wire protocol is identical for all
+of them (ALPN `meshly-core/<name>`, HMAC handshake, raw byte bridge):
+
+| Table          | Side     | Handler / path                          |
+| -------------- | -------- | --------------------------------------- |
+| `[[expose]]`   | provider | `expose::ExposeHandler`                 |
+| `[[static]]`   | provider | `static_http::StaticHandler` (HTTP/1.1) |
+| `[[ssh]]`      | provider | `ssh::SshHandler`                       |
+| `[[consume]]`  | consumer | `consume::ConsumeState` (kind `"tcp"`)  |
+| `[[ssh_forward]]` | consumer | `consume::ConsumeState` (kind `"ssh"`) |
+
+Consequences to keep in mind:
+
+- **All five share one name namespace.** Two tables may not declare the
+  same name: both would register the same ALPN, and a `[[consume]]`
+  naming a service this client also publishes would resolve
+  ambiguously. `validate_client` enforces this in one pass.
+- **`kind` is never sent on the wire.** `expose::register_with_server`
+  takes a flat `&[String]` of names; the control plane has no notion of
+  kind. Kind is local metadata, surfaced in `--status` under
+  `runtime.consumers.<name>.kind`.
+- The consumer side is deliberately kind-agnostic: an `[[ssh_forward]]`
+  entry and a `[[consume]]` entry build the *same* `ConsumeState`. Don't
+  fork the dial/bridge path for SSH — that would duplicate the relay
+  fallback and the provider-cache invalidation.
+- `[[ssh_forward]].local_bind` may use port `0` (ephemeral). The
+  resolved address is written to `runtime.consumers.<name>.local_addr`
+  because the config itself names no port.
+- The server-side HMAC handshake lives in `client::handshake`.
+  `expose.rs` and `static_http.rs` still inline their own copies;
+  `ssh.rs` uses the helper. If you touch the handshake, prefer
+  migrating the other two.
+
 ## Iroh 1.0 API notes (notable quirks)
 
 - `Endpoint::builder(presets::N0).secret_key(k).bind().await?` —
@@ -152,8 +190,9 @@ on that ALPN. Reconnect logic in `client::consume::acquire_or_dial`.
 
 - The TOML schema lives in `common::config::RootConfig`. Top-level
   client fields (`server_node_id`, `group_token`, `[[expose]]`,
-  `[[consume]]`) sit **outside** `[common]`. `[common.identity_path]`
-  and `[common.logging]` are nested.
+  `[[static]]`, `[[ssh]]`, `[[consume]]`, `[[ssh_forward]]`) sit
+  **outside** `[common]`. `[common.identity_path]` and
+  `[common.logging]` are nested.
 - TOML table scope: any key after `[common.logging]` belongs to
   `common.logging` until another table header. Always put the
   top-level keys **before** `[common.*]`, or use an explicit
@@ -161,6 +200,12 @@ on that ALPN. Reconnect logic in `client::consume::acquire_or_dial`.
 - `service_name` must satisfy `validate_service_name` in `common::alpn`
   (lowercase, digits, hyphens; 1..=32 chars; no leading/trailing
   hyphen; no `--`; not reserved).
+- `keepalive_secs` is `Option<u64>` where absent **and** `0` both mean
+  "no override, keep iroh's default". There is no "disabled" spelling:
+  iroh 1.0's `keep_alive_interval(Duration)` always stores `Some(..)`,
+  and quinn reads `Some(ZERO)` as a zero-second interval — a busy loop.
+  `transport_config_for` filters `0` out for exactly this reason; keep
+  that guard if you touch it.
 
 ## Known issues (Windows + iroh 1.0.0 + public DERP)
 
