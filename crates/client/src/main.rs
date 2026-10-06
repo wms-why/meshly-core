@@ -2,6 +2,8 @@
 
 mod consume;
 mod expose;
+mod handshake;
+mod ssh;
 mod status;
 mod static_http;
 
@@ -209,6 +211,22 @@ async fn run_client(cli: RunArgs) -> Result<()> {
             "static handler registered"
         );
     }
+    for s in &cfg.ssh {
+        let spec = Arc::new(ssh::SshSpec {
+            name: s.name.clone(),
+            local_addr: s.local_addr,
+            shared_secret: s.shared_secret.as_bytes().to_vec(),
+            user: s.user.clone(),
+        });
+        let alpn = meshly_core_common::alpn::alpn_for_service(&s.name)?;
+        router_builder = router_builder.accept(alpn, ssh::SshHandler { spec });
+        info!(
+            service = %s.name,
+            local_addr = %s.local_addr,
+            user = s.user.as_deref().unwrap_or("-"),
+            "ssh handler registered"
+        );
+    }
     let _router = router_builder.spawn();
 
     info!(
@@ -216,7 +234,9 @@ async fn run_client(cli: RunArgs) -> Result<()> {
         server = %server_node_id.fmt_short(),
         exposes = cfg.expose.len(),
         static_services = cfg.static_services.len(),
+        ssh = cfg.ssh.len(),
         consumes = cfg.consume.len(),
+        ssh_forwards = cfg.ssh_forward.len(),
         "meshly-core-client ready"
     );
     eprintln!("meshly-core-client node id: {}", node_id);
@@ -227,29 +247,21 @@ async fn run_client(cli: RunArgs) -> Result<()> {
     // kept alive for the lifetime of the process.
     let client_info = format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION"));
     let group_token = cfg.group_token.clone().unwrap_or_default();
-    let expose_specs: Vec<_> = cfg
+    // Every published service, from every provider table, in a stable
+    // order. The control plane registers names only — the kind is local
+    // metadata, so `[[ssh]]` registers exactly like `[[expose]]`.
+    let service_names: Vec<String> = cfg
         .expose
         .iter()
-        .map(|e| expose::ExposeSpec {
-            name: e.name.clone(),
-            local_addr: e.local_addr,
-            shared_secret: e.shared_secret.as_bytes().to_vec(),
-        })
-        .collect();
-    let static_specs: Vec<_> = cfg
-        .static_services
-        .iter()
-        .map(|s| static_http::StaticSpec {
-            name: s.name.clone(),
-            root_dir: s.root_dir.clone(),
-            allow_directory_listing: s.allow_directory_listing,
-            shared_secret: s.shared_secret.as_bytes().to_vec(),
-        })
+        .map(|e| e.name.clone())
+        .chain(cfg.static_services.iter().map(|s| s.name.clone()))
+        .chain(cfg.ssh.iter().map(|s| s.name.clone()))
         .collect();
 
     {
         let endpoint = endpoint.clone();
         let status = status.clone();
+        let service_names = service_names.clone();
         tokio::spawn(async move {
             loop {
                 status
@@ -260,8 +272,7 @@ async fn run_client(cli: RunArgs) -> Result<()> {
                     server_node_id,
                     &group_token,
                     &client_info,
-                    &expose_specs,
-                    &static_specs,
+                    &service_names,
                 )
                 .await
                 {
@@ -356,11 +367,46 @@ async fn run_client(cli: RunArgs) -> Result<()> {
             cached_provider: tokio::sync::Mutex::new(None),
             reconnect,
             status: status.clone(),
+            keepalive_secs: None,
+            kind: "tcp",
+            ssh_user: None,
         });
+        status.describe_consumer(&c.name, "tcp").await;
         let state2 = state.clone();
         tokio::spawn(async move {
             if let Err(e) = consume::run(state2).await {
                 warn!(service = %state.spec.name, err = %e, "consumer task ended");
+            }
+        });
+    }
+
+    // `[[ssh_forward]]` entries run the same consume machinery; the
+    // differences are the keep-alive override, the `"ssh"` kind that
+    // makes the startup log print a connect hint, and the fact that
+    // `local_bind` may name an ephemeral port.
+    for s in &cfg.ssh_forward {
+        let state = Arc::new(consume::ConsumeState {
+            spec: consume::ConsumeSpec {
+                name: s.name.clone(),
+                local_bind: s.local_bind,
+                shared_secret: s.shared_secret.as_bytes().to_vec(),
+            },
+            server_node_id,
+            group_token: cfg.group_token.clone().unwrap_or_default(),
+            endpoint: endpoint.clone(),
+            cached_provider: tokio::sync::Mutex::new(None),
+            reconnect,
+            status: status.clone(),
+            keepalive_secs: s.keepalive_secs,
+            kind: "ssh",
+            ssh_user: s.user.clone(),
+        });
+        status.describe_consumer(&s.name, "ssh").await;
+        let name = s.name.clone();
+        let state2 = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = consume::run(state2).await {
+                warn!(service = %name, err = %e, "ssh forward task ended");
             }
         });
     }
@@ -441,9 +487,24 @@ async fn print_status(cfg: &RootConfig, node_id: &str, status: &status::RuntimeS
             "root_dir": s.root_dir.display().to_string(),
             "allow_directory_listing": s.allow_directory_listing,
         })).collect::<Vec<_>>(),
+        "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
+            "name": s.name,
+            "local_addr": s.local_addr.to_string(),
+            "user": s.user,
+            "keepalive_secs": s.keepalive_secs,
+        })).collect::<Vec<_>>(),
         "consume": cfg.consume.iter().map(|c| serde_json::json!({
             "name": c.name,
             "local_bind": c.local_bind.to_string(),
+        })).collect::<Vec<_>>(),
+        // `local_bind` is what was *requested*; the port actually bound
+        // (which matters when it was 0) lives under
+        // `runtime.consumers.<name>.local_addr`.
+        "ssh_forward": cfg.ssh_forward.iter().map(|s| serde_json::json!({
+            "name": s.name,
+            "local_bind": s.local_bind.to_string(),
+            "user": s.user,
+            "keepalive_secs": s.keepalive_secs,
         })).collect::<Vec<_>>(),
         "runtime": snapshot,
     });

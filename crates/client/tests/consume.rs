@@ -19,6 +19,10 @@ mod common;
 // construct a ConsumeState and call dial_direct / dial_relay / dial_stream.
 #[path = "../src/status.rs"]
 mod status;
+#[path = "../src/handshake.rs"]
+mod handshake;
+#[path = "../src/ssh.rs"]
+mod ssh;
 #[path = "../src/static_http.rs"]
 mod static_http;
 #[path = "../src/expose.rs"]
@@ -160,6 +164,11 @@ async fn make_consume_state(
             prefer_direct: true,
         },
         status,
+        // Plain TCP consumer: no per-service keep-alive override and
+        // no SSH semantics. `[[ssh_forward]]` sets these instead.
+        keepalive_secs: None,
+        kind: "tcp",
+        ssh_user: None,
     });
     state
 }

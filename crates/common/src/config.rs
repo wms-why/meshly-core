@@ -56,9 +56,15 @@ pub struct RootConfig {
     /// Client-only: HTTP static file services to publish.
     #[serde(default, rename = "static", skip_serializing_if = "Vec::is_empty")]
     pub static_services: Vec<StaticConfig>,
+    /// Client-only: SSH services to publish.
+    #[serde(default, rename = "ssh", skip_serializing_if = "Vec::is_empty")]
+    pub ssh: Vec<SshExposeConfig>,
     /// Client-only: services to consume from peers in the group.
     #[serde(default, rename = "consume", skip_serializing_if = "Vec::is_empty")]
     pub consume: Vec<ConsumeConfig>,
+    /// Client-only: SSH services to consume from peers in the group.
+    #[serde(default, rename = "ssh_forward", skip_serializing_if = "Vec::is_empty")]
+    pub ssh_forward: Vec<SshForwardConfig>,
     /// Client-only: reconnect tuning.
     #[serde(default)]
     pub reconnect: ReconnectConfig,
@@ -255,6 +261,89 @@ pub struct ConsumeConfig {
     pub shared_secret: String,
 }
 
+/// Client-side: an SSH service to publish to the group (`[[ssh]]`).
+///
+/// An `[[ssh]]` entry is a first-class alternative to the generic
+/// `[[expose]]` TCP entry. The wire behaviour is the same byte pipe
+/// (ALPN `meshly-core/<name>`, HMAC handshake, then a raw bridge to the
+/// local `sshd`), but declaring it as SSH buys the operator:
+///
+/// - **a name that cannot collide with the reserved service names**, and
+///   a service that the GUI / web frontends can render as SSH rather
+///   than as anonymous TCP,
+/// - **an explicit keep-alive knob** for long-lived, mostly-idle
+///   interactive sessions that otherwise get reaped by aggressive NAT
+///   or corporate firewalls,
+/// - **a login hint** (`user`) that the client surfaces in its startup
+///   log and in `--status` so a human (or a UI "connect" button) knows
+///   what to run without re-deriving the service name.
+///
+/// Everything a `[[ssh]]` entry publishes is reachable by a peer using
+/// the ordinary `[[consume]]` section too — the kind is advisory
+/// metadata for humans and UIs, not a different protocol.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshExposeConfig {
+    /// Service name (must satisfy `[a-z0-9-]{1,32}`).
+    pub name: String,
+    /// Local `sshd` address to bridge to (e.g. `127.0.0.1:22`).
+    pub local_addr: SocketAddr,
+    /// Shared secret that consumers must present to access this service.
+    pub shared_secret: String,
+    /// QUIC keep-alive interval for this service's tunnels, in seconds.
+    ///
+    /// `None` (the default) and `0` both mean "no override, keep iroh's
+    /// own default", which is already an aggressive 5s. A positive
+    /// value replaces it.
+    ///
+    /// There is deliberately no "disable keep-alive" spelling: iroh 1.0
+    /// exposes `keep_alive_interval(Duration)`, which always stores
+    /// `Some(..)`, and quinn reads `Some(ZERO)` as "send a keep-alive
+    /// every zero seconds" — a busy loop. So `0` means "unset" rather
+    /// than doing something actively harmful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
+    /// Optional login hint (e.g. `"ubuntu"`), surfaced in logs and
+    /// `--status` so the operator sees the command to run. Never used
+    /// for authentication — `sshd` still does that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+/// Client-side: an SSH service to forward from a local port
+/// (`[[ssh_forward]]`).
+///
+/// The consumer-side counterpart of `[[ssh]]`. It runs the same
+/// subscribe → dial (direct, with relay fallback) → bridge machinery as
+/// `[[consume]]`, and adds the two things an SSH tunnel actually needs:
+///
+/// - **`local_bind` may use port 0.** The OS then picks a free port,
+///   which removes the port-collision dance when you forward several
+///   hosts. The resolved port is reported in the startup log and in
+///   `--status` (`runtime.consumers.<name>.local_addr`).
+/// - **an explicit keep-alive knob**, matching `[[ssh]]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshForwardConfig {
+    /// Service name (must match a peer's `[[ssh]]` / `[[expose]]` name).
+    pub name: String,
+    /// Local address to bind for the forwarding listener. Port `0`
+    /// requests an ephemeral port from the OS.
+    pub local_bind: SocketAddr,
+    /// Shared secret matching the provider's `shared_secret`.
+    pub shared_secret: String,
+    /// QUIC keep-alive interval for this service's tunnels, in seconds.
+    ///
+    /// Same semantics as [`SshExposeConfig::keepalive_secs`]: absent or
+    /// `0` keeps iroh's default, a positive value overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
+    /// Optional login hint (e.g. `"ubuntu"`), surfaced in logs and
+    /// `--status` so the operator sees the command to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
 /// Client-side: reconnect tuning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -275,6 +364,51 @@ impl Default for ReconnectConfig {
             prefer_direct: true,
         }
     }
+}
+
+/// Shared validation for the `[[ssh]]` and `[[ssh_forward]]` tables.
+///
+/// Both tables carry the same four SSH-specific fields (`name`,
+/// `shared_secret`, `keepalive_secs`, `user`) alongside their
+/// address, so the rules live here once. Returns a human-readable
+/// message on failure; the caller wraps it in `ConfigError::Validate`.
+fn validate_ssh_entry(
+    table: &str,
+    name: &str,
+    shared_secret: &str,
+    keepalive_secs: Option<u64>,
+    user: Option<&str>,
+) -> Result<(), String> {
+    validate_service_name(name).map_err(|err| format!("{table} {name:?}: {err}"))?;
+    if shared_secret.is_empty() {
+        return Err(format!("{table} {name:?}: shared_secret is empty"));
+    }
+    // Pre-compute the ALPN to fail fast on bad names.
+    alpn_for_service(name).map_err(|err| format!("{table} {name:?}: {err}"))?;
+    // `Some(0)` means "keep-alive disabled", which is legal but almost
+    // always a mistake for a long-lived SSH session. Anything past an
+    // hour costs far more traffic than it saves.
+    if let Some(secs) = keepalive_secs
+        && secs > 3600
+    {
+        return Err(format!(
+            "{table} {name:?}: keepalive_secs = {secs} exceeds the 3600s maximum"
+        ));
+    }
+    // `user` is only a display hint, but it is pasted into a shell
+    // command in the startup log, so refuse anything that would make
+    // that command ambiguous.
+    if let Some(u) = user {
+        if u.is_empty() {
+            return Err(format!("{table} {name:?}: user is present but empty"));
+        }
+        if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "{table} {name:?}: user {u:?} must not contain whitespace or control characters"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Configuration errors.
@@ -311,8 +445,12 @@ impl RootConfig {
 
         // Detect role: server if any `[[group]]` is defined, else client.
         let has_server_fields = !self.groups.is_empty();
-        let has_client_fields =
-            self.server_node_id.is_some() || !self.expose.is_empty() || !self.consume.is_empty();
+        let has_client_fields = self.server_node_id.is_some()
+            || !self.expose.is_empty()
+            || !self.static_services.is_empty()
+            || !self.ssh.is_empty()
+            || !self.consume.is_empty()
+            || !self.ssh_forward.is_empty();
 
         if has_server_fields && has_client_fields {
             return Err(v(
@@ -413,56 +551,34 @@ impl RootConfig {
             return Err(v("group_token is empty".into()));
         }
 
-        // Reject same name in both expose and consume (semantic ambiguity).
-        let exp_names: std::collections::HashSet<_> =
-            self.expose.iter().map(|e| e.name.as_str()).collect();
-        let static_names: std::collections::HashSet<_> = self
-            .static_services
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
-        // Reject duplicate names within the same table (would silently
-        // shadow earlier entries at runtime — define explicitly instead).
-        let mut seen_expose = std::collections::HashSet::new();
+        // Every client-side table publishes into the same ALPN namespace
+        // (`meshly-core/<name>`), so a name may be declared at most once
+        // across ALL of `[[expose]]`, `[[static]]`, `[[ssh]]`,
+        // `[[consume]]` and `[[ssh_forward]]`. Two handlers on one ALPN
+        // would race, and a `[[consume]]` naming a service that this
+        // client also publishes would resolve ambiguously.
+        let mut declared: Vec<(&str, &str)> = Vec::new();
         for e in &self.expose {
-            if !seen_expose.insert(e.name.as_str()) {
-                return Err(v(format!(
-                    "duplicate service name {:?} in [[expose]]",
-                    e.name
-                )));
-            }
+            declared.push(("expose", e.name.as_str()));
         }
-        let mut seen_consume = std::collections::HashSet::new();
-        for c in &self.consume {
-            if !seen_consume.insert(c.name.as_str()) {
-                return Err(v(format!(
-                    "duplicate service name {:?} in [[consume]]",
-                    c.name
-                )));
-            }
-        }
-        let mut seen_static = std::collections::HashSet::new();
         for s in &self.static_services {
-            if !seen_static.insert(s.name.as_str()) {
-                return Err(v(format!(
-                    "duplicate service name {:?} in [[static]]",
-                    s.name
-                )));
-            }
+            declared.push(("static", s.name.as_str()));
+        }
+        for s in &self.ssh {
+            declared.push(("ssh", s.name.as_str()));
         }
         for c in &self.consume {
-            if exp_names.contains(c.name.as_str()) || static_names.contains(c.name.as_str()) {
-                return Err(v(format!(
-                    "service {:?} appears in both [[expose]] or [[static]] and [[consume]]",
-                    c.name
-                )));
-            }
+            declared.push(("consume", c.name.as_str()));
         }
-        for e in &self.expose {
-            if static_names.contains(e.name.as_str()) {
+        for s in &self.ssh_forward {
+            declared.push(("ssh_forward", s.name.as_str()));
+        }
+
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (table, name) in declared {
+            if let Some(prev) = seen.insert(name, table) {
                 return Err(v(format!(
-                    "service {:?} appears in both [[expose]] and [[static]]",
-                    e.name
+                    "duplicate service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
                 )));
             }
         }
@@ -506,6 +622,20 @@ impl RootConfig {
                 return Err(v(format!("consume {:?}: shared_secret is empty", c.name)));
             }
             alpn_for_service(&c.name).map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+        }
+        for s in &self.ssh {
+            validate_ssh_entry("ssh", &s.name, &s.shared_secret, s.keepalive_secs, s.user.as_deref())
+                .map_err(v)?;
+        }
+        for s in &self.ssh_forward {
+            validate_ssh_entry(
+                "ssh_forward",
+                &s.name,
+                &s.shared_secret,
+                s.keepalive_secs,
+                s.user.as_deref(),
+            )
+            .map_err(v)?;
         }
 
         Ok(())
@@ -1276,5 +1406,275 @@ group_token = "b"
             }
             other => panic!("expected validate error, got {other:?}"),
         }
+    }
+
+    // -- [[ssh]] / [[ssh_forward]] ---------------------------------------
+
+    const GOOD_SSH: &str = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "o"
+user = "ubuntu"
+keepalive_secs = 15
+"#;
+
+    #[test]
+    fn parses_valid_ssh_entries() {
+        let cfg = RootConfig::load_from_str(GOOD_SSH).unwrap();
+        assert!(!cfg.is_server());
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh[0].name, "home");
+        assert_eq!(cfg.ssh[0].local_addr, "127.0.0.1:22".parse().unwrap());
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        assert_eq!(cfg.ssh_forward[0].name, "office");
+        assert_eq!(cfg.ssh_forward[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(cfg.ssh_forward[0].keepalive_secs, Some(15));
+    }
+
+    #[test]
+    fn ssh_optional_fields_default_to_none() {
+        // `keepalive_secs` and `user` are opt-in: absent means "use
+        // iroh's keep-alive" and "no login hint", respectively.
+        let cfg = RootConfig::load_from_str(GOOD_SSH).unwrap();
+        assert_eq!(cfg.ssh[0].keepalive_secs, None);
+        assert_eq!(cfg.ssh[0].user, None);
+    }
+
+    #[test]
+    fn ssh_forward_allows_ephemeral_port() {
+        // Port 0 is the whole point of `[[ssh_forward]]`: let the OS
+        // pick so several SSH forwards can coexist.
+        let cfg = RootConfig::load_from_str(GOOD_SSH).unwrap();
+        assert_eq!(cfg.ssh_forward[0].local_bind.port(), 0);
+    }
+
+    #[test]
+    fn ssh_only_config_is_still_a_client_config() {
+        // Role detection must see `[[ssh]]` / `[[ssh_forward]]`, or a
+        // client that forwards nothing but SSH would be misclassified.
+        let cfg = RootConfig::load_from_str(GOOD_SSH).unwrap();
+        assert!(!cfg.is_server());
+        assert!(cfg.expose.is_empty() && cfg.consume.is_empty());
+    }
+
+    #[test]
+    fn ssh_in_a_server_config_is_rejected_as_mixed_role() {
+        let bad = r#"
+[[group]]
+name = "homelab"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("mixes"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_ssh_name() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:2222"
+shared_secret = "b"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("home"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_name_colliding_with_expose() {
+        // Both publish ALPN `meshly-core/home`; two handlers on one
+        // ALPN would race.
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "home"
+local_addr = "127.0.0.1:8080"
+shared_secret = "a"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "b"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("expose") && s.contains("ssh"), "msg: {s}")
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_forward_name_colliding_with_consume() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[consume]]
+name = "home"
+local_bind = "127.0.0.1:2222"
+shared_secret = "a"
+
+[[ssh_forward]]
+name = "home"
+local_bind = "127.0.0.1:0"
+shared_secret = "b"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("consume") && s.contains("ssh_forward"), "msg: {s}")
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_with_empty_shared_secret() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = ""
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("shared_secret"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_with_invalid_service_name() {
+        for name in ["Home", "home_1", "-home", "control"] {
+            let bad = format!(
+                r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "{name}"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#
+            );
+            let err = RootConfig::load_from_str(&bad).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => assert!(s.contains("ssh"), "name {name:?}: {s}"),
+                other => panic!("expected validate error for {name:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_user_containing_whitespace() {
+        // `user` is pasted into a shell command in the startup log, so
+        // anything that would make that command ambiguous is refused.
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+user = "ubuntu; rm -rf /"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("whitespace"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_keepalive_above_maximum() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+keepalive_secs = 86400
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("keepalive_secs"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ssh_keepalive_zero_is_accepted_as_unset() {
+        // `keepalive_secs = 0` means "no override", not "disable" — iroh
+        // 1.0 has no API to disable keep-alive, and quinn reads
+        // `Some(ZERO)` as a zero-second (busy-loop) interval. So 0 must
+        // parse and round-trip, and must NOT be treated as a disable.
+        let cfg_str = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+keepalive_secs = 0
+"#;
+        let cfg = RootConfig::load_from_str(cfg_str).unwrap();
+        assert_eq!(cfg.ssh_forward[0].keepalive_secs, Some(0));
+    }
+
+    #[test]
+    fn roundtrip_example_ssh_toml() {
+        let cfg = load_example("client-ssh.toml").expect("client-ssh.toml must parse");
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        let s = toml::to_string(&cfg).unwrap();
+        let back: RootConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.ssh[0].name, cfg.ssh[0].name);
+        assert_eq!(back.ssh[0].local_addr, cfg.ssh[0].local_addr);
+        assert_eq!(back.ssh[0].user, cfg.ssh[0].user);
+        assert_eq!(back.ssh_forward[0].name, cfg.ssh_forward[0].name);
+        assert_eq!(back.ssh_forward[0].local_bind, cfg.ssh_forward[0].local_bind);
+        // The optional fields survive a serialize/parse cycle only when
+        // they carry a value, so assert the round-trip of both states.
+        assert_eq!(back.ssh_forward[0].keepalive_secs, cfg.ssh_forward[0].keepalive_secs);
+        assert!(!back.is_server());
     }
 }

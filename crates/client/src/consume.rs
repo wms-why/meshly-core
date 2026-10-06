@@ -49,6 +49,63 @@ pub struct ConsumeState {
     pub cached_provider: Mutex<Option<EndpointId>>,
     pub reconnect: ReconnectConfig,
     pub status: Arc<RuntimeStatus>,
+    /// Per-service QUIC keep-alive override, in seconds.
+    ///
+    /// `None` or `Some(0)` (what a plain `[[consume]]` gets) keep
+    /// iroh's default transport config. `[[ssh_forward]]` uses a
+    /// positive value because an SSH session is long-lived and mostly
+    /// idle — exactly the shape that NAT and firewalls reap.
+    pub keepalive_secs: Option<u64>,
+    /// Service kind, for status and UX: `"tcp"` or `"ssh"`.
+    pub kind: &'static str,
+    /// SSH login hint from `[[ssh_forward]] user = "…"`.
+    ///
+    /// Only meaningful when `kind == "ssh"`; it is display-only and
+    /// never participates in authentication.
+    pub ssh_user: Option<String>,
+}
+
+/// Build the connect options for a direct dial with a custom transport.
+fn connect_opts(cfg: iroh::endpoint::QuicTransportConfig) -> iroh::endpoint::ConnectOptions {
+    iroh::endpoint::ConnectOptions::new().with_transport_config(cfg)
+}
+
+/// The `ssh …` command a human should run against this forwarder, or
+/// `None` for a non-SSH consumer.
+///
+/// Only meaningful once the listener has bound, because an ephemeral
+/// bind's port is not known before that. The rendering itself lives in
+/// [`crate::ssh`] so the provider and consumer sides cannot drift.
+fn connect_hint(kind: &str, ssh_user: Option<&str>, local_addr: SocketAddr) -> Option<String> {
+    if kind != "ssh" {
+        return None;
+    }
+    Some(crate::ssh::render_connect_hint(ssh_user, local_addr))
+}
+
+/// Build the QUIC transport config for a direct dial, honouring the
+/// per-service keep-alive override.
+///
+/// Returns `None` when the service did not ask for an override, in
+/// which case the caller should dial with the endpoint's default config
+/// rather than constructing a fresh one (a hand-rolled config would
+/// silently drop every other iroh default).
+///
+/// `Some(0)` — and an absent value — mean "no override, keep iroh's
+/// default". It is tempting to read `0` as "disable keep-alive", and
+/// that is how the config used to document it, but iroh 1.0 does not
+/// expose a way to do it: `QuicTransportConfigBuilder::keep_alive_interval`
+/// takes a bare `Duration` and always stores `Some(..)`, and quinn
+/// interprets `Some(ZERO)` as "send a keep-alive every zero seconds" —
+/// a busy loop that would pin a CPU and flood the peer. So `0` is
+/// treated as "unset" rather than doing something actively harmful.
+fn transport_config_for(keepalive_secs: Option<u64>) -> Option<iroh::endpoint::QuicTransportConfig> {
+    let secs = keepalive_secs.filter(|&s| s > 0)?;
+    let d = Duration::from_secs(secs);
+    let mut b = iroh::endpoint::QuicTransportConfig::builder();
+    b = b.keep_alive_interval(d);
+    b = b.default_path_keep_alive_interval(d);
+    Some(b.build())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,12 +190,29 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         .await
         .with_context(|| format!("bind local {}", state.spec.local_bind))?;
     let local_addr = listener.local_addr()?;
+    // Record the kind and the address the listener actually bound. The
+    // config may have asked for an ephemeral port (`:0`), in which case
+    // this is the only place the real port is ever known.
+    //
+    // `main.rs` pre-describes the kind so a `--status` dump can report
+    // it even before the bind lands; repeating it here keeps the state
+    // self-consistent for any caller that builds a `ConsumeState`
+    // directly.
+    state.status.describe_consumer(&state.spec.name, state.kind).await;
+    state
+        .status
+        .set_consumer_local_addr(&state.spec.name, &local_addr.to_string())
+        .await;
     info!(
         service = %state.spec.name,
+        requested = %state.spec.local_bind,
         local = %local_addr,
         provider = %state.server_node_id.fmt_short(),
         "consumer service ready"
     );
+    if let Some(hint) = connect_hint(state.kind, state.ssh_user.as_deref(), local_addr) {
+        info!(service = %state.spec.name, "connect with: {hint}");
+    }
 
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -259,11 +333,24 @@ pub async fn dial_direct(
     let shared_secret = state.spec.shared_secret.clone();
     let alpn = alpn_for_service(&service_name)?;
 
-    let conn = state
-        .endpoint
-        .connect(EndpointAddr::new(provider_id), &alpn)
-        .await
-        .context("connect to provider")?;
+    // `connect_with_opts` returns a `Connecting` (a future that can also
+    // be upgraded to 0-RTT); the second `.await` is what yields the
+    // `Connection`. Both stages report the same context, since from the
+    // caller's point of view it is one operation.
+    let conn = match transport_config_for(state.keepalive_secs) {
+        Some(cfg) => state
+            .endpoint
+            .connect_with_opts(EndpointAddr::new(provider_id), &alpn, connect_opts(cfg))
+            .await
+            .context("connect to provider")?
+            .await
+            .context("connect to provider")?,
+        None => state
+            .endpoint
+            .connect(EndpointAddr::new(provider_id), &alpn)
+            .await
+            .context("connect to provider")?,
+    };
     // Run the HMAC handshake on the same bi-stream we will bridge, so
     // we do not need a second stream and do not leak an unauthenticated
     // one into the provider's handler.
@@ -480,5 +567,39 @@ mod tests {
         let e = anyhow::anyhow!("connect to provider")
             .context("provider rejected proof: code=1 reason=bad");
         assert!(is_auth_error(&e));
+    }
+
+    // -- SSH forward helpers ----------------------------------------------
+
+    /// A plain `[[consume]]` entry must not advertise an `ssh` command:
+    /// it may be forwarding a database, not a login shell.
+    #[test]
+    fn connect_hint_is_none_for_plain_tcp_consumers() {
+        assert!(connect_hint("tcp", None, "127.0.0.1:3306".parse().unwrap()).is_none());
+    }
+
+    /// An SSH forward always gets a hint, with or without a login user.
+    #[test]
+    fn connect_hint_is_present_for_ssh_forwards() {
+        let addr: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+        assert_eq!(
+            connect_hint("ssh", Some("ubuntu"), addr).as_deref(),
+            Some("ssh -p 2222 ubuntu@127.0.0.1")
+        );
+        assert_eq!(
+            connect_hint("ssh", None, addr).as_deref(),
+            Some("ssh -p 2222 127.0.0.1")
+        );
+    }
+
+    /// `Some(0)` is accepted by the config and means "no override" —
+    /// it must NOT become a transport config, because quinn reads
+    /// `Some(ZERO)` as "keep-alive every zero seconds" (a busy loop),
+    /// and iroh 1.0 has no API to disable keep-alive outright.
+    #[test]
+    fn transport_config_treats_zero_as_no_override() {
+        assert!(transport_config_for(None).is_none());
+        assert!(transport_config_for(Some(0)).is_none());
+        assert!(transport_config_for(Some(15)).is_some());
     }
 }

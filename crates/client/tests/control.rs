@@ -11,6 +11,10 @@ mod common;
 // `subscribe` and `register_with_server` from the test binary.
 #[path = "../src/status.rs"]
 mod status;
+#[path = "../src/handshake.rs"]
+mod handshake;
+#[path = "../src/ssh.rs"]
+mod ssh;
 #[path = "../src/static_http.rs"]
 mod static_http;
 #[path = "../src/expose.rs"]
@@ -32,7 +36,7 @@ use meshly_core_common::protocol::{
 };
 
 use crate::consume::subscribe;
-use crate::expose::{register_with_server, ExposeSpec};
+use crate::expose::register_with_server;
 
 const TEST_GROUP_TOKEN: &str = "test-token";
 
@@ -336,20 +340,10 @@ async fn register_with_server_registers_multiple_services_in_order() {
 
     let (client_ep, _key) = make_client(lookup).await;
 
-    // Pick arbitrary localhost-ish ports; the values don't matter
-    // because the fake server never dials back.
-    let services = vec![
-        ExposeSpec {
-            name: "ssh".into(),
-            local_addr: "127.0.0.1:0".parse().unwrap(),
-            shared_secret: b"ssh-secret".to_vec(),
-        },
-        ExposeSpec {
-            name: "web".into(),
-            local_addr: "127.0.0.1:0".parse().unwrap(),
-            shared_secret: b"web-secret".to_vec(),
-        },
-    ];
+    // Pick arbitrary names; the values don't matter because the fake
+    // server never dials back. Registration carries names only — the
+    // service kind (expose / static / ssh) is local metadata.
+    let services = vec!["ssh".to_string(), "web".to_string()];
 
     let _conn = register_with_server(
         &client_ep,
@@ -357,7 +351,6 @@ async fn register_with_server_registers_multiple_services_in_order() {
         TEST_GROUP_TOKEN,
         "test/0.1",
         &services,
-        &[],
     )
     .await
     .expect("register_with_server should succeed");
@@ -407,26 +400,14 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
 
     let (client_ep, _key) = make_client(lookup).await;
 
-    let services = vec![
-        ExposeSpec {
-            name: "ssh".into(),
-            local_addr: "127.0.0.1:0".parse().unwrap(),
-            shared_secret: b"ssh-secret".to_vec(),
-        },
-        ExposeSpec {
-            name: "BAD!".into(), // intentionally not a valid service name
-            local_addr: "127.0.0.1:0".parse().unwrap(),
-            shared_secret: b"bad-secret".to_vec(),
-        },
-    ];
-
+    let services = vec!["ssh".to_string(), "BAD!".to_string()]; // "BAD!" is
+                                                              // rejected by the fake server
     let err = register_with_server(
         &client_ep,
         server_id,
         TEST_GROUP_TOKEN,
         "test/0.1",
         &services,
-        &[],
     )
     .await
     .expect_err("register_with_server should fail when one service is rejected");

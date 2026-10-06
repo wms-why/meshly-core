@@ -161,8 +161,14 @@ impl ProtocolHandler for ControlResponseHandler {
 }
 
 /// Open a control connection to the server, send Hello, register all
-/// services. Returns the live `Connection` (for keep-alive) and the
-/// list of (service_name, alpn) tuples to register on the local Router.
+/// services. Returns the live `Connection` (for keep-alive).
+///
+/// `service_names` carries every service this client publishes, from
+/// every table: `[[expose]]`, `[[static]]` and `[[ssh]]`. The control
+/// plane does not distinguish the kinds — a subscriber learns a name
+/// and a provider NodeID either way — so the server only needs the
+/// names. The section a name came from is recorded in the local
+/// `--status` output, not on the wire.
 ///
 /// This function is invoked once on client startup and again on
 /// reconnect.
@@ -171,8 +177,7 @@ pub async fn register_with_server(
     server_node_id: iroh::EndpointId,
     group_token: &str,
     client_info: &str,
-    services: &[ExposeSpec],
-    static_services: &[super::static_http::StaticSpec],
+    service_names: &[String],
 ) -> Result<Connection> {
     let conn = endpoint
         .connect(EndpointAddr::new(server_node_id), b"meshly-core/control")
@@ -200,49 +205,23 @@ pub async fn register_with_server(
     let _ = send.shutdown().await;
     drop(recv);
 
-    // 2. Register each TCP-exposed service on a fresh bi-stream.
-    for svc in services {
+    // 2. Register each service on a fresh bi-stream, in the order given.
+    for name in service_names {
         let (mut s, mut r) = conn.open_bi().await?;
-        Frame::Register(Register { service: svc.name.clone() })
+        Frame::Register(Register { service: name.clone() })
             .write_to(&mut s)
             .await?;
         let resp = Frame::read_from(&mut r).await?;
         match resp {
             Frame::RegisterOk(RegisterOk { service }) => {
-                info!(service = %service, "server registered expose service");
+                info!(service = %service, "server registered service");
             }
             Frame::ControlError { code, reason } => {
-                anyhow::bail!("server rejected register({}): code={code} reason={reason}", svc.name);
+                anyhow::bail!("server rejected register({name}): code={code} reason={reason}");
             }
             other => anyhow::bail!("unexpected frame after register: {other:?}"),
         }
         let _ = s.shutdown().await;
-        drop(r);
-    }
-
-    // 3. Register each static (HTTP) service the same way. The server side
-    //    treats them identically; consumers pick up the name and the kind
-    //    is surfaced to consumers as a regular service row (the `kind`
-    //    field distinguishes HTTP from TCP).
-    for s in static_services {
-        let (mut stream, mut r) = conn.open_bi().await?;
-        Frame::Register(Register { service: s.name.clone() })
-            .write_to(&mut stream)
-            .await?;
-        let resp = Frame::read_from(&mut r).await?;
-        match resp {
-            Frame::RegisterOk(RegisterOk { service }) => {
-                info!(service = %service, "server registered static service");
-            }
-            Frame::ControlError { code, reason } => {
-                anyhow::bail!(
-                    "server rejected register({} static): code={code} reason={reason}",
-                    s.name
-                );
-            }
-            other => anyhow::bail!("unexpected frame after register: {other:?}"),
-        }
-        let _ = stream.shutdown().await;
         drop(r);
     }
 

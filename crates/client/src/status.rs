@@ -44,8 +44,23 @@ pub struct ControlStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConsumerStatus {
     pub state: ConsumerState,
+    /// Service kind as declared in the config: `"tcp"` for a plain
+    /// `[[consume]]` entry, `"ssh"` for an `[[ssh_forward]]` entry.
+    ///
+    /// `None` until the config loader describes the entry; a reader
+    /// should treat `None` as `"tcp"`, which is what every consumer was
+    /// before the kind became explicit.
+    pub kind: Option<String>,
     /// `"direct"` or `"relay"`, set on the most recent successful dial.
     pub mode: Option<String>,
+    /// Address the local forwarding listener actually bound, recorded
+    /// once the bind succeeds.
+    ///
+    /// This is the only way to discover the port when the config asked
+    /// for an ephemeral one (`local_bind = "127.0.0.1:0"`, which the
+    /// SSH forwarder encourages), since the config itself does not name
+    /// a port.
+    pub local_addr: Option<String>,
     pub last_attempt_at_ms: Option<i64>,
     pub last_success_at_ms: Option<i64>,
     pub last_error: Option<String>,
@@ -93,6 +108,26 @@ impl RuntimeStatus {
 
     pub async fn record_heartbeat(&self) {
         self.control.write().await.last_heartbeat_at_ms = Some(now_ms());
+    }
+
+    /// Tag a consumer with the kind of service it forwards.
+    ///
+    /// Called once from the config loader, before any dial, so that a
+    /// `--status` dump can distinguish an SSH forward from a plain TCP
+    /// consume even while the tunnel is still `Idle`. The entry is
+    /// created if it does not exist yet.
+    pub async fn describe_consumer(&self, name: &str, kind: &str) {
+        let mut g = self.consumers.write().await;
+        g.entry(name.to_string()).or_default().kind = Some(kind.to_string());
+    }
+
+    /// Record the address a consumer's local listener bound to.
+    ///
+    /// Written after the bind, which is the only moment the real port
+    /// is known (an ephemeral bind never appears in the config).
+    pub async fn set_consumer_local_addr(&self, name: &str, addr: &str) {
+        let mut g = self.consumers.write().await;
+        g.entry(name.to_string()).or_default().local_addr = Some(addr.to_string());
     }
 
     pub async fn set_consumer_state(
