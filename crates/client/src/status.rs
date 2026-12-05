@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 /// State of the control-plane session.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum ConsumerState {
     Failed,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ControlStatus {
     pub state: ControlState,
     pub last_registered_at_ms: Option<i64>,
@@ -41,7 +41,7 @@ pub struct ControlStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ConsumerStatus {
     pub state: ConsumerState,
     /// Service kind as declared in the config: `"tcp"` for a plain
@@ -70,6 +70,13 @@ pub struct ConsumerStatus {
 pub struct RuntimeStatus {
     control: RwLock<ControlStatus>,
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
+    /// Signalled (coalesced, one permit) after every actual state change.
+    ///
+    /// The embeddable engine awaits [`RuntimeStatus::changed`] to push a
+    /// snapshot into its event channel, so a UI never has to poll. There is
+    /// exactly one permit, so a burst of transitions collapses into one wake-up
+    /// and the reader re-reads the whole snapshot anyway.
+    changed: Notify,
 }
 
 impl RuntimeStatus {
@@ -83,7 +90,18 @@ impl RuntimeStatus {
         Arc::new(Self {
             control: RwLock::new(ControlStatus::default()),
             consumers: RwLock::new(consumers),
+            changed: Notify::new(),
         })
+    }
+
+    /// Resolves after the next state change (or immediately, if one happened
+    /// since the last call and nobody awaited it yet).
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
+    fn touch(&self) {
+        self.changed.notify_one();
     }
 
     pub async fn snapshot(&self) -> RuntimeSnapshot {
@@ -104,10 +122,13 @@ impl RuntimeStatus {
         if matches!(state, ControlState::Registered) {
             g.last_registered_at_ms = Some(now_ms());
         }
+        drop(g);
+        self.touch();
     }
 
     pub async fn record_heartbeat(&self) {
         self.control.write().await.last_heartbeat_at_ms = Some(now_ms());
+        self.touch();
     }
 
     /// Tag a consumer with the kind of service it forwards.
@@ -119,6 +140,8 @@ impl RuntimeStatus {
     pub async fn describe_consumer(&self, name: &str, kind: &str) {
         let mut g = self.consumers.write().await;
         g.entry(name.to_string()).or_default().kind = Some(kind.to_string());
+        drop(g);
+        self.touch();
     }
 
     /// Record the address a consumer's local listener bound to.
@@ -128,6 +151,8 @@ impl RuntimeStatus {
     pub async fn set_consumer_local_addr(&self, name: &str, addr: &str) {
         let mut g = self.consumers.write().await;
         g.entry(name.to_string()).or_default().local_addr = Some(addr.to_string());
+        drop(g);
+        self.touch();
     }
 
     pub async fn set_consumer_state(
@@ -151,10 +176,12 @@ impl RuntimeStatus {
             entry.last_success_at_ms = Some(now_ms());
             entry.forwarded_streams = entry.forwarded_streams.saturating_add(1);
         }
+        drop(g);
+        self.touch();
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuntimeSnapshot {
     pub control: ControlStatus,
     pub consumers: BTreeMap<String, ConsumerStatus>,

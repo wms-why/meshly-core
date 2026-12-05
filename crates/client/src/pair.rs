@@ -260,6 +260,14 @@ pub fn is_loopback_bind(bind: &str) -> bool {
     }
 }
 
+/// Decode a pairing payload from a pasted payload string.
+///
+/// Free-function form of [`PairingPayload::decode`], so an embedder that only
+/// ever imports the crate root does not need the type in scope.
+pub fn decode(text: &str) -> Result<PairingPayload, PairError> {
+    PairingPayload::decode(text)
+}
+
 /// Decode a pairing payload out of a PNG or JPEG image.
 pub fn decode_image(bytes: &[u8]) -> Result<PairingPayload, PairError> {
     let img = image::load_from_memory(bytes)?;

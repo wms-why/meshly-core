@@ -7,6 +7,12 @@ license.workspace = true
 authors.workspace = true
 description = "meshly-core client: expose local services and consume group services over P2P"
 
+# Library target: the engine, embeddable in-process by GUI clients.
+# `main.rs` is a thin CLI over it.
+[lib]
+name = "meshly_core_client"
+path = "src/lib.rs"
+
 [[bin]]
 name = "meshly-core-client"
 path = "src/main.rs"
@@ -15,6 +21,7 @@ path = "src/main.rs"
 meshly-core-common.workspace = true
 iroh.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
