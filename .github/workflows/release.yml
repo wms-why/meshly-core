@@ -51,7 +51,7 @@ jobs:
             client_archive: meshly-core-client-macos-x86_64.tar.gz
 
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             use_cross: "false"
             cargo_args: "--release -p meshly-core-client"
             client_bin: meshly-core-client
