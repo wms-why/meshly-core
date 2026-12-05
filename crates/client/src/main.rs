@@ -3,6 +3,7 @@
 mod consume;
 mod expose;
 mod handshake;
+mod pair;
 mod ssh;
 mod status;
 mod static_http;
@@ -45,6 +46,68 @@ enum Command {
     Id(IdArgs),
     /// Run the client (default if no subcommand is given).
     Run(RunArgs),
+    /// Produce or read a pairing QR code for one exposed service.
+    Pair(PairArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct PairArgs {
+    #[command(subcommand)]
+    action: PairAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum PairAction {
+    /// Emit a pairing QR for one `[[expose]]` / `[[static]]` / `[[ssh]]` service.
+    ///
+    /// The pairing payload carries the group token and the per-service shared
+    /// secret in clear, so treat the output like a password: anyone who
+    /// photographs the QR owns the service until the secret is rotated.
+    Show(PairShowArgs),
+    /// Read a pairing payload from stdin or from an image file.
+    Decode(PairDecodeArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct PairShowArgs {
+    /// Path to the client TOML config holding the service.
+    #[arg(short, long, default_value = "client.toml")]
+    config: PathBuf,
+    /// Service name to pair. Defaults to the only published service.
+    #[arg(short, long)]
+    service: Option<String>,
+    /// Suggested `local_bind` to embed for the consumer. Must be loopback.
+    #[arg(long)]
+    bind: Option<String>,
+    /// Human-readable label embedded in the payload.
+    #[arg(long)]
+    label: Option<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = PairFormat::Svg)]
+    format: PairFormat,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum PairFormat {
+    /// Standalone SVG document.
+    Svg,
+    /// Half-block Unicode, for terminals.
+    Ansi,
+    /// PNG raster, for callers that need pixels rather than markup.
+    Png,
+    /// The bare payload string, no QR.
+    ///
+    /// This prints the group token and the per-service shared secret to
+    /// stdout in clear, where they land in shell history and scrollback. Use it
+    /// for scripting; use `svg` for anything a person will see.
+    Payload,
+}
+
+#[derive(clap::Args, Debug)]
+struct PairDecodeArgs {
+    /// PNG or JPEG image to decode. Omit to read the payload from stdin.
+    #[arg(short, long)]
+    image: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -110,8 +173,127 @@ async fn real_main() -> Result<()> {
         Command::Run(args) => {
             run_client(args).await?;
         }
+        Command::Pair(args) => {
+            run_pair(args)?;
+        }
     }
 
+    Ok(())
+}
+
+/// `meshly-core-client pair show` / `pair decode`.
+///
+/// These read and write pairing payloads without opening a single socket, so
+/// they are the one part of this binary a GUI can drive synchronously.
+fn run_pair(args: PairArgs) -> Result<()> {
+    match args.action {
+        PairAction::Show(args) => run_pair_show(args),
+        PairAction::Decode(args) => run_pair_decode(args),
+    }
+}
+
+/// Build a payload from the config's control-plane fields and one published
+/// service, then render it.
+fn run_pair_show(args: PairShowArgs) -> Result<()> {
+    let cfg = RootConfig::load(&args.config)
+        .with_context(|| format!("load config {}", args.config.display()))?;
+    if cfg.is_server() {
+        anyhow::bail!(
+            "config {} defines [[group]]; a pairing payload describes a service this client publishes",
+            args.config.display()
+        );
+    }
+    let srv = cfg
+        .server_node_id
+        .clone()
+        .ok_or_else(|| anyhow!("config has no `server_node_id`; pairing needs the control-plane server"))?;
+    let grp = cfg
+        .group_token
+        .clone()
+        .ok_or_else(|| anyhow!("config has no `group_token`; pairing needs it to join the group"))?;
+
+    // The three provider tables carry the same three facts; pick the one the
+    // requested name is declared in, and fail loudly rather than guessing.
+    let (svc, sec) = find_published(&cfg, args.service.as_deref())?;
+
+    let payload = pair::PairingPayload::new(srv, grp, svc, sec, args.bind, args.label)
+        .context("build pairing payload")?;
+
+    match args.format {
+        PairFormat::Svg => println!("{}", payload.to_svg().context("render pairing QR as SVG")?),
+        PairFormat::Ansi => println!("{}", payload.to_ansi().context("render pairing QR")?),
+        PairFormat::Payload => println!("{}", payload.encode().context("encode pairing payload")?),
+        // Binary on stdout: this is the one format a GUI should pipe to a file
+        // or an IPC pipe rather than parse.
+        PairFormat::Png => {
+            use std::io::Write as _;
+            let image = payload.to_image().context("render pairing QR as PNG")?;
+            let mut png = Vec::new();
+            image
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .context("encode pairing QR as PNG")?;
+            std::io::stdout()
+                .write_all(&png)
+                .context("write pairing QR to stdout")?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `(service, shared_secret)` from whichever provider table declares it.
+fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for e in &cfg.expose {
+        found.push((e.name.clone(), e.shared_secret.clone()));
+    }
+    for s in &cfg.static_services {
+        found.push((s.name.clone(), s.shared_secret.clone()));
+    }
+    for s in &cfg.ssh {
+        found.push((s.name.clone(), s.shared_secret.clone()));
+    }
+
+    match wanted {
+        Some(name) => found
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .ok_or_else(|| anyhow!("no published service named {name:?} in this config")),
+        None => match found.len() {
+            1 => Ok(found.into_iter().next().expect("length checked")),
+            0 => anyhow::bail!("config publishes no services, so there is nothing to pair"),
+            n => anyhow::bail!(
+                "config publishes {n} services ({}); pass --service to choose one",
+                found
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+    }
+}
+
+/// Read a payload from stdin, or one out of an image file.
+fn run_pair_decode(args: PairDecodeArgs) -> Result<()> {
+    let payload = match &args.image {
+        Some(path) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("read image {}", path.display()))?;
+            pair::decode_image(&bytes).context("decode QR from image")?
+        }
+        None => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .context("read pairing payload from stdin")?;
+            pair::PairingPayload::decode(&text).context("decode pairing payload")?
+        }
+    };
+    // Print the payload back as JSON so a shell can read one field without
+    // re-implementing the codec.
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).context("serialise decoded payload")?
+    );
     Ok(())
 }
 

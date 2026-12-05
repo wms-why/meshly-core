@@ -1,0 +1,201 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64 — static musl, client + server.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: "false"
+            cargo_args: "--release --workspace"
+            client_bin: meshly-core-client
+            client_archive: meshly-core-client-linux-x86_64.tar.gz
+            server_bin: meshly-core-server
+            server_archive: meshly-core-server-linux-x86_64.tar.gz
+
+          # Linux aarch64 — static musl, client + server.
+          # Cross-compiled inside the cross-rs container image, which ships a
+          # working aarch64 musl toolchain (musl-tools alone cannot link
+          # aarch64, and gcc-aarch64-linux-gnu targets glibc, not musl).
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: "true"
+            cargo_args: "--release --workspace"
+            client_bin: meshly-core-client
+            client_archive: meshly-core-client-linux-aarch64.tar.gz
+            server_bin: meshly-core-server
+            server_archive: meshly-core-server-linux-aarch64.tar.gz
+
+          - target: x86_64-apple-darwin
+            os: macos-13
+            use_cross: "false"
+            cargo_args: "--release -p meshly-core-client"
+            client_bin: meshly-core-client
+            client_archive: meshly-core-client-macos-x86_64.tar.gz
+
+          - target: aarch64-apple-darwin
+            os: macos-14
+            use_cross: "false"
+            cargo_args: "--release -p meshly-core-client"
+            client_bin: meshly-core-client
+            client_archive: meshly-core-client-macos-aarch64.tar.gz
+
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_cross: "false"
+            cargo_args: "--release -p meshly-core-client"
+            client_bin: meshly-core-client.exe
+            client_archive: meshly-core-client-windows-x86_64.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # musl-tools provides `musl-gcc` for the host musl target (x86_64).
+      - name: Install musl toolchain (linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build (native)
+        if: matrix.use_cross == 'false'
+        run: cargo build --target ${{ matrix.target }} ${{ matrix.cargo_args }}
+
+      - name: Build (cross)
+        if: matrix.use_cross == 'true'
+        uses: houseabsolute/actions-rust-cross@v0
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          args: ${{ matrix.cargo_args }}
+
+      - name: Package client (tar.gz)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.client_bin }}"
+          test -x "$bin"
+          tar -czf "${{ matrix.client_archive }}" -C "$(dirname "$bin")" "${{ matrix.client_bin }}"
+          ls -l "${{ matrix.client_archive }}"
+
+      - name: Package server (tar.gz)
+        if: runner.os != 'Windows' && matrix.server_archive != ''
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.server_bin }}"
+          test -x "$bin"
+          tar -czf "${{ matrix.server_archive }}" -C "$(dirname "$bin")" "${{ matrix.server_bin }}"
+          ls -l "${{ matrix.server_archive }}"
+
+      - name: Package client (zip, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.client_bin }}"
+          if (-not (Test-Path $bin)) { throw "missing $bin" }
+          Compress-Archive -Path $bin -DestinationPath "${{ matrix.client_archive }}" -Force
+          Get-Item "${{ matrix.client_archive }}" | Format-List Name, Length
+
+      - name: Upload client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.client_archive }}
+          path: ${{ matrix.client_archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload server artifact
+        if: matrix.server_archive != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.server_archive }}
+          path: ${{ matrix.server_archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: "meshly-core-*"
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -l
+          # sha256sum format: "<64-hex>  <filename>"
+          sha256sum \
+            meshly-core-client-linux-x86_64.tar.gz \
+            meshly-core-client-linux-aarch64.tar.gz \
+            meshly-core-client-macos-x86_64.tar.gz \
+            meshly-core-client-macos-aarch64.tar.gz \
+            meshly-core-client-windows-x86_64.zip \
+            meshly-core-server-linux-x86_64.tar.gz \
+            meshly-core-server-linux-aarch64.tar.gz \
+            > checksums.txt
+          cat checksums.txt
+
+      - name: Upload checksums.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums.txt
+          path: artifacts/checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish release
+    needs: [build, checksums]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "meshly-core-*"
+          merge-multiple: true
+
+      - name: Download checksums.txt
+        uses: actions/download-artifact@v4
+        with:
+          name: checksums.txt
+          path: dist
+
+      - name: List release assets
+        run: ls -l dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          draft: false
+          prerelease: ${{ endsWith(github.ref_name, '-rc') || endsWith(github.ref_name, '-beta') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
