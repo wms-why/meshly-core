@@ -26,6 +26,10 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 hex.workspace = true
+qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"] }
+rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 tempfile = "3"

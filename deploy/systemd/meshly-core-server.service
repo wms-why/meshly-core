@@ -1,0 +1,35 @@
+[Unit]
+Description=meshly-core server (control plane + relay fallback)
+Documentation=https://github.com/wms-why/meshly-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=meshly
+Group=meshly
+ExecStart=/usr/local/bin/meshly-core-server -c /etc/meshly/server.toml
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# /var/lib/meshly (identity key) and /etc/meshly (server.toml) are created
+# by systemd and owned by User/Group above.
+StateDirectory=meshly
+ConfigurationDirectory=meshly
+
+# Hardening: the server only needs outbound QUIC/UDP plus its own state dir.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/meshly
+ReadOnlyPaths=/etc/meshly
+
+[Install]
+WantedBy=multi-user.target

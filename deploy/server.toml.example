@@ -1,0 +1,40 @@
+# Production config for meshly-core-server on a VPS.
+#
+# Install to /etc/meshly/server.toml (see deploy/systemd/meshly-core-server.service).
+# The identity key lives in the StateDirectory, /var/lib/meshly, which systemd
+# creates owned by user/group `meshly`.
+#
+# Every client in the group MUST use a different identity_path than this one,
+# or they end up with the same NodeID and confusing "service not found" errors.
+
+[common]
+identity_path = "/var/lib/meshly/server.key"
+
+[common.logging]
+level = "info"
+
+# One [[group]] per set of clients that may see each other's services.
+# `group_token` is a shared secret: treat it like a password and rotate it
+# if it leaks. Clients must present the same token to register or subscribe.
+[[group]]
+name        = "homelab"
+group_token = "CHANGE-ME-long-random-string-shared-with-clients"
+
+# Provider registrations live only as long as the control connection is
+# alive. `timeout_secs >= 600` is deliberate: the heartbeat sweep is
+# aggressive and relay rotation otherwise drops healthy sessions.
+[heartbeat]
+interval_secs = 60
+timeout_secs  = 600
+
+# Relay-plane tuning. `enabled = false` (the default) bypasses the rate
+# limiter entirely and forwards reply bytes as fast as QUIC allows.
+# `true` engages the limiter with `bytes_per_sec` as the per-connection cap.
+[relay]
+enabled       = false
+bytes_per_sec = 102400      # 100 KiB/s default when enabled
+
+# Per-consumer overrides, keyed by EndpointID (z-base32 or 64-char hex):
+# [[relay.rate_override]]
+# node_id       = "abcdef...zbase32-or-64-hex-chars..."
+# bytes_per_sec = 1048576   # 1 MiB/s for this consumer
