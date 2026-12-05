@@ -159,6 +159,52 @@ raw byte bridge):
    `<config_dir>/meshly-core/identity.key` when `[common].identity_path`
    is unset. Always set distinct paths per process.
 
+## Self-update
+
+`crates/common/src/update.rs` is the whole engine; the CLIs are thin wrappers
+(`meshly-core-client update` / `upgrade`, `meshly-core-server --update`,
+`--check-update`). Contract, in the order things break if you get it wrong:
+
+- **Archive names are a shared contract.** `asset_name()` mirrors
+  `meshly-web/src/features/install/install-script.ts` (`ARCHIVES`, plus
+  `checksums.txt` = `<sha256>  <filename>`). Change both together, in the same
+  change, or the installer and the updater disagree about what a release
+  contains. The engine only ever extracts the member named `meshly-core-client`
+  / `-server`; entries with `..` or absolute paths are refused.
+- **Stable tag discovery is a redirect, not the API.** `releases/latest/download`
+  redirects to `releases/download/<tag>/…`; `resolve_latest_tag` follows the
+  `Location` headers by hand (the client that does the discovery must not
+  follow redirects itself, or the tag is gone). The GitHub API is used **only**
+  for `--channel prerelease` because `releases/latest` never points at a
+  prerelease; it is rate limited to 60 req/h, which is why it is not on the
+  stable path.
+- **`release.yml` refuses tags that disagree with `[workspace.package].version`**
+  (the `tag-check` job). `releases/latest` + semver comparison both assume the
+  tag and the built version are the same string; a prerelease tag
+  (`v0.2.0-rc.1`) means the version in `Cargo.toml` must carry the same suffix.
+- **minisign signs `checksums.txt`, not the archives.** One signature
+  authenticates every hash. `MINISIGN_PUBLIC_KEY` in `update.rs` is the baked-in
+  key (`MESHLY_UPDATE_PUBKEY` overrides it, tests rely on that); the release
+  workflow signs when `MINISIGN_PRIVATE_KEY` is present and emits a
+  `::warning::` otherwise. With no key the updater still installs — on the
+  sha256 alone — and prints a loud warning. Never make that warning quiet, and
+  never make a configured key optional: a key present ⇒ a signature is
+  mandatory.
+- **`update` must not exit or restart the process.** systemd, the desktop app,
+  and the DSH plugin own these processes; a self-restart races its supervisor.
+  Print "restart to take effect" and return. Do not add `exec`.
+- **Never escalate privileges.** A read-only install directory is an error
+  telling the user to re-run with sudo or set `MESHLY_INSTALL_DIR`, never a
+  password prompt.
+- `std::env::set_var` is unsafe in edition 2024 and env is process-global:
+  tests that touch `MESHLY_*` serialise on a mutex (see
+  `crates/client/tests/update.rs`), and the integration suite never reaches the
+  network — it serves a real archive from `127.0.0.1:0`.
+- `meshly-core-server` has **no subcommands** and therefore no subcommand-scoped
+  `--version`. Its `--version` takes an *optional* `TAG`: bare it prints the
+  version (as before), `--update --version v0.2.0` selects a release. That is
+  why `disable_version_flag = true` is set on its `Cli`.
+
 ## Skills
 
 Load `meshly-core-protocol` for: adding a frame or ALPN, and debugging

@@ -136,6 +136,114 @@ Notes:
   SSH sessions are long-lived and mostly idle, which is exactly the
   traffic shape that NAT and corporate firewalls reap.
 
+## Updating
+
+The binaries can update themselves from the published GitHub release — the
+same archives the one-click installer uses, verified the same way, but applied
+in place with an atomic replace:
+
+```bash
+meshly-core-client update          # or the alias: meshly update / upgrade
+meshly-core-server --update        # servers have no subcommands
+```
+
+Before installing, both ask what they resolved and then verify:
+
+1. `checksums.txt` from the release and the sha256 of the archive (integrity);
+2. the minisign signature over `checksums.txt` (authenticity), when a public
+   key is configured — see the caveat below;
+3. the archive member named `meshly-core-client` (or `-server`) and nothing
+   else — `..` and absolute paths in an archive are refused outright.
+
+### Checking without installing
+
+```bash
+meshly-core-client update --check
+# current v0.1.0, latest v0.2.0
+echo $?                            # 2 = update available, 0 = up to date, 1 = error
+
+meshly-core-server --check-update
+# {"current":"0.1.0","latest":"v0.2.0","updateAvailable":true}
+```
+
+`--check` never downloads an archive and never writes anything, which makes it
+safe in cron, health checks, and `if` statements.
+
+### Choosing a release
+
+```bash
+meshly-core-client update --version v0.2.0     # pin a tag (also: downgrade)
+meshly-core-client update --channel prerelease # newest -rc / -beta
+meshly-core-client update --dry-run            # download + verify, write nothing
+meshly-core-client update --force              # reinstall the same version
+meshly-core-client update --yes                # non-interactive (required when
+                                               # stdin is not a TTY)
+```
+
+`--channel prerelease` asks the GitHub API for the newest release flagged
+prerelease. That endpoint is rate limited (60 requests/hour unauthenticated);
+pin a tag with `--version` if you hit it. The stable channel resolves `latest`
+by following the download redirect, so it never touches the API and never hits
+that limit. A pinned `--version` (or `MESHLY_VERSION`/`MESHLY_BASE_URL`) wins
+over `--channel`: there is nothing left to track.
+
+Environment overrides are the same as the installer's, deliberately:
+
+| Variable               | Effect                                        |
+| ---------------------- | --------------------------------------------- |
+| `MESHLY_BASE_URL`      | release base URL (mirror / local testing)     |
+| `MESHLY_VERSION`       | pin a tag instead of tracking `latest`        |
+| `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key     |
+
+`MESHLY_BASE_URL` wins over `MESHLY_VERSION`, exactly as in `install.sh`.
+
+### What gets replaced, and rolling back
+
+`update` replaces the executable that is **running** (`current_exe`, with
+symlinks resolved), not whatever `meshly` happens to resolve to on `PATH`. So
+`~/.local/bin/meshly` (a symlink) keeps working, and the real
+`meshly-core-client` next to it is the file that changes.
+
+The previous binary is kept as `<binary>.bak`:
+
+```bash
+# undo the last update
+cp ~/.local/bin/meshly-core-client.bak ~/.local/bin/meshly-core-client
+```
+
+(On Windows a running `.exe` cannot be overwritten, so it is renamed to
+`<binary>.old` and deleted on the next update; there is no `.bak` there.)
+
+Servers usually live in `/usr/local/bin` (see
+`deploy/systemd/meshly-core-server.service`), so run the update with `sudo`:
+the updater never escalates privileges itself and never prompts for a password,
+it just tells you the directory is not writable.
+
+`update` never restarts and never re-execs anything: it prints
+"restart the process to pick up the new version" and exits. The desktop app,
+the DSH plugin, and systemd all own their processes' lifetimes, and two
+supervisors fighting over one binary is worse than a manual restart.
+For a server:
+
+```bash
+systemctl restart meshly-core-server
+```
+
+### Integrity is not authenticity
+
+The sha256 in `checksums.txt` proves the archive matches the manifest. It says
+nothing about who produced the manifest: an attacker who can serve the release
+can serve a matching manifest next to a matching archive.
+
+Authenticity comes from the minisign signature over `checksums.txt`. If a
+public key is configured (embedded in the binary, or `MESHLY_UPDATE_PUBKEY`), a
+signature **must** be present and must verify, or the update is refused. If no
+key is configured — an unsigned fork, a build with the constant cleared — the
+updater proceeds on the checksum alone and prints a loud warning that
+integrity-only verification is in effect and the release is not authenticated.
+Read that warning: it is the difference between "this file arrived intact" and
+"this file came from meshly-core".
+
 ## Tests
 
 ```bash
@@ -143,7 +251,14 @@ cargo test  --workspace
 ```
 
 Unit tests cover the common crate (ALPN derivation, frame encoding,
-HMAC proofs, tunnel bridging, config validation).
+HMAC proofs, tunnel bridging, config validation, and the self-update engine's
+checksum/tag/semver/archive-path parsing).
+
+`crates/client/tests/update.rs` covers the updater end to end — a real tar.gz
+release served from a throwaway `127.0.0.1` HTTP server: happy-path install
+through a `meshly` symlink, `.bak` rollback, checksum mismatch, missing asset,
+unknown tag, invalid and missing minisign signatures, `--dry-run`, and a
+read-only install directory. No test reaches the network.
 
 ## Known issues
 

@@ -24,6 +24,20 @@ hex.workspace = true
 bytes.workspace = true
 futures.workspace = true
 
+# Self-update engine.
+reqwest.workspace = true
+rustls.workspace = true
+semver.workspace = true
+minisign-verify.workspace = true
+flate2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+
+# Windows release archives are `.zip`; nothing else in the workspace reads zip
+# files, so the dependency stays scoped to Windows builds.
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
 [dev-dependencies]
 tempfile = "3"
 rand.workspace = true

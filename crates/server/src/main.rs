@@ -2,8 +2,9 @@
 
 mod control;
 mod ratelimit;
-mod relay;
 mod registry;
+mod relay;
+mod self_update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,14 +13,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use iroh::{endpoint::presets, protocol::Router, Endpoint};
+use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use meshly_core_common::alpn::{alpn_control, alpn_data};
 
+/// The automatic `--version` flag is disabled because `--version <TAG>` is also
+/// how `--update` selects a release; the manual flag below does both jobs.
 #[derive(Parser, Debug)]
-#[command(name = "meshly-core-server", about = "meshly-core server: control plane + data relay", version)]
+#[command(
+    name = "meshly-core-server",
+    about = "meshly-core server: control plane + data relay",
+    disable_version_flag = true
+)]
 struct Cli {
     /// Path to TOML config file.
     #[arg(short, long, default_value = "server.toml")]
@@ -28,12 +35,51 @@ struct Cli {
     /// Print server status as JSON and exit.
     #[arg(long)]
     status: bool,
+
+    /// Print one JSON object describing the available update, then exit.
+    ///
+    /// Exits 0 when up to date, 2 when an update is available, 1 on error, so a
+    /// dashboard or a cron job can read either the JSON or the exit code.
+    #[arg(long)]
+    check_update: bool,
+
+    /// Update this binary from the published `meshly-core` release.
+    ///
+    /// The previous binary is kept as `<binary>.bak`. The running process is
+    /// never restarted.
+    #[arg(long)]
+    update: bool,
+
+    /// Release tag to check/install (with `--check-update` / `--update`).
+    ///
+    /// Without a value it prints this binary's version and exits, which is what
+    /// `meshly-core-server --version` has always done.
+    #[arg(
+        long,
+        short = 'V',
+        value_name = "TAG",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    version: Option<String>,
+
+    /// Install without asking (required when stdin is not a terminal).
+    #[arg(long)]
+    yes: bool,
+
+    /// Install even when the target is not newer (downgrade / reinstall).
+    #[arg(long)]
+    force: bool,
+
+    /// Download and verify, but change nothing on disk.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     match real_main().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("meshly-core-server: error: {e:#}");
             ExitCode::from(1)
@@ -41,8 +87,45 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn real_main() -> Result<()> {
+async fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
+
+    // `--version` with no value: print the version, as before. Keeping this
+    // first also means it works without a config file.
+    if let Some(tag) = cli.version.as_deref()
+        && tag.trim().is_empty()
+    {
+        println!("meshly-core-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // A tag only makes sense as part of `--update`/`--check-update`; saying so
+    // beats silently starting the server with an ignored argument.
+    if cli.version.is_some() && !(cli.check_update || cli.update) {
+        anyhow::bail!(
+            "--version <TAG> only applies with --update or --check-update; \
+             run `meshly-core-server --version` (no value) to print the version"
+        );
+    }
+
+    // Update paths must not require a config file: they are the one thing you
+    // want to be able to run on a broken install.
+    if cli.check_update || cli.update {
+        if cli.check_update && cli.update {
+            anyhow::bail!("pass either --check-update or --update, not both");
+        }
+        let flags = self_update::UpdateFlags {
+            version: cli.version.as_deref(),
+            yes: cli.yes,
+            force: cli.force,
+            dry_run: cli.dry_run,
+        };
+        return if cli.check_update {
+            self_update::check_update(flags).await
+        } else {
+            self_update::run_update(flags).await
+        };
+    }
 
     // Load config first so we can configure logging + identity in one place.
     let cfg = meshly_core_common::config::RootConfig::load(&cli.config)
@@ -56,16 +139,14 @@ async fn real_main() -> Result<()> {
 
     // Logging.
     let log_level = &cfg.common.logging.level;
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(log_level));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .init();
 
     // Identity.
-    let (secret_key, node_id) =
-        registry::load_identity(cfg.common.identity_path.as_deref())?;
+    let (secret_key, node_id) = registry::load_identity(cfg.common.identity_path.as_deref())?;
 
     // Server state.
     // Parse [[relay.rate_override]] rows into (EndpointId, u64) so the
@@ -79,7 +160,10 @@ async fn real_main() -> Result<()> {
         .map(|r| {
             r.rate_overrides
                 .iter()
-                .filter_map(|o| meshly_core_common::parse_endpoint_id(&o.node_id).map(|id| (id, o.bytes_per_sec)))
+                .filter_map(|o| {
+                    meshly_core_common::parse_endpoint_id(&o.node_id)
+                        .map(|id| (id, o.bytes_per_sec))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -90,7 +174,11 @@ async fn real_main() -> Result<()> {
     // both directions as fast as QUIC allows.
     let relay_enabled = cfg.relay.as_ref().map(|r| r.enabled).unwrap_or(false);
     let default_reply_bps = if relay_enabled {
-        let default_bps = cfg.relay.as_ref().map(|r| r.bytes_per_sec).unwrap_or(100 * 1024);
+        let default_bps = cfg
+            .relay
+            .as_ref()
+            .map(|r| r.bytes_per_sec)
+            .unwrap_or(100 * 1024);
         info!(
             relay_enabled = true,
             default_reply_bps = default_bps,
@@ -105,7 +193,7 @@ async fn real_main() -> Result<()> {
 
     if cli.status {
         print_status(&state, &node_id);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Bind endpoint.
@@ -121,15 +209,21 @@ async fn real_main() -> Result<()> {
     };
 
     let router = Router::builder(endpoint.clone())
-        .accept(alpn_control(), control::ControlHandler {
-            state: state.clone(),
-            config: control_cfg,
-        })
-        .accept(alpn_data(), relay::RelayHandler {
-            endpoint: endpoint.clone(),
-            state: state.clone(),
-            default_reply_bps,
-        })
+        .accept(
+            alpn_control(),
+            control::ControlHandler {
+                state: state.clone(),
+                config: control_cfg,
+            },
+        )
+        .accept(
+            alpn_data(),
+            relay::RelayHandler {
+                endpoint: endpoint.clone(),
+                state: state.clone(),
+                default_reply_bps,
+            },
+        )
         .spawn();
 
     info!(
@@ -157,7 +251,7 @@ async fn real_main() -> Result<()> {
     tokio::signal::ctrl_c().await.ok();
     info!("ctrl-c received; shutting down router");
     router.shutdown().await.ok();
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Drop sessions whose last heartbeat is older than `timeout`.
