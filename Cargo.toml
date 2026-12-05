@@ -19,6 +19,8 @@ iroh = { version = "1.0", default-features = true }
 
 # Async runtime
 tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal", "fs"] }
+# CancellationToken for the embeddable client engine (feature `rt`).
+tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
 
 # Errors
