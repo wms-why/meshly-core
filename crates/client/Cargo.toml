@@ -33,3 +33,9 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 
 [dev-dependencies]
 tempfile = "3"
+# Integration test for the self-update engine: it builds a real release archive
+# and a real checksum manifest, so the tests exercise the same code paths as a
+# genuine `meshly update`.
+flate2.workspace = true
+tar.workspace = true
+sha2.workspace = true

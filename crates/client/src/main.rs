@@ -4,15 +4,16 @@ mod consume;
 mod expose;
 mod handshake;
 mod pair;
+mod self_update;
 mod ssh;
-mod status;
 mod static_http;
+mod status;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
@@ -34,7 +35,11 @@ use meshly_core_common::{load_or_generate, load_or_generate_at};
 const CLIENT_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Parser, Debug)]
-#[command(name = "meshly-core-client", about = "meshly-core client: expose local + consume remote services", version)]
+#[command(
+    name = "meshly-core-client",
+    about = "meshly-core client: expose local + consume remote services",
+    version
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -48,6 +53,13 @@ enum Command {
     Run(RunArgs),
     /// Produce or read a pairing QR code for one exposed service.
     Pair(PairArgs),
+    /// Update this binary from the published `meshly-core` release.
+    ///
+    /// Replaces the running executable in place and keeps the previous one as
+    /// `<binary>.bak`. Nothing is restarted: restart the client yourself (or let
+    /// its supervisor do it) to pick up the new version.
+    #[command(alias = "upgrade")]
+    Update(self_update::UpdateArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -149,8 +161,8 @@ struct IdArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match real_main().await {
-        Ok(()) => ExitCode::SUCCESS,
+    match dispatch(Cli::parse()).await {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("meshly-core-client: error: {e:#}");
             ExitCode::from(1)
@@ -158,9 +170,9 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn real_main() -> Result<()> {
-    let cli = Cli::parse();
-
+/// Subcommands return an `ExitCode` because `update --check` reserves 2 for
+/// "an update is available", which no `Result<()>` can express.
+async fn dispatch(cli: Cli) -> Result<ExitCode> {
     // Dispatch to subcommand, or default to `run` when none is given.
     match cli.command.unwrap_or(Command::Run(RunArgs {
         config: PathBuf::from("client.toml"),
@@ -168,7 +180,7 @@ async fn real_main() -> Result<()> {
         status_timeout_secs: 10,
     })) {
         Command::Id(args) => {
-            return run_id(args).await;
+            run_id(args).await?;
         }
         Command::Run(args) => {
             run_client(args).await?;
@@ -176,9 +188,12 @@ async fn real_main() -> Result<()> {
         Command::Pair(args) => {
             run_pair(args)?;
         }
+        Command::Update(args) => {
+            return self_update::run_update(args).await;
+        }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `meshly-core-client pair show` / `pair decode`.
@@ -203,14 +218,12 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
             args.config.display()
         );
     }
-    let srv = cfg
-        .server_node_id
-        .clone()
-        .ok_or_else(|| anyhow!("config has no `server_node_id`; pairing needs the control-plane server"))?;
-    let grp = cfg
-        .group_token
-        .clone()
-        .ok_or_else(|| anyhow!("config has no `group_token`; pairing needs it to join the group"))?;
+    let srv = cfg.server_node_id.clone().ok_or_else(|| {
+        anyhow!("config has no `server_node_id`; pairing needs the control-plane server")
+    })?;
+    let grp = cfg.group_token.clone().ok_or_else(|| {
+        anyhow!("config has no `group_token`; pairing needs it to join the group")
+    })?;
 
     // The three provider tables carry the same three facts; pick the one the
     // requested name is declared in, and fail loudly rather than guessing.
@@ -277,8 +290,8 @@ fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, Str
 fn run_pair_decode(args: PairDecodeArgs) -> Result<()> {
     let payload = match &args.image {
         Some(path) => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read image {}", path.display()))?;
+            let bytes =
+                std::fs::read(path).with_context(|| format!("read image {}", path.display()))?;
             pair::decode_image(&bytes).context("decode QR from image")?
         }
         None => {
@@ -334,17 +347,19 @@ async fn run_client(cli: RunArgs) -> Result<()> {
 
     let log_level = cfg.common.logging.level.clone();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log_level));
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
 
-    let (secret_key, node_id) = expose::load_identity_for_client(cfg.common.identity_path.as_deref())?;
+    let (secret_key, node_id) =
+        expose::load_identity_for_client(cfg.common.identity_path.as_deref())?;
 
     // Shared runtime status. Constructed before `--status` so the dump
     // can include the default runtime entries; cloned into the
     // registration and consume tasks so live state shows up in later
     // snapshots (e.g. an HTTP status endpoint we may add later).
-    let status = status::RuntimeStatus::new(
-        cfg.consume.iter().map(|c| c.name.clone()),
-    );
+    let status = status::RuntimeStatus::new(cfg.consume.iter().map(|c| c.name.clone()));
 
     let server_node_id: EndpointId = cfg
         .server_node_id
@@ -363,10 +378,7 @@ async fn run_client(cli: RunArgs) -> Result<()> {
     let mut router_builder = Router::builder(endpoint.clone());
     // Register a handler for the control ALPN so the server's heartbeats
     // don't get rejected (which would tear down our connection).
-    router_builder = router_builder.accept(
-        alpn_control(),
-        expose::ControlResponseHandler,
-    );
+    router_builder = router_builder.accept(alpn_control(), expose::ControlResponseHandler);
     for e in &cfg.expose {
         let spec = Arc::new(expose::ExposeSpec {
             name: e.name.clone(),
@@ -645,9 +657,7 @@ fn clamp_backoff(field: &'static str, configured: u64, floor: u64) -> u64 {
     if configured < floor {
         warn!(
             field,
-            configured,
-            floor,
-            "{field} below sane minimum; clamping to {floor}ms",
+            configured, floor, "{field} below sane minimum; clamping to {floor}ms",
         );
         floor
     } else {
@@ -690,5 +700,8 @@ async fn print_status(cfg: &RootConfig, node_id: &str, status: &status::RuntimeS
         })).collect::<Vec<_>>(),
         "runtime": snapshot,
     });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+    );
 }

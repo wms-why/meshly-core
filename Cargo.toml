@@ -49,6 +49,22 @@ hex = "0.4"
 # Encoding
 bytes = "1"
 
+# Self-update (crates/common/src/update.rs)
+#
+# `reqwest` is already in the tree via iroh; declaring it explicitly keeps the
+# update engine from depending on whatever feature set iroh happens to enable.
+# `rustls-no-provider` (not `rustls`) so reqwest does not pull in `aws-lc-rs`:
+# iroh already builds the `ring` provider, and a second C/CMake TLS stack would
+# follow the release matrix (musl, aarch64-cross, MSVC) into every build.
+# `crates/common/src/update.rs` installs that provider before building a client.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+semver = "1"
+minisign-verify = "0.3"
+flate2 = "1"
+tar = "0.4"
+tempfile = "3"
+
 # Concurrency
 dashmap = "6"
 

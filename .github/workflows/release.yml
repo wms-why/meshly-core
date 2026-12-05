@@ -13,8 +13,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # `meshly update` compares the running binary's version against the release
+  # tag, and `releases/latest` is a redirect to `/releases/download/<tag>/…`.
+  # Both silently misbehave if the tag and `[workspace.package].version`
+  # disagree (v0.1.0 artifacts published under v0.2.0, "update available"
+  # forever, …), so refuse to publish at all.
+  tag-check:
+    name: tag matches workspace version
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare tag with Cargo.toml
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          echo "tag:     ${GITHUB_REF_NAME} (${tag})"
+          echo "version: ${version}"
+          if [ "${tag}" != "${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match [workspace.package].version ${version} in Cargo.toml; bump the version (including any -rc/-beta suffix) before tagging"
+            exit 1
+          fi
+
   build:
     name: build ${{ matrix.target }}
+    needs: tag-check
+    # `tag-check` is skipped on `workflow_dispatch` (no tag to compare). A
+    # skipped dependency would otherwise skip this job too, which would make a
+    # manual dispatch silently publish nothing.
+    if: ${{ !cancelled() && (needs.tag-check.result == 'success' || needs.tag-check.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -150,7 +179,10 @@ jobs:
           set -euo pipefail
           cd artifacts
           ls -l
-          # sha256sum format: "<64-hex>  <filename>"
+          # sha256sum format: "<64-hex>  <filename>". This is a contract: the
+          # web installer (meshly-web/src/features/install/install-script.ts)
+          # and `meshly update` both parse it, and minisign signs these exact
+          # bytes. Do not reformat this file.
           sha256sum \
             meshly-core-client-linux-x86_64.tar.gz \
             meshly-core-client-linux-aarch64.tar.gz \
@@ -162,12 +194,51 @@ jobs:
             > checksums.txt
           cat checksums.txt
 
+      # Signs the manifest, not the archives: one signature authenticates every
+      # hash in it, and `meshly update` verifies the signature before it trusts
+      # any hash. Skipped cleanly when the secret is absent so forks and older
+      # repositories keep publishing (clients then fall back to integrity-only
+      # verification and say so loudly).
+      - name: Sign checksums.txt (minisign)
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_PRIVATE_KEY:-}" ]; then
+            echo "::warning::MINISIGN_PRIVATE_KEY is not set; checksums.txt is unsigned. Clients will fall back to integrity-only verification (sha256, no authenticity)."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          keyfile="${RUNNER_TEMP}/minisign.key"
+          umask 077
+          printf '%s\n' "${MINISIGN_PRIVATE_KEY}" > "${keyfile}"
+          trap 'rm -f "${keyfile}"' EXIT
+          cd artifacts
+          if [ -n "${MINISIGN_PASSWORD:-}" ]; then
+            minisign -S -s "${keyfile}" -m checksums.txt -x checksums.txt.minisig <<< "${MINISIGN_PASSWORD}"
+          else
+            minisign -S -s "${keyfile}" -m checksums.txt -x checksums.txt.minisig
+          fi
+          test -s checksums.txt.minisig
+          cat checksums.txt.minisig
+
       - name: Upload checksums.txt
         uses: actions/upload-artifact@v4
         with:
           name: checksums.txt
           path: artifacts/checksums.txt
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload checksums.txt.minisig
+        if: hashFiles('artifacts/checksums.txt.minisig') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums.txt.minisig
+          path: artifacts/checksums.txt.minisig
+          if-no-files-found: ignore
           retention-days: 7
 
   release:
@@ -186,6 +257,14 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: checksums.txt
+          path: dist
+
+      # Optional: absent when the signing secret is not configured.
+      - name: Download checksums.txt.minisig
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: checksums.txt.minisig
           path: dist
 
       - name: List release assets
