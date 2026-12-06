@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --workspace
+      # AGENTS.md documents this exact form: test targets carry pre-existing
+      # dead-code warnings, so `--all-targets` is not part of the gate.
+      - run: cargo clippy --workspace -- -D warnings
+
+  # The release builds every platform, but a `#[cfg(windows)]`-only code path is
+  # invisible on Linux and macOS until release day — which is exactly how a
+  # broken Windows zip extractor once shipped a red v0.1.1 release run. Checking
+  # the other targets on every push is cheap next to that.
+  check-windows:
+    name: check (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --all-targets
+
+  check-macos:
+    name: check (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --all-targets
