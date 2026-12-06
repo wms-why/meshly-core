@@ -20,6 +20,8 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_for_service;
@@ -63,6 +65,10 @@ pub struct ConsumeState {
     /// Only meaningful when `kind == "ssh"`; it is display-only and
     /// never participates in authentication.
     pub ssh_user: Option<String>,
+    /// Stops the service: closes the local listener and aborts every
+    /// in-flight forwarding task. Fired by the engine's own cancel
+    /// token, so one shutdown signal stops everything.
+    pub cancel: CancellationToken,
 }
 
 /// Build the connect options for a direct dial with a custom transport.
@@ -185,6 +191,9 @@ pub async fn subscribe(
 }
 
 /// Run the consumer service: bind local listener, accept TCP, forward to provider.
+///
+/// Returns `Ok(())` when [`ConsumeState::cancel`] fires, after aborting and
+/// joining every in-flight forwarding task — no socket work outlives it.
 pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
     let listener = TcpListener::bind(state.spec.local_bind)
         .await
@@ -214,23 +223,39 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         info!(service = %state.spec.name, "connect with: {hint}");
     }
 
+    let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
-        let (tcp, peer) = match listener.accept().await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(err = %e, "accept failed");
-                continue;
+        tokio::select! {
+            biased;
+            // Shutdown wins over pending accepts, so a listener that is
+            // never dialled cannot delay the engine's exit.
+            _ = state.cancel.cancelled() => break,
+            accepted = listener.accept() => {
+                let (tcp, peer) = match accepted {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warn!(err = %e, "accept failed");
+                        continue;
+                    }
+                };
+                let service_name = state.spec.name.clone();
+                debug!(service = %service_name, ?peer, "local TCP accepted");
+                let state = state.clone();
+                tasks.spawn(async move {
+                    if let Err(e) = forward_one(state, tcp).await {
+                        warn!(service = %service_name, err = %e, "forward ended");
+                    }
+                });
             }
-        };
-        let service_name = state.spec.name.clone();
-        debug!(service = %service_name, ?peer, "local TCP accepted");
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = forward_one(state, tcp).await {
-                warn!(service = %service_name, err = %e, "forward ended");
-            }
-        });
+            // Reap finished forwards so the set does not grow without bound.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
     }
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    debug!(service = %state.spec.name, "consumer service stopped");
+    Ok(())
 }
 
 async fn forward_one(state: Arc<ConsumeState>, tcp: tokio::net::TcpStream) -> Result<()> {

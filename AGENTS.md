@@ -32,6 +32,37 @@ Release artifacts land in `target/release/` (gitignored here;
 `meshly-client` commits its own copy under `binaries/`). Sample configs
 live in `examples/`.
 
+## Library target and the embedding API
+
+`crates/client` builds two targets: the `meshly_core_client` library
+(`src/lib.rs`) and the `meshly-core-client` binary (`src/main.rs`).
+**The binary is a thin CLI over the library** — argument parsing, tracing
+setup, TOML loading, exit codes. Nothing else. New engine behaviour goes
+in the library, never in `main.rs`.
+
+GUI clients embed the engine in-process instead of spawning the binary:
+
+```rust
+pub async fn run(config: RootConfig, cancel: CancellationToken,
+                 events: mpsc::Sender<ClientEvent>) -> Result<()>;
+```
+
+- Runs on the caller's tokio runtime; no nested runtime, no process exit,
+  no global tracing subscriber. The embedder owns logging.
+- Takes the config by value (no TOML parsing inside), and returns once
+  `cancel` fires with every task it spawned joined and the endpoint closed.
+- Events are pushed with `try_send` on a bounded channel, so a slow reader
+  loses events rather than stalling the engine. `ClientEvent::Phase` is
+  lifecycle, `ClientEvent::Status` carries a full `RuntimeSnapshot` and is
+  emitted once per actual change (`RuntimeStatus::changed()`), never on a
+  timer.
+- Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
+  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus`,
+  `pair::{decode, decode_image, PairingPayload, PairError}`, and
+  `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
+  `load_identity` (identical output to `meshly-core-client id` and
+  `id --base32`, and it persists a generated key).
+
 ## Architecture in 60 seconds
 
 - **Direct path**: consumer dials the provider on ALPN
@@ -124,9 +155,10 @@ raw byte bridge):
   **`anyhow::Error` does not implement `std::error::Error`**: use
   `AcceptError::from_boxed(e.into())` via
   `let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();`.
-- `EndpointId = PublicKey`. `Display` already yields the canonical
-  z-base32 string; `FromStr` parses it. `Endpoint` itself is at
-  `iroh::Endpoint`.
+- `EndpointId = PublicKey`. `Display` yields 64-char lowercase hex at
+  iroh 1.x (it used to be z-base32 — do not write that in new docs);
+  `FromStr` parses hex or unpadded RFC 4648 base32. `Endpoint` itself is
+  at `iroh::Endpoint`.
 
 ## Config gotchas
 

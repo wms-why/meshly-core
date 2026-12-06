@@ -156,6 +156,8 @@ fn ssh_forward_state(
         keepalive_secs,
         kind: "ssh",
         ssh_user: Some("ubuntu".into()),
+        // Tests run until the test body drops the state, not on a token.
+        cancel: tokio_util::sync::CancellationToken::new(),
     })
 }
 

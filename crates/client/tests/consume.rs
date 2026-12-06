@@ -169,6 +169,8 @@ async fn make_consume_state(
         keepalive_secs: None,
         kind: "tcp",
         ssh_user: None,
+        // Never cancelled: these tests drive the dial path, not shutdown.
+        cancel: tokio_util::sync::CancellationToken::new(),
     });
     state
 }
