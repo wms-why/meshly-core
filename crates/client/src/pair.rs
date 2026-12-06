@@ -60,7 +60,8 @@ const ERROR_CORRECTION: qrcode::EcLevel = qrcode::EcLevel::M;
 pub struct PairingPayload {
     /// Format version; always [`PAYLOAD_VERSION`] today.
     pub v: u32,
-    /// Control-plane server NodeID (hex or z-base32, engine accepts either).
+    /// Control-plane server NodeID (hex or unpadded base32; the engine accepts
+    /// either).
     pub srv: String,
     /// Group token shared by every client in the group.
     pub grp: String,
@@ -258,6 +259,14 @@ pub fn is_loopback_bind(bind: &str) -> bool {
                     .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()) && o.len() <= 3)
         }
     }
+}
+
+/// Decode a pairing payload from a pasted payload string.
+///
+/// Free-function form of [`PairingPayload::decode`], so an embedder that only
+/// ever imports the crate root does not need the type in scope.
+pub fn decode(text: &str) -> Result<PairingPayload, PairError> {
+    PairingPayload::decode(text)
 }
 
 /// Decode a pairing payload out of a PNG or JPEG image.
