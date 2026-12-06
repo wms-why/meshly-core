@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::alpn::{alpn_for_service, validate_service_name};
+use crate::uuid::validate_public_uuid;
 
 /// Top-level configuration.
 ///
@@ -41,6 +42,20 @@ pub struct RootConfig {
     /// and falls back to [`RelayConfig::default`] at use time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayConfig>,
+    /// Server-only: public HTTP ingress (`[http]`).
+    ///
+    /// `Some` only when the TOML contains an `[http]` section; a server that
+    /// omits it does not serve public HTTP endpoints at all, and `Publish`
+    /// frames are refused with a `ControlError`. Clients must not set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpConfig>,
+    /// Server-only: per-endpoint v1 limits (`[[publish]]`).
+    ///
+    /// v1 has **no allow-list**: any connection that passed the group-token
+    /// handshake may publish one of its own services. These rows therefore
+    /// only carry limits; a `[[publish]]` row with an unknown uuid is inert.
+    #[serde(default, rename = "publish", skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<PublishPolicyConfig>,
 
     // ---- client-only fields ----
     /// Client-only: server's Iroh NodeID (hex).
@@ -227,6 +242,14 @@ pub struct ExposeConfig {
     pub local_addr: SocketAddr,
     /// Shared secret that consumers must present to access this service.
     pub shared_secret: String,
+    /// Publish this service as `https://{uuid}.{server base domain}`.
+    ///
+    /// Absent means "group-only": the HMAC handshake is the only way in.
+    /// Present means the server may relay visitor HTTP requests to this
+    /// service after checking that the caller really is the configured
+    /// server NodeID (see `AuthRelay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
 }
 
 /// Client-side: an HTTP static file service to publish to the group.
@@ -248,6 +271,135 @@ pub struct StaticConfig {
     pub allow_directory_listing: bool,
     /// Shared secret that consumers must present to access this service.
     pub shared_secret: String,
+    /// Publish this service as `https://{uuid}.{server base domain}`.
+    /// Same semantics as [`ExposeConfig::uuid`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// Server-side: public HTTP ingress (`[http]`).
+///
+/// Requests arrive on `listen` addressed to `{uuid}.{base_domain}`; the
+/// server resolves the uuid to a provider and relays the request over the
+/// QUIC tunnel. TLS is optional: with neither `tls_cert` nor `tls_key` the
+/// listener speaks plain HTTP, which is what a co-located reverse proxy or a
+/// local end-to-end test wants.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Public base domain, e.g. `meshly-server.mysoul.fun`. The uuid is the
+    /// leftmost DNS label: `https://{uuid}.{base_domain}`.
+    pub base_domain: String,
+    /// Address the ingress listens on, e.g. `0.0.0.0:443`.
+    pub listen: SocketAddr,
+    /// PEM certificate chain for the TLS listener. Requires `tls_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for the TLS listener. Requires `tls_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Scheme published in the URL returned by `PublishOk`, i.e. what a
+    /// visitor should type.
+    ///
+    /// Defaults to `https`, which is right for the production setup (TLS
+    /// terminated by this listener or by a front proxy). Set it to `http`
+    /// only for a plaintext deployment, where `https` would be a dead link.
+    /// `X-Forwarded-Proto` always reflects the actual listener, not this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_scheme: Option<String>,
+    /// Source networks whose `CF-Connecting-IP` header is believed.
+    ///
+    /// **Empty by default: no proxy header is trusted**, so the recorded
+    /// source is always the TCP peer. Add the Cloudflare ranges (or your own
+    /// load balancer's) only when this listener is genuinely behind them;
+    /// otherwise anyone who can reach the origin can spoof the source and
+    /// bypass per-IP rate limiting. Accepts `addr/prefix` or a bare address
+    /// (`/32`, `/128`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "trusted_proxy_cidrs"
+    )]
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// Hard wall-clock cap for one visitor request, in seconds, covering
+    /// the provider dial, the response head and the whole body stream.
+    /// Defaults to 300 (5 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_secs: Option<u64>,
+}
+
+impl HttpConfig {
+    /// Whether the listener terminates TLS itself.
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert.is_some() && self.tls_key.is_some()
+    }
+
+    /// The scheme this listener actually speaks, used for
+    /// `X-Forwarded-Proto`.
+    pub fn scheme(&self) -> &'static str {
+        if self.tls_enabled() { "https" } else { "http" }
+    }
+
+    /// The scheme published to visitors (`PublishOk.url`). Defaults to
+    /// `https` even on a plaintext listener, because that listener is
+    /// normally fed by a TLS-terminating proxy.
+    pub fn public_url_scheme(&self) -> &str {
+        self.public_scheme.as_deref().unwrap_or("https")
+    }
+
+    /// Parsed `trusted_proxy_cidrs`. `validate_server` already rejected
+    /// typos; an unparseable entry here is skipped defensively.
+    pub fn trusted_proxies(&self) -> Vec<crate::net::IpCidr> {
+        self.trusted_proxy_cidrs
+            .iter()
+            .filter_map(|s| crate::net::IpCidr::parse(s).ok())
+            .collect()
+    }
+
+    /// Per-request wall-clock cap. `None` (omitted) and `0` both mean the
+    /// 300 s default; `validate_server` rejects `0` so this only guards a
+    /// hand-built config.
+    pub fn max_request(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.max_request_secs.unwrap_or(300).max(1))
+    }
+}
+
+/// Server-side: one row of the per-endpoint limit table (`[[publish]]`).
+///
+/// v1 does not use these rows as an allow-list — any group member may publish
+/// its own service. They exist so an operator can clamp a specific endpoint
+/// once its uuid is known.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishPolicyConfig {
+    /// Public uuid (canonical lowercase v4, 36 chars).
+    pub uuid: String,
+    /// Provider NodeID this row was written for. Parsed and validated, but
+    /// v1 does not gate the publish on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Concurrent in-flight requests for this uuid.
+    #[serde(default = "default_publish_max_conns")]
+    pub max_conns: u32,
+    /// Per-endpoint cap in bytes per second. `0` = unlimited. Parsed; v1
+    /// enforces concurrency, per-IP rate and timeouts, not bandwidth (see
+    /// `server/src/http.rs`).
+    #[serde(default)]
+    pub bytes_per_sec: u64,
+    /// **Response-body idle timeout** in seconds: if no frame arrives for
+    /// this long, the stream is aborted and its concurrency permit released.
+    /// This is not a response-head deadline and not a keep-alive idle limit;
+    /// the total request cap is `[http].max_request_secs`.
+    #[serde(default = "default_publish_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_publish_max_conns() -> u32 {
+    64
+}
+
+fn default_publish_idle_timeout_secs() -> u64 {
+    120
 }
 
 /// Client-side: a remote service to subscribe to and expose locally.
@@ -518,6 +670,80 @@ impl RootConfig {
                 )));
             }
         }
+        // Public HTTP ingress / per-endpoint limits. `[http]` is what makes
+        // `Publish` meaningful at all; a `[[publish]]` row without it is
+        // inert (v1 treats the rows as limits, not an allow-list).
+        if let Some(http) = &self.http {
+            if http.base_domain.is_empty() {
+                return Err(v("[http].base_domain is empty".into()));
+            }
+            if http.base_domain.contains('/')
+                || http.base_domain.contains(':')
+                || http.base_domain.contains(char::is_whitespace)
+            {
+                return Err(v(format!(
+                    "[http].base_domain {:?} must be a bare DNS name (no scheme, port, or path)",
+                    http.base_domain
+                )));
+            }
+            if let Some(scheme) = &http.public_scheme
+                && !matches!(scheme.as_str(), "http" | "https")
+            {
+                return Err(v(format!(
+                    "[http].public_scheme {scheme:?} must be \"http\" or \"https\""
+                )));
+            }
+            for entry in &http.trusted_proxy_cidrs {
+                crate::net::IpCidr::parse(entry).map_err(|err| {
+                    v(format!("[http].trusted_proxy_cidrs {entry:?}: {err}"))
+                })?;
+            }
+            if http.max_request_secs == Some(0) {
+                return Err(v("[http].max_request_secs must be > 0".into()));
+            }
+            match (&http.tls_cert, &http.tls_key) {
+                (Some(_), None) => {
+                    return Err(v("[http].tls_cert requires [http].tls_key".into()));
+                }
+                (None, Some(_)) => {
+                    return Err(v("[http].tls_key requires [http].tls_cert".into()));
+                }
+                _ => {}
+            }
+        }
+        // `[[publish]]` rows: canonical uuid, no duplicates, provider (when
+        // present) a real EndpointID, sane limits. v1 does not use the rows
+        // as an allow-list, but a typo here should still fail at load time.
+        let mut seen_published: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (idx, row) in self.publish.iter().enumerate() {
+            validate_public_uuid(&row.uuid)
+                .map_err(|err| v(format!("publish[{idx}].uuid {:?}: {err}", row.uuid)))?;
+            if !seen_published.insert(row.uuid.as_str()) {
+                return Err(v(format!(
+                    "publish[{idx}]: duplicate uuid {:?}",
+                    row.uuid
+                )));
+            }
+            if let Some(provider) = &row.provider
+                && crate::endpoint::parse_endpoint_id(provider).is_none()
+            {
+                return Err(v(format!(
+                    "publish[{idx}].provider {:?} is not a valid EndpointID \
+                     (expected 64-char hex or unpadded base32)",
+                    row.provider
+                )));
+            }
+            if row.max_conns == 0 {
+                return Err(v(format!(
+                    "publish[{idx}].max_conns must be > 0"
+                )));
+            }
+            if row.idle_timeout_secs == 0 {
+                return Err(v(format!(
+                    "publish[{idx}].idle_timeout_secs must be > 0"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -532,6 +758,20 @@ impl RootConfig {
             return Err(v(
                 "[relay] is server-only and must not appear in client configs; \
                  the reply-bandwidth cap is administered by the server operator"
+                    .into(),
+            ));
+        }
+        if self.http.is_some() {
+            return Err(v(
+                "[http] is server-only and must not appear in client configs; \
+                 the public ingress is administered by the server operator"
+                    .into(),
+            ));
+        }
+        if !self.publish.is_empty() {
+            return Err(v(
+                "[[publish]] is server-only and must not appear in client configs; \
+                 a client requests publishing with `uuid` on [[expose]] / [[static]]"
                     .into(),
             ));
         }
@@ -637,6 +877,32 @@ impl RootConfig {
                 s.user.as_deref(),
             )
             .map_err(v)?;
+        }
+
+        // Public uuids: canonical v4 shape, and unique within the client.
+        // Two services mapping to one uuid would make the server's reverse
+        // lookup ambiguous; the server rejects the second publish, but
+        // catching it here makes the failure obvious before we dial.
+        let mut seen_uuid: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for (table, name, uuid) in self
+            .expose
+            .iter()
+            .map(|e| ("expose", e.name.as_str(), e.uuid.as_deref()))
+            .chain(
+                self.static_services
+                    .iter()
+                    .map(|s| ("static", s.name.as_str(), s.uuid.as_deref())),
+            )
+        {
+            let Some(uuid) = uuid else { continue };
+            validate_public_uuid(uuid)
+                .map_err(|err| v(format!("{table} {name:?}: uuid {uuid:?}: {err}")))?;
+            if let Some(prev) = seen_uuid.insert(uuid, name) {
+                return Err(v(format!(
+                    "duplicate uuid {uuid:?}: declared for both {prev:?} and {name:?}"
+                )));
+            }
         }
 
         Ok(())
@@ -1677,5 +1943,355 @@ keepalive_secs = 0
         // they carry a value, so assert the round-trip of both states.
         assert_eq!(back.ssh_forward[0].keepalive_secs, cfg.ssh_forward[0].keepalive_secs);
         assert!(!back.is_server());
+    }
+
+    // -- Public endpoints: `uuid`, `[http]`, `[[publish]]` ---------------
+
+    const UUID_A: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+    const UUID_B: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn parses_expose_with_public_uuid() {
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+"#
+        );
+        let cfg = RootConfig::load_from_str(&cfg_str).unwrap();
+        assert_eq!(cfg.expose[0].uuid.as_deref(), Some(UUID_A));
+        // Serialisation keeps it, and an omitted uuid stays omitted.
+        let round = toml::to_string(&cfg).unwrap();
+        assert!(round.contains(UUID_A), "uuid should survive round-trip");
+    }
+
+    #[test]
+    fn rejects_malformed_public_uuid() {
+        for bad in [
+            "not-a-uuid",
+            "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
+            "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
+            "3f2a1c9e-7b4d-1a10-9c2e-6f8b1d3a5c70",
+        ] {
+            let cfg_str = format!(
+                r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{bad}"
+"#
+            );
+            let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+            match err {
+                ConfigError::Validate(msg) => assert!(
+                    msg.contains("uuid"),
+                    "error should name uuid for {bad:?}: {msg}"
+                ),
+                other => panic!("expected validate error for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_uuid_across_expose_and_static() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+uuid = "{UUID_A}"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+        match err {
+            ConfigError::Validate(msg) => assert!(msg.contains("duplicate uuid"), "msg: {msg}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uuid_does_not_occupy_the_service_name_namespace() {
+        // A `uuid` is a DNS label, not an ALPN suffix: two services with
+        // different names and different uuids are fine, and a uuid never
+        // collides with a service name.
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+
+[[expose]]
+name = "api"
+local_addr = "127.0.0.1:8081"
+shared_secret = "s"
+uuid = "{UUID_B}"
+"#
+        );
+        let cfg = RootConfig::load_from_str(&cfg_str).unwrap();
+        assert_eq!(cfg.expose.len(), 2);
+    }
+
+    #[test]
+    fn rejects_http_and_publish_sections_in_client_config() {
+        for extra in ["[http]\nbase_domain = \"example.test\"\nlisten = \"127.0.0.1:8080\"", "[[publish]]\nuuid = \"3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70\""] {
+            let cfg_str = format!(
+                r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+{extra}
+"#
+            );
+            let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+            match err {
+                ConfigError::Validate(msg) => assert!(
+                    msg.contains("server-only"),
+                    "expected server-only error, got: {msg}"
+                ),
+                other => panic!("expected validate error, got {other:?}"),
+            }
+        }
+    }
+
+    fn server_with(extra: &str) -> String {
+        format!(
+            r#"
+[common.logging]
+level = "info"
+
+[[group]]
+name = "homelab"
+group_token = "tok"
+
+{extra}
+"#
+        )
+    }
+
+    #[test]
+    fn parses_server_http_and_publish_sections() {
+        let cfg_str = server_with(&format!(
+            r#"
+[http]
+base_domain = "meshly-server.mysoul.fun"
+listen = "0.0.0.0:443"
+tls_cert = "/etc/meshly/origin.crt"
+tls_key = "/etc/meshly/origin.key"
+
+[[publish]]
+uuid = "{UUID_A}"
+provider = "{}"
+max_conns = 8
+bytes_per_sec = 1048576
+idle_timeout_secs = 30
+"#,
+            "00".repeat(32)
+        ));
+        let cfg = RootConfig::load_from_str(&cfg_str).unwrap();
+        let http = cfg.http.as_ref().expect("[http] present");
+        assert_eq!(http.base_domain, "meshly-server.mysoul.fun");
+        assert!(http.tls_enabled());
+        assert_eq!(http.scheme(), "https");
+        assert_eq!(cfg.publish.len(), 1);
+        assert_eq!(cfg.publish[0].max_conns, 8);
+
+        // Defaults fill in when the optional limit keys are absent.
+        let cfg_str = server_with(&format!(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+
+[[publish]]
+uuid = "{UUID_A}"
+"#
+        ));
+        let cfg = RootConfig::load_from_str(&cfg_str).unwrap();
+        assert!(!cfg.http.as_ref().unwrap().tls_enabled());
+        // The published URL is https by default even on a plaintext
+        // listener; the operator can opt into `http` explicitly.
+        assert_eq!(cfg.http.as_ref().unwrap().public_url_scheme(), "https");
+        assert_eq!(cfg.publish[0].max_conns, 64);
+        assert_eq!(cfg.publish[0].idle_timeout_secs, 120);
+        assert_eq!(cfg.publish[0].bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn parses_proxy_trust_and_request_cap() {
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+trusted_proxy_cidrs = ["173.245.48.0/20", "127.0.0.1", "2400:cb00::/32"]
+max_request_secs = 42
+"#,
+        );
+        let cfg = RootConfig::load_from_str(&cfg_str).unwrap();
+        let http = cfg.http.expect("[http] present");
+        let parsed = http.trusted_proxies();
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].contains("173.245.50.1".parse().unwrap()));
+        assert!(parsed[1].contains("127.0.0.1".parse().unwrap()));
+        assert!(parsed[2].contains("2400:cb00::1".parse().unwrap()));
+        assert_eq!(http.max_request(), std::time::Duration::from_secs(42));
+
+        // Defaults: trust nobody, 300 s cap.
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+"#,
+        );
+        let http = RootConfig::load_from_str(&cfg_str).unwrap().http.unwrap();
+        assert!(http.trusted_proxies().is_empty());
+        assert_eq!(http.max_request(), std::time::Duration::from_secs(300));
+    }
+
+    #[test]
+    fn rejects_bad_proxy_trust_and_zero_request_cap() {
+        for extra in [
+            "trusted_proxy_cidrs = [\"nope\"]",
+            "trusted_proxy_cidrs = [\"10.0.0.0/33\"]",
+            "max_request_secs = 0",
+        ] {
+            let cfg_str = server_with(&format!(
+                r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+{extra}
+"#
+            ));
+            let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validate(_)),
+                "{extra} should be rejected, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_half_configured_tls() {
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+tls_cert = "/etc/meshly/origin.crt"
+"#,
+        );
+        let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+        match err {
+            ConfigError::Validate(msg) => assert!(msg.contains("tls_key"), "msg: {msg}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_base_domain() {
+        for bad in ["https://example.test", "example.test:443", "example.test/path", ""] {
+            let cfg_str = server_with(&format!(
+                r#"
+[http]
+base_domain = "{bad}"
+listen = "127.0.0.1:8080"
+"#
+            ));
+            let err = RootConfig::load_from_str(&cfg_str).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validate(_)),
+                "base_domain {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_publish_rows() {
+        // Duplicate uuid.
+        let cfg_str = server_with(&format!(
+            r#"
+[[publish]]
+uuid = "{UUID_A}"
+
+[[publish]]
+uuid = "{UUID_A}"
+"#
+        ));
+        assert!(matches!(
+            RootConfig::load_from_str(&cfg_str),
+            Err(ConfigError::Validate(_))
+        ));
+
+        // Malformed uuid.
+        let cfg_str = server_with(
+            r#"
+[[publish]]
+uuid = "nope"
+"#,
+        );
+        assert!(matches!(
+            RootConfig::load_from_str(&cfg_str),
+            Err(ConfigError::Validate(_))
+        ));
+
+        // Malformed provider NodeID.
+        let cfg_str = server_with(&format!(
+            r#"
+[[publish]]
+uuid = "{UUID_A}"
+provider = "not-a-node-id"
+"#
+        ));
+        assert!(matches!(
+            RootConfig::load_from_str(&cfg_str),
+            Err(ConfigError::Validate(_))
+        ));
+
+        // Zero limits are rejected: they would either strand every request
+        // (max_conns = 0) or divide by an idle timeout of zero.
+        for extra in [
+            format!("[[publish]]\nuuid = \"{UUID_A}\"\nmax_conns = 0"),
+            format!("[[publish]]\nuuid = \"{UUID_A}\"\nidle_timeout_secs = 0"),
+        ] {
+            let cfg_str = server_with(&extra);
+            assert!(matches!(
+                RootConfig::load_from_str(&cfg_str),
+                Err(ConfigError::Validate(_))
+            ));
+        }
     }
 }

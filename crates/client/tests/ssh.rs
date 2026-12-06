@@ -105,6 +105,7 @@ async fn spawn_ssh_provider(
             local_addr: backend_addr,
             shared_secret: secret.to_vec(),
             user: Some("ubuntu".into()),
+            server_node_id: iroh::SecretKey::generate().public(),
         }),
     });
     let dir = tempdir().unwrap();

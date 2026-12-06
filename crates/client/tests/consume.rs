@@ -112,6 +112,8 @@ async fn spawn_expose_provider(
             name: service.to_string(),
             local_addr: backend_addr,
             shared_secret: secret.to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         }),
     });
     let dir = tempdir().unwrap();

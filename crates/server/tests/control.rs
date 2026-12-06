@@ -25,7 +25,8 @@ use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::config::GroupConfig;
 use meshly_core_common::protocol::{
-    Frame, Hello, HelloOk, Register, RegisterOk, Subscribe, SubscribeOk,
+    Frame, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk, Subscribe, SubscribeOk,
+    Unpublish, UnpublishOk,
 };
 
 use crate::control::{ControlConfig, ControlHandler};
@@ -33,6 +34,8 @@ use crate::registry::ServerState;
 
 const TEST_GROUP_TOKEN: &str = "test-group-token";
 const TEST_GROUP_NAME: &str = "default";
+const PUBLIC_DOMAIN: &str = "meshly-server.test";
+const PUBLIC_UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
 
 /// Build a `ServerState` with a single group that accepts `TEST_GROUP_TOKEN`.
 fn make_state() -> Arc<ServerState> {
@@ -53,6 +56,8 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
         config: ControlConfig {
             heartbeat_interval: Duration::from_secs(3600),
             heartbeat_timeout: Duration::from_secs(1800),
+            public_scheme: "https",
+            public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
     })
 }
@@ -400,6 +405,488 @@ async fn server_returns_subscribe_err_when_service_unknown() {
             );
         }
         other => panic!("expected SubscribeOk with None provider, got {other:?}"),
+    }
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+// ----------------------------------------------------------------------
+// Public endpoints: Publish / Unpublish over the control plane
+// ----------------------------------------------------------------------
+
+/// Bind a server with `state` and one client endpoint, then connect and
+/// complete `Hello`. Returns `(server_endpoint, router, client_endpoint,
+/// connection)`; the caller must keep all four alive.
+async fn open_control(
+    state: Arc<ServerState>,
+) -> (
+    iroh::Endpoint,
+    iroh::protocol::Router,
+    iroh::Endpoint,
+    iroh::endpoint::Connection,
+) {
+    let dir = tempdir().unwrap();
+    let (server_ep, router) = common::test_provider(
+        dir.path(),
+        meshly_core_common::alpn::alpn_control(),
+        make_handler(state),
+    )
+    .await
+    .unwrap();
+    let server_addr = server_ep.addr();
+
+    let client_dir = tempdir().unwrap();
+    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let conn = client_ep
+        .connect(server_addr, b"meshly-core/control")
+        .await
+        .expect("connect to control plane");
+
+    let (mut s, mut r) = conn.open_bi().await.expect("open bi for hello");
+    Frame::Hello(Hello {
+        group_token: TEST_GROUP_TOKEN.into(),
+        client_info: "test/0.1".into(),
+    })
+    .write_to(&mut s)
+    .await
+    .expect("write hello");
+    match read_frame(&mut r).await {
+        Frame::HelloOk(_) => {}
+        other => panic!("expected HelloOk, got {other:?}"),
+    }
+    s.shutdown().await.ok();
+    (server_ep, router, client_ep, conn)
+}
+
+/// One request/response exchange on a fresh bi-stream.
+async fn command(conn: &iroh::endpoint::Connection, frame: Frame) -> Frame {
+    let (mut s, mut r) = conn.open_bi().await.expect("open bi for command");
+    frame.write_to(&mut s).await.expect("write command");
+    let resp = read_frame(&mut r).await;
+    s.shutdown().await.ok();
+    resp
+}
+
+#[tokio::test]
+async fn publish_registers_a_public_endpoint() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+    let provider = client_ep.secret_key().public();
+
+    let reg = command(
+        &conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+
+    let resp = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    match resp {
+        Frame::PublishOk(PublishOk { service, uuid, url }) => {
+            assert_eq!(service, "web");
+            assert_eq!(uuid, PUBLIC_UUID);
+            assert_eq!(url, format!("https://{PUBLIC_UUID}.{PUBLIC_DOMAIN}"));
+        }
+        other => panic!("expected PublishOk, got {other:?}"),
+    }
+
+    let entry = state
+        .lookup_public(PUBLIC_UUID)
+        .expect("uuid should resolve after publish");
+    assert_eq!(entry.service, "web");
+    assert_eq!(entry.group, TEST_GROUP_NAME);
+    assert_eq!(entry.provider_id, provider);
+
+    // Re-publishing the same triple is idempotent (this is what a control
+    // reconnect does) and keeps the same URL.
+    let again = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    assert!(matches!(again, Frame::PublishOk(_)), "got {again:?}");
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn publish_rejects_uuid_already_taken_by_another_service() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+
+    for service in ["web", "api"] {
+        let reg = command(
+            &conn,
+            Frame::Register(Register {
+                service: service.into(),
+            }),
+        )
+        .await;
+        assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+    }
+
+    let first = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    assert!(matches!(first, Frame::PublishOk(_)), "got {first:?}");
+
+    let second = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "api".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    match second {
+        Frame::ControlError { code, reason } => {
+            assert_eq!(code, 4, "publish errors use code 4");
+            assert!(reason.contains("publish failed"), "reason: {reason}");
+        }
+        other => panic!("expected ControlError, got {other:?}"),
+    }
+    // The original mapping is untouched.
+    assert_eq!(state.lookup_public(PUBLIC_UUID).unwrap().service, "web");
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn publish_rejects_a_service_the_caller_does_not_own() {
+    let state = make_state();
+    let (_server_ep, router, owner_ep, owner_conn) = open_control(state.clone()).await;
+    let owner_id = owner_ep.secret_key().public();
+
+    // The owner registers "web"...
+    let reg = command(
+        &owner_conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+
+    // ...and a second client in the same group tries to publish it.
+    let dir = tempdir().unwrap();
+    let (other_ep, _key) = common::test_endpoint(dir.path()).await.unwrap();
+    let other_conn = other_ep
+        .connect(_server_ep.addr(), b"meshly-core/control")
+        .await
+        .expect("second client connects");
+    let (mut s, mut r) = other_conn.open_bi().await.unwrap();
+    Frame::Hello(Hello {
+        group_token: TEST_GROUP_TOKEN.into(),
+        client_info: "test/0.2".into(),
+    })
+    .write_to(&mut s)
+    .await
+    .unwrap();
+    assert!(matches!(read_frame(&mut r).await, Frame::HelloOk(_)));
+    s.shutdown().await.ok();
+
+    let resp = command(
+        &other_conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    match resp {
+        Frame::ControlError { code, reason } => {
+            assert_eq!(code, 4);
+            assert!(
+                reason.contains("different provider") || reason.contains("not registered"),
+                "reason: {reason}"
+            );
+        }
+        other => panic!("expected ControlError, got {other:?}"),
+    }
+    assert!(
+        state.lookup_public(PUBLIC_UUID).is_none(),
+        "a non-owner publish must not create a mapping"
+    );
+    assert_eq!(
+        state.lookup_service(TEST_GROUP_NAME, "web"),
+        Some(owner_id),
+        "ownership must not change"
+    );
+
+    drop(other_conn);
+    drop(other_ep);
+    drop(owner_conn);
+    drop(owner_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn publish_rejects_a_non_canonical_uuid() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+
+    let reg = command(
+        &conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+
+    for bad in [
+        "not-a-uuid",
+        "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
+        "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
+    ] {
+        let resp = command(
+            &conn,
+            Frame::Publish(Publish {
+                service: "web".into(),
+                uuid: bad.into(),
+            }),
+        )
+        .await;
+        match resp {
+            Frame::ControlError { code, .. } => assert_eq!(code, 4),
+            other => panic!("expected ControlError for {bad:?}, got {other:?}"),
+        }
+    }
+    assert!(state.lookup_public(PUBLIC_UUID).is_none());
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+
+    let reg = command(
+        &conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+    let pubresp = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    assert!(matches!(pubresp, Frame::PublishOk(_)), "got {pubresp:?}");
+
+    let resp = command(
+        &conn,
+        Frame::Unpublish(Unpublish {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    match resp {
+        Frame::UnpublishOk(UnpublishOk { service }) => assert_eq!(service, "web"),
+        other => panic!("expected UnpublishOk, got {other:?}"),
+    }
+    assert!(state.lookup_public(PUBLIC_UUID).is_none());
+    assert!(
+        state.lookup_service(TEST_GROUP_NAME, "web").is_some(),
+        "unpublish must not unregister the service"
+    );
+
+    // Revoking someone else's published service is refused; a service that
+    // was never published is an idempotent success.
+    let other_dir = tempdir().unwrap();
+    let (other_ep, _k) = common::test_endpoint(other_dir.path()).await.unwrap();
+    let other_conn = other_ep
+        .connect(_server_ep.addr(), b"meshly-core/control")
+        .await
+        .unwrap();
+    let (mut s, mut r) = other_conn.open_bi().await.unwrap();
+    Frame::Hello(Hello {
+        group_token: TEST_GROUP_TOKEN.into(),
+        client_info: "test/0.2".into(),
+    })
+    .write_to(&mut s)
+    .await
+    .unwrap();
+    assert!(matches!(read_frame(&mut r).await, Frame::HelloOk(_)));
+    s.shutdown().await.ok();
+
+    let resp = command(
+        &other_conn,
+        Frame::Unpublish(Unpublish {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    match resp {
+        Frame::ControlError { code, .. } => assert_eq!(code, 5),
+        other => panic!("expected ControlError, got {other:?}"),
+    }
+
+    drop(other_conn);
+    drop(other_ep);
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn publish_is_refused_when_the_server_has_no_http_ingress() {
+    let state = make_state();
+    let dir = tempdir().unwrap();
+    let handler = Arc::new(ControlHandler {
+        state: state.clone(),
+        config: ControlConfig {
+            heartbeat_interval: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_secs(1800),
+            public_scheme: "https",
+            // No `[http]` section: public publishing is disabled.
+            public_base_domain: None,
+        },
+    });
+    let (server_ep, router) = common::test_provider(
+        dir.path(),
+        meshly_core_common::alpn::alpn_control(),
+        handler,
+    )
+    .await
+    .unwrap();
+
+    let client_dir = tempdir().unwrap();
+    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let conn = client_ep
+        .connect(server_ep.addr(), b"meshly-core/control")
+        .await
+        .unwrap();
+    let (mut s, mut r) = conn.open_bi().await.unwrap();
+    Frame::Hello(Hello {
+        group_token: TEST_GROUP_TOKEN.into(),
+        client_info: "test/0.1".into(),
+    })
+    .write_to(&mut s)
+    .await
+    .unwrap();
+    assert!(matches!(read_frame(&mut r).await, Frame::HelloOk(_)));
+    s.shutdown().await.ok();
+
+    let reg = command(
+        &conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+
+    let resp = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    match resp {
+        Frame::ControlError { code, reason } => {
+            assert_eq!(code, 4);
+            assert!(reason.contains("not enabled"), "reason: {reason}");
+        }
+        other => panic!("expected ControlError, got {other:?}"),
+    }
+    assert!(state.lookup_public(PUBLIC_UUID).is_none());
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn dropping_a_session_garbage_collects_its_public_endpoint() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+
+    let reg = command(
+        &conn,
+        Frame::Register(Register {
+            service: "web".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(reg, Frame::RegisterOk(_)), "got {reg:?}");
+    let pubresp = command(
+        &conn,
+        Frame::Publish(Publish {
+            service: "web".into(),
+            uuid: PUBLIC_UUID.into(),
+        }),
+    )
+    .await;
+    assert!(matches!(pubresp, Frame::PublishOk(_)), "got {pubresp:?}");
+
+    let group = state.group(TEST_GROUP_NAME).unwrap();
+    state.drop_session(&group, client_ep.secret_key().public());
+
+    assert!(state.lookup_public(PUBLIC_UUID).is_none());
+    assert!(state.lookup_service(TEST_GROUP_NAME, "web").is_none());
+
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn register_rejects_a_name_that_would_break_the_alpn_scheme() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+
+    // `register_service` now runs the same `validate_service_name` the
+    // config and `alpn_for_service` use, instead of only `len <= 32`.
+    for bad in ["Bad Name!", "SSH", "control", "ssh_22", "-web"] {
+        let resp = command(
+            &conn,
+            Frame::Register(Register {
+                service: bad.into(),
+            }),
+        )
+        .await;
+        match resp {
+            Frame::ControlError { code, reason } => {
+                assert_eq!(code, 3, "register errors use code 3");
+                assert!(reason.contains("register failed"), "reason: {reason}");
+            }
+            other => panic!("expected ControlError for {bad:?}, got {other:?}"),
+        }
+        assert!(state.lookup_service(TEST_GROUP_NAME, bad).is_none());
     }
 
     drop(conn);

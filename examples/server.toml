@@ -47,3 +47,31 @@ bytes_per_sec = 102400      # 100 KiB/s default when enabled
 # node_id       = "0123456789abcdef..."
 # bytes_per_sec = 0         # unlimited for VIP consumers (only effective
 #                            # when the master switch is on)
+
+# Public HTTP ingress. Omit `[http]` to serve no public endpoints at all.
+# `*.{base_domain}` must resolve to this host. Without `tls_cert`/`tls_key`
+# the listener is plain HTTP (fine behind a TLS-terminating proxy, and what
+# the local end-to-end test uses).
+[http]
+base_domain = "meshly-server.mysoul.fun"
+listen      = "127.0.0.1:8088"
+# tls_cert  = "/etc/meshly/origin.crt"
+# tls_key   = "/etc/meshly/origin.key"
+# Scheme used in published URLs. Defaults to https (right when a TLS proxy
+# or the listener above terminates TLS); set "http" for a plaintext run.
+# public_scheme = "http"
+#
+# Cloudflare's ranges, only when this listener is behind Cloudflare. Empty
+# (default) trusts no proxy header at all.
+# trusted_proxy_cidrs = ["173.245.48.0/20", "2400:cb00::/32"]
+# max_request_secs = 300
+
+# Per-endpoint limits. v1 has no allow-list; these rows only clamp an
+# endpoint once its uuid is known. `provider` is parsed but not enforced.
+#
+# [[publish]]
+# uuid              = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
+# provider          = "0000000000000000000000000000000000000000000000000000000000000000"
+# max_conns         = 64
+# bytes_per_sec     = 1048576
+# idle_timeout_secs = 120

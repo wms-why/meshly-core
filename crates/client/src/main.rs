@@ -35,6 +35,9 @@ enum Command {
     Id(IdArgs),
     /// Run the client (default if no subcommand is given).
     Run(RunArgs),
+    /// Print a fresh v4 uuid for a public endpoint (`uuid` in
+    /// `[[expose]]` / `[[static]]`). Writes nothing to disk.
+    Uuid,
     /// Produce or read a pairing QR code for one exposed service.
     Pair(PairArgs),
     /// Update this binary from the published `meshly-core` release.
@@ -171,6 +174,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Command::Pair(args) => {
             run_pair(args)?;
+        }
+        Command::Uuid => {
+            println!("{}", meshly_core_common::new_public_uuid());
         }
         Command::Update(args) => {
             return self_update::run_update(args).await;
@@ -437,11 +443,13 @@ fn print_status(cfg: &RootConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
         "expose": cfg.expose.iter().map(|e| serde_json::json!({
             "name": e.name,
             "local_addr": e.local_addr.to_string(),
+            "uuid": e.uuid,
         })).collect::<Vec<_>>(),
         "static": cfg.static_services.iter().map(|s| serde_json::json!({
             "name": s.name,
             "root_dir": s.root_dir.display().to_string(),
             "allow_directory_listing": s.allow_directory_listing,
+            "uuid": s.uuid,
         })).collect::<Vec<_>>(),
         "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
             "name": s.name,

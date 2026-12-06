@@ -32,7 +32,7 @@ use tracing::{debug, info, warn};
 
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::handshake::{ServerHandshake, dial_backend, server_handshake};
+use crate::handshake::{ServeContext, ServerHandshake, dial_backend, server_handshake};
 
 /// How long to wait for the local `sshd` to accept a connection before
 /// giving up on a stream.
@@ -67,6 +67,12 @@ pub struct SshSpec {
     pub shared_secret: Vec<u8>,
     /// Optional login hint, for display only.
     pub user: Option<String>,
+    /// NodeID of the server this client is configured with.
+    ///
+    /// `[[ssh]]` is never public in v1 (there is no `uuid` field), so this
+    /// is only used to reject a relayed peer with a precise `AuthErr`
+    /// instead of a generic protocol error.
+    pub server_node_id: iroh::EndpointId,
 }
 
 /// Per-service `ProtocolHandler` for an `[[ssh]]` service.
@@ -106,14 +112,14 @@ impl SshHandler {
         // the same connection are authenticated by association, which
         // matches how `[[expose]]` behaves.
         let (send, recv) = conn.accept_bi().await?;
-        let (recv, send) = match server_handshake(
+        let ctx = ServeContext {
             service,
-            &self.spec.shared_secret,
-            send,
-            recv,
-        )
-        .await
-        {
+            shared_secret: &self.spec.shared_secret,
+            server_node_id: self.spec.server_node_id,
+            // v1 has no public SSH: `AuthRelay` is always denied here.
+            public: false,
+        };
+        let (recv, send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
             ServerHandshake::Authenticated { recv, send } => (recv, send),
             ServerHandshake::Rejected(why) => {
                 debug!(service, why, "ssh: handshake rejected");
@@ -163,6 +169,7 @@ mod tests {
             local_addr: addr("127.0.0.1:22"),
             shared_secret: b"s".to_vec(),
             user: Some("root".into()),
+            server_node_id: iroh::SecretKey::generate().public(),
         };
         assert_eq!(spec.local_addr.port(), 22, "precondition: backend is on 22");
         let hint = render_connect_hint(spec.user.as_deref(), addr("127.0.0.1:49213"));
