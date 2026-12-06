@@ -33,6 +33,9 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 hex.workspace = true
+# Unpadded RFC 4648 base32 for `id --base32` / `node_id_base32`; the same
+# encoding iroh's `PublicKey: FromStr` accepts.
+data-encoding = "2"
 qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"] }
 rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
