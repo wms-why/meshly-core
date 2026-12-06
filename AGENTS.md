@@ -228,6 +228,12 @@ raw byte bridge):
 - **Never escalate privileges.** A read-only install directory is an error
   telling the user to re-run with sudo or set `MESHLY_INSTALL_DIR`, never a
   password prompt.
+- **The `.zip` extractor only exists under `#[cfg(windows)]`.** Nothing on
+  Linux/macOS type-checks it, so an error there waits until the Windows
+  release job runs (this is how v0.1.1 shipped a red Windows build: `zip` 9's
+  `file_names()` yields `ZipResult<Cow<'_, str>>`, not `&str`). `ci.yml`
+  `cargo check`s the Windows and macOS targets on every push — keep those
+  jobs, and check a `cfg(windows)` edit by hand before pushing a tag.
 - `std::env::set_var` is unsafe in edition 2024 and env is process-global:
   tests that touch `MESHLY_*` serialise on a mutex (see
   `crates/client/tests/update.rs`), and the integration suite never reaches the

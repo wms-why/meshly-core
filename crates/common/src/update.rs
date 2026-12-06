@@ -984,13 +984,17 @@ fn extract_zip_member(archive: &Path, member: &str, out: &mut dyn Write) -> Resu
         .with_context(|| format!("read zip archive {}", archive.display()))?;
     let mut names = Vec::with_capacity(zip.len());
     for name in zip.file_names() {
+        // `file_names` yields `ZipResult<Cow<str>>`: a name the archive cannot
+        // decode is a broken (or hostile) archive, not something to skip past.
+        let name = name
+            .with_context(|| format!("read an entry name of {}", archive.display()))?;
         // A Windows path with `..\` would not be caught by `Path` parsing on
         // unix, so reject backslashes outright: release archives are flat.
         if name.contains('\\') {
             bail!("refusing archive entry with a backslash in its name: {name}");
         }
-        validate_member_path(Path::new(name))?;
-        names.push(name.to_string());
+        validate_member_path(Path::new(name.as_ref()))?;
+        names.push(name.into_owned());
     }
     let chosen = names
         .iter()
