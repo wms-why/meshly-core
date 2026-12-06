@@ -71,3 +71,32 @@ fn node_id_base32_matches_cli_flag_and_parses_back() {
     let parsed: iroh::PublicKey = base32.parse().expect("iroh parses unpadded base32");
     assert_eq!(parsed.to_string(), hex);
 }
+
+/// `meshly-core-client uuid` must print a value the client config accepts.
+/// It writes no file, so it is safe to run without an identity.
+#[test]
+fn uuid_subcommand_prints_a_canonical_public_uuid() {
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_meshly-core-client"))
+            .arg("uuid")
+            .output()
+            .expect("run meshly-core-client uuid");
+        assert!(
+            out.status.success(),
+            "uuid failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("stdout is utf-8")
+            .trim()
+            .to_string()
+    };
+
+    let a = run();
+    let b = run();
+    assert_ne!(a, b, "each invocation must mint a fresh uuid");
+    assert!(
+        meshly_core_common::validate_public_uuid(&a).is_ok(),
+        "CLI printed a uuid the config would reject: {a}"
+    );
+}

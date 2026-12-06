@@ -23,6 +23,7 @@ subtle.workspace = true
 hex.workspace = true
 bytes.workspace = true
 futures.workspace = true
+rand.workspace = true
 
 # Self-update engine.
 reqwest.workspace = true

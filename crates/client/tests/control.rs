@@ -351,6 +351,7 @@ async fn register_with_server_registers_multiple_services_in_order() {
         TEST_GROUP_TOKEN,
         "test/0.1",
         &services,
+        &[],
     )
     .await
     .expect("register_with_server should succeed");
@@ -408,6 +409,7 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
         TEST_GROUP_TOKEN,
         "test/0.1",
         &services,
+        &[],
     )
     .await
     .expect_err("register_with_server should fail when one service is rejected");

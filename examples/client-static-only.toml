@@ -24,6 +24,9 @@ name                    = "files"
 root_dir                = "/Users/me/photos"
 allow_directory_listing = true
 shared_secret           = "long-random-string-shared-with-grantees"
+# Optional public endpoint: https://{uuid}.{server base domain}. Generate a
+# uuid with `meshly-core-client uuid`; omit the key for group-only access.
+# uuid                  = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
 
 [reconnect]
 initial_backoff_ms = 50

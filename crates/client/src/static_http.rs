@@ -25,9 +25,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::protocol::{
-    AUTH_ERR_BAD_PROOF, AuthErr, AuthNonce, AuthOk, AuthProof, Frame, verify_proof,
-};
+use crate::handshake::{ServeContext, ServerHandshake, server_handshake};
 
 /// Description of one HTTP static service.
 #[derive(Debug, Clone)]
@@ -36,6 +34,11 @@ pub struct StaticSpec {
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
     pub shared_secret: Vec<u8>,
+    /// NodeID of the server this client is configured with; the only peer
+    /// allowed to use the relay (`AuthRelay`) path.
+    pub server_node_id: iroh::EndpointId,
+    /// Whether the config gave this service a `uuid`.
+    pub public: bool,
 }
 
 /// Per-service ProtocolHandler that serves HTTP/1.1 from `spec.root_dir`.
@@ -62,49 +65,25 @@ impl StaticHandler {
         info!(service = %self.spec.name, remote = %conn.remote_id().fmt_short(),
             "static: incoming connection");
 
-        // 1. Accept the first stream and run the auth handshake (mirrors expose).
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        // The consumer must send `AuthHello` first to trigger our
-        // `accept_bi()` returning (Quinn's bi-stream handshake only
-        // progresses once the caller of `open_bi()` writes to its
-        // SendStream). We read and discard the AuthHello marker
-        // before proceeding; anything else here is a protocol error
-        // and we bail out cleanly.
-        match Frame::read_from(&mut recv).await? {
-            Frame::AuthHello => {}
-            other => {
-                warn!(service = %self.spec.name, got = ?other,
-                    "static: expected AuthHello as first frame");
-                return Ok(());
-            }
-        }
-        // Send nonce.
-        let mut nonce = [0u8; 32];
-        rand::Rng::fill(&mut rand::rngs::OsRng, &mut nonce[..]);
-        Frame::AuthNonce(AuthNonce { nonce }).write_to(&mut send).await?;
-
-        // Receive proof.
-        let proof_frame = Frame::read_from(&mut recv).await?;
-        let proof = match proof_frame {
-            Frame::AuthProof(AuthProof { mac }) => mac,
-            _ => {
-                warn!(service = %self.spec.name, got = ?proof_frame,
-                    "static: expected AuthProof");
+        // 1. Accept the first stream and run the shared handshake. This
+        //    accepts both the HMAC path (group consumers) and, when the
+        //    service is public, the server relay path (`AuthRelay`) — the
+        //    latter is what makes https://{uuid}.{domain} work without a
+        //    shared secret.
+        let (send, recv) = conn.accept_bi().await?;
+        let ctx = ServeContext {
+            service: &self.spec.name,
+            shared_secret: &self.spec.shared_secret,
+            server_node_id: self.spec.server_node_id,
+            public: self.spec.public,
+        };
+        let (recv, mut send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
+            ServerHandshake::Authenticated { recv, send } => (recv, send),
+            ServerHandshake::Rejected(why) => {
+                debug!(service = %self.spec.name, why, "static: handshake rejected");
                 return Ok(());
             }
         };
-        if !verify_proof(&self.spec.shared_secret, &self.spec.name, &nonce, &proof) {
-            warn!(service = %self.spec.name, "static: bad HMAC proof");
-            let _ = Frame::AuthErr(AuthErr {
-                code: AUTH_ERR_BAD_PROOF,
-                reason: "bad HMAC proof".into(),
-            })
-            .write_to(&mut send)
-            .await;
-            let _ = send.shutdown().await;
-            return Ok(());
-        }
-        Frame::AuthOk(AuthOk).write_to(&mut send).await?;
         debug!(service = %self.spec.name, "static: auth ok");
 
         // 2. Serve HTTP requests on this bi-stream until the peer closes.
@@ -702,6 +681,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "GET".into(),
@@ -755,6 +736,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "GET".into(),
@@ -802,6 +785,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "POST".into(),
@@ -843,6 +828,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "HEAD".into(),
@@ -887,6 +874,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "GET".into(),
@@ -930,6 +919,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "GET".into(),
@@ -1056,6 +1047,8 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             shared_secret: b"unused".to_vec(),
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
         };
         let req = Request {
             method: "GET".into(),

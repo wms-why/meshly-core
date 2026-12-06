@@ -19,6 +19,8 @@ mod common;
 // `register_with_server`. We don't call `register_with_server` from any
 // test, but the module must still compile, so re-include `static_http.rs`
 // here too.
+#[path = "../../client/src/handshake.rs"]
+mod handshake;
 #[path = "../../client/src/static_http.rs"]
 mod static_http;
 #[path = "../../client/src/expose.rs"]
@@ -37,6 +39,7 @@ use tokio::net::TcpListener;
 use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::protocol::{
     compute_proof, AuthNonce, AuthOk, AuthProof, AuthErr, Frame, AUTH_ERR_BAD_PROOF,
+    AUTH_ERR_RELAY_DENIED,
 };
 
 use crate::expose::{ExposeHandler, ExposeSpec};
@@ -87,11 +90,35 @@ async fn spawn_expose_provider(
     backend_addr: SocketAddr,
     lookup: Arc<MemoryLookup>,
 ) -> (iroh::Endpoint, Router) {
+    spawn_expose_provider_with(
+        service,
+        secret,
+        backend_addr,
+        lookup,
+        iroh::SecretKey::generate().public(),
+        false,
+    )
+    .await
+}
+
+/// Same, but with an explicit relay policy: `server_node_id` is the only
+/// NodeID allowed to use `AuthRelay`, and `public` says whether the service
+/// carries a uuid.
+async fn spawn_expose_provider_with(
+    service: &str,
+    secret: &[u8],
+    backend_addr: SocketAddr,
+    lookup: Arc<MemoryLookup>,
+    server_node_id: iroh::EndpointId,
+    public: bool,
+) -> (iroh::Endpoint, Router) {
     let handler = Arc::new(ExposeHandler {
         spec: Arc::new(ExposeSpec {
             name: service.to_string(),
             local_addr: backend_addr,
             shared_secret: secret.to_vec(),
+            server_node_id,
+            public,
         }),
     });
     let dir = tempdir().unwrap();
@@ -197,6 +224,146 @@ where
         Ok(Err(_)) => AuthFailOutcome::Closed,
         Err(_) => AuthFailOutcome::Closed,
     }
+}
+
+// ----------------------------------------------------------------------
+// Relay path: `AuthRelay` from the configured server NodeID
+// ----------------------------------------------------------------------
+//
+// The same handler serves two very different peers: a group consumer with
+// the HMAC secret, and the server relaying a public HTTP request. The
+// second path must be *strictly* gated: configured NodeID only, public
+// service only.
+
+/// Open a bi-stream to `provider_ep` and send `AuthRelay` as the first
+/// frame. Returns `(send, recv)`.
+async fn open_relay_stream(
+    relay: &iroh::Endpoint,
+    provider_addr: iroh::EndpointAddr,
+    service: &str,
+) -> (
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+) {
+    let conn = tokio::time::timeout(
+        Duration::from_secs(15),
+        relay.connect(provider_addr, &alpn_for_service(service).unwrap()),
+    )
+    .await
+    .expect("connect timed out")
+    .expect("connect to provider");
+    let (mut send, recv) = tokio::time::timeout(Duration::from_secs(15), conn.open_bi())
+        .await
+        .expect("open_bi timed out")
+        .expect("open bi");
+    Frame::AuthRelay.write_to(&mut send).await.expect("write AuthRelay");
+    (send, recv)
+}
+
+#[tokio::test]
+async fn relay_from_the_configured_server_is_accepted_for_a_public_service() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let backend_addr = spawn_echo_backend().await;
+
+    // The relay endpoint plays the server: its NodeID is what the provider
+    // is configured with.
+    let relay = make_consumer(lookup.clone()).await;
+    let relay_id = relay.secret_key().public();
+
+    let (provider_ep, router) = spawn_expose_provider_with(
+        TEST_SERVICE,
+        TEST_SECRET,
+        backend_addr,
+        lookup,
+        relay_id,
+        true,
+    )
+    .await;
+
+    let (mut send, mut recv) =
+        open_relay_stream(&relay, provider_ep.addr(), TEST_SERVICE).await;
+
+    match tokio::time::timeout(Duration::from_secs(10), Frame::read_from(&mut recv))
+        .await
+        .expect("read AuthOk timed out")
+        .expect("read AuthOk")
+    {
+        Frame::AuthOk(AuthOk) => {}
+        Frame::AuthErr(e) => panic!("relay should be accepted, got AuthErr: {e:?}"),
+        other => panic!("expected AuthOk, got {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let payload = b"relay-ok";
+    send.write_all(payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut got))
+        .await
+        .expect("read_exact timed out")
+        .expect("read_exact failed");
+    assert_eq!(got, payload, "relay tunnel should reach the backend");
+
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn relay_from_an_unconfigured_peer_is_rejected() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let backend_addr = spawn_echo_backend().await;
+
+    // Provider is configured with some other NodeID, so *this* relay is
+    // not the server it trusts — even though it knows a valid uuid would
+    // have been published.
+    let relay = make_consumer(lookup.clone()).await;
+    let (provider_ep, router) = spawn_expose_provider_with(
+        TEST_SERVICE,
+        TEST_SECRET,
+        backend_addr,
+        lookup,
+        iroh::SecretKey::generate().public(),
+        true,
+    )
+    .await;
+
+    let (_send, mut recv) = open_relay_stream(&relay, provider_ep.addr(), TEST_SERVICE).await;
+    match read_auth_fail_outcome(&mut recv, Duration::from_secs(5)).await {
+        AuthFailOutcome::ErrFrame(e) => {
+            assert_eq!(e.code, AUTH_ERR_RELAY_DENIED, "reason: {}", e.reason);
+        }
+        AuthFailOutcome::Closed | AuthFailOutcome::ConnectionLost => {}
+    }
+
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn relay_is_rejected_for_a_group_only_service() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let backend_addr = spawn_echo_backend().await;
+
+    // Correct server NodeID, but the service has no `uuid`: v1 must not
+    // expose non-public services through the relay.
+    let relay = make_consumer(lookup.clone()).await;
+    let relay_id = relay.secret_key().public();
+    let (provider_ep, router) = spawn_expose_provider_with(
+        TEST_SERVICE,
+        TEST_SECRET,
+        backend_addr,
+        lookup,
+        relay_id,
+        false,
+    )
+    .await;
+
+    let (_send, mut recv) = open_relay_stream(&relay, provider_ep.addr(), TEST_SERVICE).await;
+    match read_auth_fail_outcome(&mut recv, Duration::from_secs(5)).await {
+        AuthFailOutcome::ErrFrame(e) => {
+            assert_eq!(e.code, AUTH_ERR_RELAY_DENIED, "reason: {}", e.reason);
+        }
+        AuthFailOutcome::Closed | AuthFailOutcome::ConnectionLost => {}
+    }
+
+    router.shutdown().await.ok();
 }
 
 // ----------------------------------------------------------------------
