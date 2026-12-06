@@ -7,6 +7,9 @@
 //! 3. Loop on inbound frames until the client disconnects:
 //!    - `Register { service }`  -> reply `RegisterOk` or `ControlError`
 //!    - `Subscribe { service }` -> reply `SubscribeOk { provider, relay_required }`
+//!    - `Publish { service, uuid }` -> reply `PublishOk { url }` or
+//!      `ControlError` (no `[http]`, uuid taken, not the owner, bad uuid)
+//!    - `Unpublish { service }` -> reply `UnpublishOk` (owner only)
 //!    - `Heartbeat`             -> update last_heartbeat
 
 use std::sync::Arc;
@@ -18,15 +21,24 @@ use iroh::EndpointId;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::protocol::{Frame, Register, Subscribe};
+use meshly_core_common::protocol::{Frame, Publish, Register, Subscribe, Unpublish};
 
 use crate::registry::{Group, ServerState};
 
 /// Server-side configuration knobs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ControlConfig {
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
+    /// Scheme of the URL returned in `PublishOk`. Comes from
+    /// `[http].public_scheme` (default `https`), not from whether the
+    /// listener terminates TLS — see `HttpConfig::public_url_scheme`.
+    pub public_scheme: &'static str,
+    /// Base domain of the public ingress, e.g.
+    /// `meshly-server.mysoul.fun`. `None` when the server has no `[http]`
+    /// section: `Publish` is then refused with a `ControlError`, which is
+    /// exactly the degradation an old server shows a new client.
+    pub public_base_domain: Option<String>,
 }
 
 /// Protocol handler for the control plane.
@@ -140,7 +152,21 @@ impl ControlHandler {
 
             match frame {
                 Frame::Register(reg) => {
-                    Self::handle_register(&group, remote, &reg, &mut s).await?;
+                    Self::handle_register(&self.state, &group, remote, &reg, &mut s).await?;
+                }
+                Frame::Publish(pubreq) => {
+                    Self::handle_publish(
+                        &self.state,
+                        &group,
+                        remote,
+                        &pubreq,
+                        &self.config,
+                        &mut s,
+                    )
+                    .await?;
+                }
+                Frame::Unpublish(unpub) => {
+                    Self::handle_unpublish(&self.state, &group, remote, &unpub, &mut s).await?;
                 }
                 Frame::Subscribe(sub) => {
                     Self::handle_subscribe(&self.state, &group, &sub, &mut s).await?;
@@ -166,19 +192,20 @@ impl ControlHandler {
         }
 
         hb_task.abort();
-        group.drop_session(remote);
+        self.state.drop_session(&group, remote);
         info!(remote = %remote.fmt_short(), group = %group.name,
             "control session closed");
         Ok(())
     }
 
     async fn handle_register(
+        state: &Arc<ServerState>,
         group: &Arc<Group>,
         remote: EndpointId,
         reg: &Register,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match group.register_service(&reg.service, remote) {
+        match state.register_service(group, &reg.service, remote) {
             Ok(prev) => {
                 if let Some(prev_id) = prev {
                     warn!(service = %reg.service, prev = %prev_id.fmt_short(),
@@ -200,6 +227,96 @@ impl ControlHandler {
                 }
                 .write_to(send)
                 .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Publish`: expose one of this client's registered services at a
+    /// public uuid.
+    ///
+    /// v1 has no allow-list. The only admission checks are (a) the server
+    /// has a public ingress configured, (b) the uuid is canonical, and
+    /// (c) the caller is the provider of `service` in its own group.
+    async fn handle_publish(
+        state: &Arc<ServerState>,
+        group: &Arc<Group>,
+        remote: EndpointId,
+        pubreq: &Publish,
+        config: &ControlConfig,
+        send: &mut iroh::endpoint::SendStream,
+    ) -> anyhow::Result<()> {
+        let Some(domain) = config.public_base_domain.as_deref() else {
+            warn!(service = %pubreq.service,
+                "publish rejected: server has no [http] section");
+            let _ = Frame::ControlError {
+                code: 4,
+                reason: "public HTTP publishing is not enabled on this server".into(),
+            }
+            .write_to(send)
+            .await;
+            return Ok(());
+        };
+
+        match state.publish(&group.name, &pubreq.service, remote, &pubreq.uuid) {
+            Ok(entry) => {
+                let url = format!("{}://{}.{}", config.public_scheme, entry.uuid, domain);
+                info!(
+                    service = %entry.service,
+                    uuid_prefix = %&entry.uuid[..8],
+                    provider = %remote.fmt_short(),
+                    "public endpoint published"
+                );
+                Frame::PublishOk(meshly_core_common::protocol::PublishOk {
+                    service: entry.service,
+                    uuid: entry.uuid,
+                    url,
+                })
+                .write_to(send)
+                .await?;
+            }
+            Err(e) => {
+                warn!(service = %pubreq.service,
+                    uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                    err = %e, "publish rejected");
+                Frame::ControlError {
+                    code: 4,
+                    reason: format!("publish failed: {e}"),
+                }
+                .write_to(send)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Unpublish`: withdraw a public endpoint. Only the provider that
+    /// published it may revoke it; anything else is a `ControlError`.
+    async fn handle_unpublish(
+        state: &Arc<ServerState>,
+        group: &Arc<Group>,
+        remote: EndpointId,
+        unpub: &Unpublish,
+        send: &mut iroh::endpoint::SendStream,
+    ) -> anyhow::Result<()> {
+        match state.unpublish(&group.name, &unpub.service, remote) {
+            Ok(()) => {
+                info!(service = %unpub.service, provider = %remote.fmt_short(),
+                    "public endpoint revoked");
+                Frame::UnpublishOk(meshly_core_common::protocol::UnpublishOk {
+                    service: unpub.service.clone(),
+                })
+                .write_to(send)
+                .await?;
+            }
+            Err(e) => {
+                warn!(service = %unpub.service, err = %e, "unpublish rejected");
+                Frame::ControlError {
+                    code: 5,
+                    reason: format!("unpublish failed: {e}"),
+                }
+                .write_to(send)
+                .await?;
             }
         }
         Ok(())

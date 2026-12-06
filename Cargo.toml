@@ -51,6 +51,19 @@ hex = "0.4"
 # Encoding
 bytes = "1"
 
+# Public HTTP ingress (crates/server/src/http.rs).
+#
+# `hyper` speaks the visitor-facing HTTP/1.1 and, over the QUIC tunnel, the
+# backend-facing HTTP/1.1; `hyper-util` supplies the tokio adapter and timer
+# the timeout knobs need. `tokio-rustls` is only an async adapter over the
+# **same** `rustls`+`ring` stack iroh already builds — not a second TLS
+# implementation. Keep `aws-lc-rs` out (see `common/src/update.rs`).
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+
 # Self-update (crates/common/src/update.rs)
 #
 # `reqwest` is already in the tree via iroh; declaring it explicitly keeps the

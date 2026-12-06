@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use iroh::{EndpointId, SecretKey};
+use meshly_core_common::uuid::validate_public_uuid;
 
 /// Top-level server state.
 #[derive(Debug)]
@@ -34,6 +35,24 @@ pub struct ServerState {
     /// consumers not listed fall back to the global default. `0` in
     /// the value means "unlimited for this consumer".
     relay_rate_overrides: HashMap<EndpointId, u64>,
+    /// Public HTTP endpoints, keyed by uuid. **Global**, not per group:
+    /// a uuid is a DNS label on one base domain, so two groups must not
+    /// be able to claim the same one. Entries are only created through
+    /// [`ServerState::publish`] and removed by `drop_session` /
+    /// [`ServerState::unpublish`], which is what keeps the reverse map
+    /// from outliving the service record it points at.
+    published: DashMap<String, PublishedEndpoint>,
+}
+
+/// One published public endpoint. `provider_id` is redundant with the
+/// group's `ServiceRecord`; keeping it here lets a lookup answer without
+/// re-walking groups, and lets `unpublish` verify ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedEndpoint {
+    pub uuid: String,
+    pub group: String,
+    pub service: String,
+    pub provider_id: EndpointId,
 }
 
 struct ServerStateInner {
@@ -65,6 +84,10 @@ pub struct Session {
 #[derive(Debug, Clone)]
 pub struct ServiceRecord {
     pub provider_id: EndpointId,
+    /// Set while this service is published on a public uuid. Mirrors the
+    /// key of [`ServerState::published`] so `drop_session` and re-register
+    /// can clean up without scanning the whole map.
+    pub public_uuid: Option<String>,
 }
 
 impl ServerState {
@@ -103,6 +126,7 @@ impl ServerState {
             next_stream_id: AtomicU64::new(1),
             relay_rates: DashMap::new(),
             relay_rate_overrides: overrides,
+            published: DashMap::new(),
         })
     }
 
@@ -123,6 +147,162 @@ impl ServerState {
     /// endpoint id (None if the service is not currently registered).
     pub fn lookup_service(&self, group_name: &str, service: &str) -> Option<EndpointId> {
         self.group(group_name)?.services.get(service).map(|r| r.provider_id)
+    }
+
+    /// Resolve a public uuid to the endpoint it points at.
+    ///
+    /// This is the only lookup the HTTP ingress performs: everything else
+    /// (service name, provider NodeID) stays internal and is never echoed
+    /// to a visitor.
+    pub fn lookup_public(&self, uuid: &str) -> Option<PublishedEndpoint> {
+        self.published.get(uuid).map(|e| e.clone())
+    }
+
+    /// Snapshot of every published endpoint, for `--status`.
+    pub fn published_snapshot(&self) -> Vec<PublishedEndpoint> {
+        let mut out: Vec<PublishedEndpoint> =
+            self.published.iter().map(|e| e.value().clone()).collect();
+        out.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+        out
+    }
+
+    /// Register a service under a group, cleaning any public endpoint the
+    /// previous record had.
+    ///
+    /// `Group::register_service` only knows the group-local table; the uuid
+    /// reverse map lives on `ServerState`, so every production call goes
+    /// through here. Re-registering (same provider, or a new one taking the
+    /// name over) drops the old public mapping: the client re-publishes after
+    /// a reconnect, and a stale uuid must never point at a service whose
+    /// record was just replaced.
+    pub fn register_service(
+        &self,
+        group: &Group,
+        service: &str,
+        provider: EndpointId,
+    ) -> Result<Option<EndpointId>, RegisterError> {
+        let prev = group.register_service(service, provider)?;
+        if let Some(prev) = &prev
+            && let Some(uuid) = &prev.public_uuid
+        {
+            self.published.remove(uuid);
+        }
+        Ok(prev.map(|r| r.provider_id))
+    }
+
+    /// Publish one already-registered service at `uuid`.
+    ///
+    /// Rules (v1):
+    ///
+    /// - `uuid` must pass [`validate_public_uuid`];
+    /// - the caller must be the provider of `service` in `group` (nobody
+    ///   publishes somebody else's service);
+    /// - the uuid is globally unique. Re-publishing the *same* triple is
+    ///   idempotent (that is what a control-plane reconnect does); a
+    ///   different service or provider reusing the uuid is rejected;
+    /// - one service can carry at most one uuid.
+    ///
+    /// No allow-list: v1 accepts any caller that already passed the group
+    /// token, as long as it owns the service record.
+    pub fn publish(
+        &self,
+        group_name: &str,
+        service: &str,
+        provider: EndpointId,
+        uuid: &str,
+    ) -> Result<PublishedEndpoint, PublishError> {
+        validate_public_uuid(uuid).map_err(|_| PublishError::InvalidUuid)?;
+
+        let group = self
+            .group(group_name)
+            .ok_or(PublishError::ServiceNotRegistered)?;
+        let mut record = group
+            .services
+            .get_mut(service)
+            .ok_or(PublishError::ServiceNotRegistered)?;
+        if record.provider_id != provider {
+            return Err(PublishError::NotOwner);
+        }
+        if let Some(existing) = &record.public_uuid
+            && existing != uuid
+        {
+            return Err(PublishError::ServiceAlreadyPublished(existing.clone()));
+        }
+
+        let entry = PublishedEndpoint {
+            uuid: uuid.to_string(),
+            group: group_name.to_string(),
+            service: service.to_string(),
+            provider_id: provider,
+        };
+        match self.published.entry(uuid.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(entry.clone());
+            }
+            dashmap::mapref::entry::Entry::Occupied(o) => {
+                let cur = o.get();
+                let same = cur.group == group_name
+                    && cur.service == service
+                    && cur.provider_id == provider;
+                if !same {
+                    return Err(PublishError::UuidTaken);
+                }
+            }
+        }
+        record.public_uuid = Some(uuid.to_string());
+        Ok(entry)
+    }
+
+    /// Withdraw a public endpoint. Only the provider that published it may
+    /// revoke it; an unknown service or one that was never published is a
+    /// no-op success so a best-effort `Unpublish` on shutdown never fails
+    /// loudly.
+    pub fn unpublish(
+        &self,
+        group_name: &str,
+        service: &str,
+        provider: EndpointId,
+    ) -> Result<(), PublishError> {
+        let group = self
+            .group(group_name)
+            .ok_or(PublishError::ServiceNotRegistered)?;
+        let uuid = {
+            let mut record = group
+                .services
+                .get_mut(service)
+                .ok_or(PublishError::ServiceNotRegistered)?;
+            if record.provider_id != provider {
+                return Err(PublishError::NotOwner);
+            }
+            record.public_uuid.take()
+        };
+        if let Some(uuid) = uuid {
+            // Only remove the reverse entry if it still points at this
+            // exact endpoint; a re-publish under the same uuid raced in
+            // between is not ours to delete.
+            self.published
+                .remove_if(&uuid, |_, cur| {
+                    cur.group == group_name
+                        && cur.service == service
+                        && cur.provider_id == provider
+                });
+        }
+        Ok(())
+    }
+
+    /// Drop a session and everything it published.
+    ///
+    /// This is the one place that tears down both halves: the group's
+    /// service table and the global uuid reverse map.
+    pub fn drop_session(&self, group: &Group, client_id: EndpointId) {
+        for (service, uuid) in group.drop_session(client_id) {
+            if let Some(uuid) = uuid {
+                self.published
+                    .remove_if(&uuid, |_, cur| cur.provider_id == client_id);
+                tracing::info!(service = %service, uuid_prefix = %&uuid[..8.min(uuid.len())],
+                    "garbage-collected public endpoint from dropped session");
+            }
+        }
     }
 
     /// List of (group_name, service_name, provider_id) tuples.
@@ -217,23 +397,27 @@ impl ServerState {
 
 impl Group {
     /// Register a service. If the service was already registered by another
-    /// client, returns the previous provider id so the caller can log the
-    /// conflict.
+    /// client, returns the previous record so the caller can log the
+    /// conflict and clean up any public uuid it carried.
+    ///
+    /// The name is validated with the same rule set the ALPN and config
+    /// use; a client cannot smuggle a name that would not pass
+    /// `alpn_for_service` (the old check was only `len <= 32`).
     pub fn register_service(
         &self,
         service: &str,
         provider: EndpointId,
-    ) -> Result<Option<EndpointId>, RegisterError> {
-        if service.len() > 32 {
-            return Err(RegisterError::BadName);
-        }
+    ) -> Result<Option<ServiceRecord>, RegisterError> {
+        meshly_core_common::alpn::validate_service_name(service)
+            .map_err(|_| RegisterError::BadName)?;
         let prev = self.services.insert(
             service.to_string(),
             ServiceRecord {
                 provider_id: provider,
+                public_uuid: None,
             },
         );
-        Ok(prev.map(|r| r.provider_id))
+        Ok(prev)
     }
 
     /// Insert or update a session for `client`.
@@ -245,19 +429,24 @@ impl Group {
     }
 
     /// Drop a session (and any services registered by it).
-    pub fn drop_session(&self, client_id: EndpointId) {
+    ///
+    /// Returns every removed `(service, public_uuid)` so
+    /// [`ServerState::drop_session`] can clean the uuid reverse map that
+    /// lives one level up.
+    pub fn drop_session(&self, client_id: EndpointId) -> Vec<(String, Option<String>)> {
         self.sessions.remove(&client_id);
-        let to_remove: Vec<String> = self
+        let to_remove: Vec<(String, Option<String>)> = self
             .services
             .iter()
             .filter(|e| e.value().provider_id == client_id)
-            .map(|e| e.key().clone())
+            .map(|e| (e.key().clone(), e.value().public_uuid.clone()))
             .collect();
-        for svc in to_remove {
-            self.services.remove(&svc);
+        for (svc, _) in &to_remove {
+            self.services.remove(svc);
             tracing::info!(service = %svc, provider = %client_id.fmt_short(),
                 "garbage-collected service from dropped session");
         }
+        to_remove
     }
 }
 
@@ -266,6 +455,21 @@ impl Group {
 pub enum RegisterError {
     #[error("invalid service name")]
     BadName,
+}
+
+/// Reasons a publish request can be rejected.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PublishError {
+    #[error("uuid is not a canonical lowercase v4 uuid")]
+    InvalidUuid,
+    #[error("service is not registered")]
+    ServiceNotRegistered,
+    #[error("service belongs to a different provider")]
+    NotOwner,
+    #[error("uuid is already in use")]
+    UuidTaken,
+    #[error("service is already published at {0}")]
+    ServiceAlreadyPublished(String),
 }
 
 /// Identity bootstrap helper: load or generate the server's secret key.

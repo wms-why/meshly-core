@@ -1,6 +1,7 @@
 //! meshly-core-server entry point.
 
 mod control;
+mod http;
 mod ratelimit;
 mod registry;
 mod relay;
@@ -192,7 +193,7 @@ async fn real_main() -> Result<ExitCode> {
     };
 
     if cli.status {
-        print_status(&state, &node_id);
+        print_status(&state, &node_id, cfg.http.as_ref());
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -206,6 +207,18 @@ async fn real_main() -> Result<ExitCode> {
     let control_cfg = control::ControlConfig {
         heartbeat_interval: Duration::from_secs(cfg.heartbeat.interval_secs.max(1)),
         heartbeat_timeout: Duration::from_secs(cfg.heartbeat.timeout_secs.max(1)),
+        // Without `[http]` the server has no public ingress, so `Publish` is
+        // refused (`None`) and the client logs a warning instead of failing.
+        // `validate_server` restricts this to http|https, so mapping it to
+        // a `'static` str keeps `ControlConfig` cheap to clone.
+        public_scheme: match cfg.http.as_ref().map(|h| h.public_url_scheme()) {
+            Some("http") => "http",
+            _ => "https",
+        },
+        public_base_domain: cfg
+            .http
+            .as_ref()
+            .map(|h| h.base_domain.to_ascii_lowercase()),
     };
 
     let router = Router::builder(endpoint.clone())
@@ -213,7 +226,7 @@ async fn real_main() -> Result<ExitCode> {
             alpn_control(),
             control::ControlHandler {
                 state: state.clone(),
-                config: control_cfg,
+                config: control_cfg.clone(),
             },
         )
         .accept(
@@ -236,6 +249,23 @@ async fn real_main() -> Result<ExitCode> {
     eprintln!("meshly-core-server node id: {node_id}");
     eprintln!("meshly-core-server: ctrl-c to stop");
 
+    // Public HTTP ingress. It lives outside the QUIC Router: visitors are
+    // plain TCP (optionally TLS) and the ingress dials providers itself.
+    let http_task = match cfg.http.clone() {
+        Some(hcfg) => {
+            let endpoint = endpoint.clone();
+            let state = state.clone();
+            let policies = cfg.publish.clone();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            Some((cancel.clone(), tokio::spawn(async move {
+                if let Err(e) = http::run(endpoint, state, hcfg, policies, cancel).await {
+                    tracing::error!(err = %e, "public HTTP ingress stopped with an error");
+                }
+            })))
+        }
+        None => None,
+    };
+
     // Heartbeat-timeout sweeper task.
     {
         let state = state.clone();
@@ -250,6 +280,10 @@ async fn real_main() -> Result<ExitCode> {
 
     tokio::signal::ctrl_c().await.ok();
     info!("ctrl-c received; shutting down router");
+    if let Some((cancel, task)) = http_task {
+        cancel.cancel();
+        let _ = task.await;
+    }
     router.shutdown().await.ok();
     Ok(ExitCode::SUCCESS)
 }
@@ -270,13 +304,19 @@ fn sweep_dead_sessions(state: &Arc<registry::ServerState>, timeout: Duration) {
             for id in dead {
                 tracing::warn!(client = %id.fmt_short(), group = %group_name,
                     "session expired (no heartbeat); dropping");
-                g.drop_session(id);
+                // Cleans the service table *and* the global uuid reverse
+                // map, so an expired provider's public URL stops resolving.
+                state.drop_session(&g, id);
             }
         }
     }
 }
 
-fn print_status(state: &registry::ServerState, node_id: &str) {
+fn print_status(
+    state: &registry::ServerState,
+    node_id: &str,
+    http: Option<&meshly_core_common::config::HttpConfig>,
+) {
     let out = serde_json::json!({
         "node_id": node_id,
         "session_count": state.session_count(),
@@ -287,6 +327,22 @@ fn print_status(state: &registry::ServerState, node_id: &str) {
                 "provider": p.to_string(),
             }))
             .collect::<Vec<_>>(),
+        // Public endpoints. `uuid_prefix` is the full uuid here: `--status`
+        // is an operator command on the server host, unlike the audit log.
+        "published": state.published_snapshot().into_iter()
+            .map(|e| serde_json::json!({
+                "uuid": e.uuid,
+                "service": e.service,
+                "group": e.group,
+                "provider": e.provider_id.to_string(),
+                "url": http.map(|h| format!("{}://{}.{}", h.public_url_scheme(), e.uuid, h.base_domain)),
+            }))
+            .collect::<Vec<_>>(),
+        "public_http": http.map(|h| serde_json::json!({
+            "listen": h.listen.to_string(),
+            "base_domain": h.base_domain,
+            "tls": h.tls_enabled(),
+        })),
         "relay_streams": state.relay_rates_snapshot().into_iter()
             .map(|(id, bps)| serde_json::json!({
                 "stream_id": id,

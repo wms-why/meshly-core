@@ -1,0 +1,1572 @@
+//! Public HTTP ingress: `https://{uuid}.{base_domain}/…` → QUIC tunnel → provider.
+//!
+//! This is the only part of the server a **visitor** talks to. It is
+//! deliberately separate from the relay: visitors have no group token, no
+//! HMAC secret and no meshly client. Their only credential is the uuid in
+//! the Host header.
+//!
+//! # Per request
+//!
+//! 1. **Host** is parsed strictly: exactly one `Host` header, origin-form
+//!    request line, no `CONNECT`, lowercase, port ignored, and the leftmost
+//!    label must be a canonical public uuid under `{base_domain}`.
+//! 2. The uuid is resolved through [`ServerState::lookup_public`]. Unknown
+//!    → 404; anything that goes wrong on the provider side → 502. Error
+//!    bodies are fixed strings and never mention a service name or NodeID.
+//! 3. The server dials the provider on `meshly-core/<service>`, writes
+//!    [`Frame::AuthRelay`] as the first frame, and waits for `AuthOk` under
+//!    a deadline. The provider only accepts this from the NodeID configured
+//!    as its `server_node_id`, and only when its service carries a `uuid`.
+//! 4. The bi-stream is handed to `hyper::client::conn::http1::handshake`:
+//!    the tunnel *is* an HTTP/1.1 connection. Method, URI, headers and body
+//!    stream are forwarded, and the response status/headers/body stream
+//!    come back the same way. Nothing is buffered or cached.
+//!
+//! # What v1 does not do
+//!
+//! - **No connection reuse.** Every visitor request opens one tunnel and
+//!   sends `Connection: close`, so the provider's HTTP/1.1 loop terminates
+//!   when the response ends. A pool would need a per-uuid tunnel cache plus
+//!   invalidation on provider reconnect; out of scope.
+//! - **No `Upgrade` / WebSocket.** Requests carrying `Upgrade` are answered
+//!   with 501. Ordinary requests are unaffected.
+//! - **No bandwidth throttling.** `[[publish]].bytes_per_sec` is parsed and
+//!   validated, but the body is streamed straight through; capping it would
+//!   require wrapping both body streams (the relay's `copy_throttled` works
+//!   on `AsyncRead`, which is what the hyper body abstraction hides).
+//! - **No dynamic allow-list.** Any group member may publish its own
+//!   service (that decision lives in `control.rs`, not here).
+//!
+//! # Limits and trust
+//!
+//! - **Proxy headers are opt-in.** `CF-Connecting-IP` is only believed when
+//!   the TCP peer is inside `[http].trusted_proxy_cidrs` (default: empty).
+//!   Anyone else gets their connection address recorded, so a direct client
+//!   cannot spoof a fresh identity per request.
+//! - **Rate/concurrency:** 60-request burst per source IP refilling at
+//!   10/s, 1024 global in-flight requests, `[[publish]].max_conns` per uuid.
+//!   Waiting on the per-IP bucket (`lock().await`) rather than rejecting on a
+//!   lock race means an ordinary browser page load is not spuriously 429'd.
+//! - **Timeouts:** 15 s to send request headers, `[http].max_request_secs`
+//!   (default 300) for the whole request, and `[[publish]].idle_timeout_secs`
+//!   (default 120) as a **body idle** timeout — no new frame for that long
+//!   aborts the stream and releases the permits.
+//! - **Request body:** at most 100 MiB (Cloudflare Free's limit), enforced
+//!   from `Content-Length` and frame-by-frame for chunked bodies (413).
+//! - **Bookkeeping:** per-IP buckets and per-uuid semaphores are swept every
+//!   5 minutes (idle buckets after 10), with hard caps of 100k IPs and 10k
+//!   uuids so a rotating source cannot grow memory without bound.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::io::BufReader;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use dashmap::DashMap;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame as BodyFrame, Incoming, SizeHint};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, UPGRADE,
+};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, Version};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant as TokioInstant, Sleep};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use meshly_core_common::alpn::alpn_for_service;
+use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
+use meshly_core_common::net::IpCidr;
+use meshly_core_common::protocol::{AuthOk, Frame};
+use meshly_core_common::tunnel::BiStream;
+use meshly_core_common::uuid::validate_public_uuid;
+
+use crate::registry::{PublishedEndpoint, ServerState};
+
+/// Boxed body error: `hyper::Error`, `io::Error` and everything else the
+/// body pipeline can produce, erased so one response type covers them all.
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type RespBody = BoxBody<Bytes, BoxError>;
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// Time a visitor gets to send a complete request head (and, on a kept-alive
+/// connection, to start the next one). A slowloris that dribbles headers is
+/// cut off here rather than pinning a task forever.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default **body idle timeout** when `[[publish]]` does not set
+/// `idle_timeout_secs`: abort the response stream after this long without a
+/// frame. This is the meaning of `idle_timeout_secs` — not a response-head
+/// deadline.
+const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest request body forwarded. Aligned with Cloudflare Free's upload
+/// limit. Enforced up front from `Content-Length` and, for chunked bodies,
+/// frame-by-frame by [`RequestBody`].
+const MAX_REQUEST_BODY_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Per-IP buckets untouched for this long are swept.
+const IP_BUCKET_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Sweep cadence for the per-IP and per-uuid maps.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Hard caps. A rotating or spoofed source cannot grow the maps past these;
+/// at the cap, new entries are refused (IP) or left untracked (uuid).
+const MAX_TRACKED_IPS: usize = 100_000;
+const MAX_TRACKED_UUIDS: usize = 10_000;
+
+/// QUIC dial and `AuthRelay` handshake budget, aligned with the client's
+/// `handshake::dial_backend` timeout. A dead provider must fail the visitor
+/// fast instead of leaving curl hanging.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Global cap on concurrent in-flight requests. Independent of the
+/// per-uuid limits, so one endpoint cannot starve the others.
+const GLOBAL_MAX_CONNS: usize = 1024;
+
+/// Per-source-IP request budget: tokens, and tokens added per second.
+/// Comfortably above what a browser needs for one page, low enough that a
+/// script cannot hammer the ingress.
+const PER_IP_BURST: f64 = 60.0;
+const PER_IP_REFILL_PER_SEC: f64 = 10.0;
+
+struct Policy {
+    max_conns: u32,
+    idle_timeout: Duration,
+    #[allow(dead_code)] // parsed + validated; bandwidth capping is not in v1
+    bytes_per_sec: u64,
+}
+
+struct Limits {
+    global: Arc<Semaphore>,
+    per_uuid: DashMap<String, Arc<Semaphore>>,
+    per_ip: DashMap<IpAddr, Arc<Mutex<TokenBucket>>>,
+    policies: HashMap<String, Policy>,
+    /// Unix seconds of the last "IP table at hard cap" warning, so a flood
+    /// of new sources cannot turn into a flood of log lines.
+    cap_warn_at: AtomicU64,
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new() -> Self {
+        Self {
+            tokens: PER_IP_BURST,
+            last: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * PER_IP_REFILL_PER_SEC).min(PER_IP_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Limits {
+    /// Take one token for `ip`, waiting if a concurrent request for the same
+    /// IP holds the bucket.
+    ///
+    /// Waiting (rather than `try_lock` → reject) matters: a browser opens
+    /// many connections at once, and rejecting whichever lost the lock race
+    /// would 429 an ordinary page load. The bucket itself is the rate limit;
+    /// the mutex is only there to serialise its arithmetic.
+    async fn allow_ip(&self, ip: IpAddr) -> bool {
+        // Copy the Arc out of the map before awaiting: a DashMap guard must
+        // not be held across an await point.
+        let bucket = match self.per_ip.get(&ip) {
+            Some(entry) => entry.value().clone(),
+            None => {
+                if self.per_ip.len() >= MAX_TRACKED_IPS {
+                    self.sweep();
+                }
+                if self.per_ip.len() >= MAX_TRACKED_IPS {
+                    // Fail closed for *new* sources rather than growing without
+                    // bound. Established sources keep working.
+                    self.warn_cap_once_per_minute();
+                    return false;
+                }
+                self.per_ip
+                    .entry(ip)
+                    .or_insert_with(|| Arc::new(Mutex::new(TokenBucket::new())))
+                    .value()
+                    .clone()
+            }
+        };
+        let mut guard = bucket.lock().await;
+        guard.take()
+    }
+
+    fn warn_cap_once_per_minute(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let last = self.cap_warn_at.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 60 {
+            return;
+        }
+        if self
+            .cap_warn_at
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            warn!(
+                tracked_ips = self.per_ip.len(),
+                "public ingress: per-IP table at hard cap; refusing new sources"
+            );
+        }
+    }
+
+    fn uuid_semaphore(&self, uuid: &str) -> Arc<Semaphore> {
+        let max = self
+            .policies
+            .get(uuid)
+            .map(|p| p.max_conns as usize)
+            .unwrap_or(64);
+        if let Some(entry) = self.per_uuid.get(uuid) {
+            return entry.value().clone();
+        }
+        if self.per_uuid.len() >= MAX_TRACKED_UUIDS {
+            self.sweep();
+        }
+        if self.per_uuid.len() >= MAX_TRACKED_UUIDS {
+            // Do not grow past the cap. The returned semaphore still limits
+            // this one request; it just is not shared with later requests for
+            // the same uuid until the table drains.
+            return Arc::new(Semaphore::new(max));
+        }
+        self.per_uuid
+            .entry(uuid.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(max)))
+            .value()
+            .clone()
+    }
+
+    /// Drop entries nothing is using.
+    ///
+    /// `strong_count == 1` means only the map holds it: an in-flight request
+    /// clones the `Arc` (the bucket before locking, the semaphore via its
+    /// permit), so a live entry always counts higher. That is both the
+    /// idleness test and the safety check — no timer bookkeeping needed.
+    fn sweep(&self) {
+        let now = Instant::now();
+        self.per_ip.retain(|_, bucket| {
+            if Arc::strong_count(bucket) > 1 {
+                return true;
+            }
+            match bucket.try_lock() {
+                Ok(guard) => now.duration_since(guard.last) < IP_BUCKET_IDLE_TTL,
+                // Locked means in use; `strong_count` should already have
+                // caught that, but keeping it is the safe answer.
+                Err(_) => true,
+            }
+        });
+        self.per_uuid
+            .retain(|_, sem| Arc::strong_count(sem) > 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ingress
+// ---------------------------------------------------------------------------
+
+pub struct HttpIngress {
+    endpoint: Endpoint,
+    state: Arc<ServerState>,
+    /// Lowercase base domain; no scheme, port or trailing dot.
+    base_domain: String,
+    /// `https` when the listener terminates TLS, `http` otherwise. Used for
+    /// `X-Forwarded-Proto`.
+    scheme: &'static str,
+    limits: Arc<Limits>,
+    /// Networks whose `CF-Connecting-IP` is believed. Empty (the default)
+    /// means no proxy header is trusted.
+    trusted_proxies: Vec<IpCidr>,
+    /// Hard per-request wall-clock cap.
+    max_request: Duration,
+}
+
+/// Bind the ingress and serve until `cancel` fires.
+///
+/// Returns an error only on bind/TLS-load failures; a per-connection error is
+/// logged and forgotten, because one bad client must never take the listener
+/// down.
+pub async fn run(
+    endpoint: Endpoint,
+    state: Arc<ServerState>,
+    cfg: HttpConfig,
+    policies: Vec<PublishPolicyConfig>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => Some(load_tls(cert, key).context("load public ingress TLS")?),
+        (None, None) => None,
+        // `validate_server` already rejects half-configured TLS; keep a
+        // runtime guard so a hand-built config cannot silently fall back to
+        // plaintext on a port meant for 443.
+        _ => anyhow::bail!("[http].tls_cert and [http].tls_key must be set together"),
+    };
+
+    let base_domain = cfg.base_domain.to_ascii_lowercase();
+    let limits = Arc::new(build_limits(&policies));
+    let trusted_proxies = cfg.trusted_proxies();
+    if trusted_proxies.is_empty() {
+        info!("public ingress: no trusted proxy networks; CF-Connecting-IP ignored");
+    } else {
+        info!(
+            trusted_proxies = trusted_proxies.len(),
+            "public ingress: CF-Connecting-IP trusted from configured networks only"
+        );
+    }
+    let ingress = Arc::new(HttpIngress {
+        endpoint,
+        state,
+        base_domain: base_domain.clone(),
+        scheme: if tls.is_some() { "https" } else { "http" },
+        limits,
+        trusted_proxies,
+        max_request: cfg.max_request(),
+    });
+
+    let listener = TcpListener::bind(cfg.listen)
+        .await
+        .with_context(|| format!("bind public ingress {}", cfg.listen))?;
+    let local = listener.local_addr().unwrap_or(cfg.listen);
+    info!(
+        listen = %local,
+        base_domain = %base_domain,
+        tls = tls.is_some(),
+        "public HTTP ingress listening"
+    );
+
+    let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The first tick is immediate; harmless, and it keeps the select simple.
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = sweep.tick() => {
+                ingress.limits.sweep();
+                continue;
+            }
+            r = listener.accept() => r,
+        };
+        let (stream, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(err = %e, "public ingress accept failed");
+                continue;
+            }
+        };
+        let ingress = ingress.clone();
+        let tls = tls.clone();
+        tokio::spawn(async move {
+            if let Err(e) = ingress.serve_conn(stream, peer, tls).await {
+                debug!(source_ip = %peer.ip(), err = %e, "public ingress connection ended");
+            }
+        });
+    }
+
+    info!("public HTTP ingress stopped");
+    Ok(())
+}
+
+fn build_limits(policies: &[PublishPolicyConfig]) -> Limits {
+    let policies = policies
+        .iter()
+        .map(|p| {
+            (
+                p.uuid.to_ascii_lowercase(),
+                Policy {
+                    max_conns: p.max_conns,
+                    idle_timeout: Duration::from_secs(p.idle_timeout_secs.max(1)),
+                    bytes_per_sec: p.bytes_per_sec,
+                },
+            )
+        })
+        .collect();
+    Limits {
+        global: Arc::new(Semaphore::new(GLOBAL_MAX_CONNS)),
+        per_uuid: DashMap::new(),
+        per_ip: DashMap::new(),
+        policies,
+        cap_warn_at: AtomicU64::new(0),
+    }
+}
+
+impl HttpIngress {
+    async fn serve_conn(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer: SocketAddr,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Result<()> {
+        let _ = stream.set_nodelay(true);
+        match tls {
+            Some(cfg) => {
+                let accepted = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TlsAcceptor::from(cfg).accept(stream),
+                )
+                .await
+                .context("TLS handshake timed out")?
+                .context("TLS handshake failed")?;
+                self.serve_http(accepted, peer).await
+            }
+            None => self.serve_http(stream, peer).await,
+        }
+    }
+
+    async fn serve_http<I>(self: Arc<Self>, raw: I, peer: SocketAddr) -> Result<()>
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(raw);
+        let ingress = self.clone();
+        let service = service_fn(move |req: Request<Incoming>| {
+            let ingress = ingress.clone();
+            async move { Ok::<_, Infallible>(ingress.handle(req, peer).await) }
+        });
+        let conn = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .keep_alive(true)
+            .serve_connection(io, service);
+        conn.await.context("HTTP/1.1 connection failed")
+    }
+
+    /// One request. Always returns a response: the visitor never sees a
+    /// dropped connection because a provider was slow.
+    async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<RespBody> {
+        let started = Instant::now();
+        let peer_ip = peer.ip();
+        let source_ip = resolve_source_ip(req.headers(), peer_ip, &self.trusted_proxies);
+
+        // Per-IP budget first: it is the cheapest gate and does not depend
+        // on the request being well formed.
+        if !self.limits.allow_ip(source_ip).await {
+            warn!(source_ip = %source_ip, "public ingress: per-IP rate limit hit");
+            return fixed_error(StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        // Global concurrency. `try_acquire` keeps the handler non-blocking:
+        // a visitor that cannot be served immediately is rejected instead of
+        // queued until a timeout it cannot see.
+        let global_permit = match self.limits.global.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(source_ip = %source_ip, "public ingress: global concurrency limit hit");
+                return fixed_error(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        };
+
+        let route = match self.route(&req) {
+            Ok(r) => r,
+            Err(status) => {
+                debug!(source_ip = %source_ip, %status, "public ingress: rejected request");
+                return fixed_error(status);
+            }
+        };
+        let uuid_prefix = route.uuid[..8].to_string();
+
+        if content_length(&req) > MAX_REQUEST_BODY_BYTES {
+            warn!(
+                source_ip = %source_ip, uuid_prefix = %uuid_prefix,
+                request_bytes = content_length(&req),
+                "public ingress: request body over the {} MiB limit",
+                MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+            );
+            return fixed_error(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        // Per-uuid concurrency. The permit travels with the response body so
+        // it is held for as long as bytes can still be streamed.
+        let uuid_permit = match self.limits.uuid_semaphore(&route.uuid).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(
+                    source_ip = %source_ip, uuid_prefix = %uuid_prefix,
+                    "public ingress: per-endpoint concurrency limit hit"
+                );
+                return fixed_error(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        };
+
+        // `idle_timeout_secs` is a *body idle* timeout. The total cap comes
+        // from `[http].max_request_secs`; both are enforced by `ForwardBody`.
+        let idle = self
+            .limits
+            .policies
+            .get(&route.uuid)
+            .map(|p| p.idle_timeout)
+            .unwrap_or(DEFAULT_BODY_IDLE_TIMEOUT);
+
+        let audit = Audit {
+            source_ip,
+            uuid_prefix,
+            service: route.endpoint.service.clone(),
+            started,
+            status: StatusCode::OK,
+            // Filled in by `RequestBody` as the upload is forwarded; the
+            // `Content-Length` above is only used for the up-front limit
+            // check, never counted twice.
+            request_bytes: Arc::new(AtomicU64::new(0)),
+        };
+
+        // No outer `timeout` here: `forward` bounds the response-head wait,
+        // and `ForwardBody` bounds the stream. Wrapping the whole future
+        // would drop `conn_task` without aborting it, leaking a task per
+        // timed-out request.
+        let guard = RequestGuard {
+            global: global_permit,
+            uuid: uuid_permit,
+            audit,
+        };
+        self.forward(req, &route, guard, idle).await
+    }
+
+    /// Parse the Host header and resolve it to a published endpoint.
+    fn route(&self, req: &Request<Incoming>) -> Result<Route, StatusCode> {
+        if req.method() == Method::CONNECT {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        // absolute-form (`GET http://host/path HTTP/1.1`) gives hyper a URI
+        // with an authority; a proxy request must not reach a provider.
+        if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if req.headers().contains_key(UPGRADE) {
+            // v1 does not forward upgrades; see module docs.
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        let host = single_host(req.headers())?;
+        let uuid = uuid_from_host(host, &self.base_domain).ok_or(StatusCode::BAD_REQUEST)?;
+        let endpoint = self
+            .state
+            .lookup_public(&uuid)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Route {
+            uuid,
+            host: host.to_string(),
+            endpoint,
+        })
+    }
+
+    async fn forward(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        route: &Route,
+        guard: RequestGuard,
+        idle: Duration,
+    ) -> Response<RespBody> {
+        let RequestGuard {
+            global: global_permit,
+            uuid: uuid_permit,
+            audit,
+        } = guard;
+        let source_ip = audit.source_ip;
+        let provider = route.endpoint.provider_id;
+        let service = route.endpoint.service.clone();
+
+        let tunnel = match self.open_tunnel(provider, &service).await {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(
+                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                    err = %e, "public ingress: provider tunnel failed"
+                );
+                return fixed_error(StatusCode::BAD_GATEWAY);
+            }
+        };
+
+        let io = TokioIo::new(BiStream::new(tunnel.recv, tunnel.send));
+        let (mut sender, conn) = match tokio::time::timeout(
+            PROVIDER_TIMEOUT,
+            hyper::client::conn::http1::handshake(io),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                warn!(
+                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                    err = %e, "public ingress: tunnel HTTP handshake failed"
+                );
+                return fixed_error(StatusCode::BAD_GATEWAY);
+            }
+            Err(_) => {
+                warn!(
+                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                    "public ingress: tunnel HTTP handshake timed out"
+                );
+                return fixed_error(StatusCode::BAD_GATEWAY);
+            }
+        };
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let (mut parts, body) = req.into_parts();
+        rewrite_upstream_headers(&mut parts.headers, source_ip, self.scheme, &route.host);
+        // No reuse in v1: ask the provider to close after this response so
+        // the tunnel (and the `conn_task` that owns it) ends with the body.
+        parts
+            .headers
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+        parts.version = Version::HTTP_11;
+        let body = RequestBody::new(body, audit.request_bytes.clone());
+        let out_req = Request::from_parts(parts, body);
+
+        let remaining = self.max_request.saturating_sub(audit.started.elapsed());
+        let resp = match tokio::time::timeout(remaining, sender.send_request(out_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                warn!(
+                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                    err = %e, "public ingress: provider request failed"
+                );
+                conn_task.abort();
+                return fixed_error(StatusCode::BAD_GATEWAY);
+            }
+            Err(_) => {
+                warn!(
+                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                    "public ingress: provider response timed out"
+                );
+                conn_task.abort();
+                return fixed_error(StatusCode::GATEWAY_TIMEOUT);
+            }
+        };
+
+        let (mut resp_parts, resp_body) = resp.into_parts();
+        strip_hop_by_hop(&mut resp_parts.headers);
+        resp_parts.version = Version::HTTP_11;
+        let expected = resp_body.size_hint().exact();
+        let remaining = self.max_request.saturating_sub(audit.started.elapsed());
+        let body = ForwardBody {
+            inner: resp_body
+                .map_err(|e| -> BoxError { Box::new(e) })
+                .boxed(),
+            audit: Some(audit.finish(resp_parts.status)),
+            conn_task: Some(conn_task),
+            response_bytes: 0,
+            expected,
+            saw_error: false,
+            idle,
+            idle_sleep: Box::pin(tokio::time::sleep(idle)),
+            total_sleep: Box::pin(tokio::time::sleep(remaining)),
+            _global: global_permit,
+            _uuid: uuid_permit,
+        };
+        Response::from_parts(resp_parts, BoxBody::new(body))
+    }
+
+    /// Dial the provider and run the `AuthRelay` handshake.
+    async fn open_tunnel(&self, provider: EndpointId, service: &str) -> Result<Tunnel> {
+        let alpn = alpn_for_service(service)?;
+        let conn = tokio::time::timeout(
+            PROVIDER_TIMEOUT,
+            self.endpoint
+                .connect(EndpointAddr::new(provider), &alpn),
+        )
+        .await
+        .context("provider connect timed out")?
+        .context("provider connect failed")?;
+
+        let (mut send, mut recv) = tokio::time::timeout(PROVIDER_TIMEOUT, conn.open_bi())
+            .await
+            .context("open_bi to provider timed out")?
+            .context("open_bi to provider failed")?;
+
+        // First frame: tell the provider this is a server relay, not an HMAC
+        // consumer. Writing it is also what unblocks the provider's
+        // `accept_bi()`.
+        Frame::AuthRelay
+            .write_to(&mut send)
+            .await
+            .context("write AuthRelay")?;
+
+        let reply = tokio::time::timeout(PROVIDER_TIMEOUT, Frame::read_from(&mut recv))
+            .await
+            .context("provider auth timed out")?
+            .context("provider auth read failed")?;
+        match reply {
+            Frame::AuthOk(AuthOk) => Ok(Tunnel { send, recv }),
+            Frame::AuthErr(e) => {
+                anyhow::bail!("provider refused relay: code={} reason={}", e.code, e.reason)
+            }
+            other => anyhow::bail!("unexpected frame from provider: {other:?}"),
+        }
+    }
+}
+
+struct Tunnel {
+    send: iroh::endpoint::SendStream,
+    recv: iroh::endpoint::RecvStream,
+}
+
+struct Route {
+    uuid: String,
+    host: String,
+    endpoint: PublishedEndpoint,
+}
+
+/// Everything that must travel from `handle` into `forward` and then onto
+/// the response body: the two concurrency permits (released only when
+/// streaming ends) and the audit record (completed at end of stream).
+struct RequestGuard {
+    global: OwnedSemaphorePermit,
+    uuid: OwnedSemaphorePermit,
+    audit: Audit,
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+struct Audit {
+    source_ip: IpAddr,
+    /// First 8 chars of the uuid — enough to correlate, never enough to
+    /// recreate the public address from a log.
+    uuid_prefix: String,
+    service: String,
+    started: Instant,
+    status: StatusCode,
+    /// Actual request bytes forwarded, counted frame by frame by
+    /// [`RequestBody`]. Starts at 0: `Content-Length` is only used for the
+    /// up-front size check in `handle`, never added here.
+    request_bytes: Arc<AtomicU64>,
+}
+
+impl Audit {
+    fn finish(mut self, status: StatusCode) -> Audit {
+        self.status = status;
+        self
+    }
+
+    fn log(&self, response_bytes: u64, aborted: bool) {
+        info!(
+            source_ip = %self.source_ip,
+            uuid_prefix = %self.uuid_prefix,
+            service = %self.service,
+            status = self.status.as_u16(),
+            request_bytes = self.request_bytes.load(Ordering::Relaxed),
+            response_bytes,
+            duration_ms = self.started.elapsed().as_millis() as u64,
+            aborted,
+            "public ingress request"
+        );
+    }
+}
+
+/// Request body wrapper: forwards the visitor's upload frame by frame,
+/// counts the bytes for the audit line, and enforces
+/// [`MAX_REQUEST_BODY_BYTES`] for bodies whose size was not declared in a
+/// `Content-Length` header (chunked uploads). The total request deadline in
+/// `forward` bounds how long the upload may take.
+struct RequestBody {
+    inner: Incoming,
+    remaining: u64,
+    counter: Arc<AtomicU64>,
+}
+
+impl RequestBody {
+    fn new(inner: Incoming, counter: Arc<AtomicU64>) -> Self {
+        Self {
+            inner,
+            remaining: MAX_REQUEST_BODY_BYTES,
+            counter,
+        }
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref()
+        {
+            let n = data.len() as u64;
+            if n > this.remaining {
+                let over = MAX_REQUEST_BODY_BYTES - this.remaining + n;
+                warn!(
+                    limit = MAX_REQUEST_BODY_BYTES,
+                    received = over,
+                    "public ingress: request body over the configured limit"
+                );
+                return Poll::Ready(Some(Err(
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request body too large",
+                    )) as BoxError,
+                )));
+            }
+            this.remaining -= n;
+            this.counter.fetch_add(n, Ordering::Relaxed);
+        }
+        match polled {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(e))) => {
+                Poll::Ready(Some(Err(Box::new(e) as BoxError)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Response body wrapper that counts bytes, enforces the idle/total
+/// deadlines, aborts the tunnel when the visitor goes away, and emits the
+/// audit line exactly once. It also owns the concurrency permits, so they
+/// are released when streaming actually ends — not when the response
+/// headers are produced.
+struct ForwardBody {
+    inner: RespBody,
+    audit: Option<Audit>,
+    conn_task: Option<tokio::task::JoinHandle<()>>,
+    response_bytes: u64,
+    /// Body length from `Content-Length`, when the response declared one.
+    /// hyper drops a body instead of polling the final `None` once the
+    /// declared length is satisfied, so this is how `Drop` can tell a
+    /// completed response from a visitor that disconnected mid-stream.
+    expected: Option<u64>,
+    saw_error: bool,
+    /// Abort the stream after this long without a frame. Comes from
+    /// `[[publish]].idle_timeout_secs`.
+    idle: Duration,
+    idle_sleep: Pin<Box<Sleep>>,
+    /// Abort the whole request at this deadline. Comes from
+    /// `[http].max_request_secs`.
+    total_sleep: Pin<Box<Sleep>>,
+    _global: OwnedSemaphorePermit,
+    _uuid: OwnedSemaphorePermit,
+}
+
+impl Body for ForwardBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+
+        // Total wall-clock cap for the request, measured from the moment the
+        // ingress accepted it.
+        if this.total_sleep.as_mut().poll(cx).is_ready() {
+            return this.fail("request exceeded the maximum duration");
+        }
+
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(data) = frame.data_ref() {
+                this.response_bytes = this.response_bytes.saturating_add(data.len() as u64);
+            }
+            // Any progress (data or trailers) restarts the idle clock.
+            this.idle_sleep
+                .as_mut()
+                .reset(TokioInstant::now() + this.idle);
+        }
+        if matches!(polled, Poll::Ready(Some(Err(_)))) {
+            this.saw_error = true;
+        }
+
+        // Nothing new arrived: has the stream been idle too long?
+        if polled.is_pending() && this.idle_sleep.as_mut().poll(cx).is_ready() {
+            return this.fail("response body idle timeout");
+        }
+
+        if matches!(polled, Poll::Ready(None)) {
+            if let Some(audit) = this.audit.take() {
+                let aborted = this.aborted();
+                audit.log(this.response_bytes, aborted);
+            }
+            if let Some(task) = this.conn_task.take() {
+                task.abort();
+            }
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl ForwardBody {
+    /// A response is "aborted" only when we know the visitor did not get
+    /// all of it: a body error, or fewer bytes than the declared length.
+    /// Unknown-length streams are reported as complete — we cannot tell.
+    fn aborted(&self) -> bool {
+        self.saw_error || self.expected.is_some_and(|n| self.response_bytes < n)
+    }
+
+    /// Terminate the stream with an error, log the audit line once and
+    /// release the tunnel (and, via `Drop`, the permits).
+    fn fail(
+        &mut self,
+        reason: &'static str,
+    ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+        warn!(
+            source_ip = %self.audit.as_ref().map(|a| a.source_ip).unwrap_or_else(|| "0.0.0.0".parse().unwrap()),
+            uuid_prefix = %self.audit.as_ref().map(|a| a.uuid_prefix.as_str()).unwrap_or("-"),
+            reason,
+            "public ingress: aborting response body"
+        );
+        if let Some(audit) = self.audit.take() {
+            audit.log(self.response_bytes, true);
+        }
+        if let Some(task) = self.conn_task.take() {
+            task.abort();
+        }
+        Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            reason,
+        )) as BoxError)))
+    }
+}
+
+impl Drop for ForwardBody {
+    fn drop(&mut self) {
+        if let Some(task) = self.conn_task.take() {
+            task.abort();
+        }
+        if let Some(audit) = self.audit.take() {
+            let aborted = self.aborted();
+            audit.log(self.response_bytes, aborted);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host handling
+// ---------------------------------------------------------------------------
+
+/// Exactly one `Host` header, no commas, no whitespace.
+fn single_host(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    let mut values = headers.get_all(HOST).iter();
+    let first = values.next().ok_or(StatusCode::BAD_REQUEST)?;
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let host = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let host = host.trim();
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains(',') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(host)
+}
+
+/// `{uuid}.{base_domain}` → uuid.
+///
+/// Port is ignored (`Host: <uuid>.example.test:8443` is valid on the wire),
+/// case is folded, and a trailing dot is rejected rather than normalized:
+/// one endpoint must have exactly one spelling.
+fn uuid_from_host(host: &str, base_domain: &str) -> Option<String> {
+    let bare = strip_port(host)?;
+    let lower = bare.to_ascii_lowercase();
+    let suffix = format!(".{base_domain}");
+    if !lower.ends_with(&suffix) {
+        return None;
+    }
+    let label = &lower[..lower.len() - suffix.len()];
+    if label.is_empty() || label.contains('.') {
+        return None;
+    }
+    validate_public_uuid(label).ok()?;
+    Some(label.to_string())
+}
+
+/// Strip a `:port` suffix. IPv6 literals are not valid public hosts (the
+/// public name is always `{uuid}.{domain}`), so bracketed forms are rejected.
+fn strip_port(host: &str) -> Option<&str> {
+    if host.starts_with('[') {
+        return None;
+    }
+    match host.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(host)
+        }
+        None => Some(host),
+    }
+}
+
+/// Real client address.
+///
+/// `CF-Connecting-IP` is believed **only** when the TCP peer is inside one of
+/// the operator-configured `[http].trusted_proxy_cidrs`. The default list is
+/// empty, so by default every proxy header is ignored: otherwise anyone who
+/// can reach the origin could spoof a fresh address per request, bypass the
+/// per-IP token bucket, poison the audit log, and grow the per-IP table.
+///
+/// `X-Forwarded-For` / `Forwarded` are always appended to (see
+/// `rewrite_upstream_headers`); when the peer is not trusted, the value we
+/// append — the last element — is the TCP peer, and anything before it is
+/// visitor-supplied and unverified.
+fn resolve_source_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[IpCidr]) -> IpAddr {
+    if !trusted.iter().any(|cidr| cidr.contains(peer)) {
+        return peer;
+    }
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
+
+fn content_length(req: &Request<Incoming>) -> u64 {
+    req.headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Header rewriting
+// ---------------------------------------------------------------------------
+
+const HOP_BY_HOP: [&str; 7] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+];
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    headers.remove("upgrade");
+}
+
+fn set_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(v) = HeaderValue::from_str(value) {
+        headers.insert(HeaderName::from_static(name), v);
+    }
+}
+
+/// Add the proxy headers a backend needs, leaving `Host` untouched so the
+/// backend sees the public address (`{uuid}.{base_domain}`) the visitor used.
+fn rewrite_upstream_headers(
+    headers: &mut HeaderMap,
+    source_ip: IpAddr,
+    scheme: &str,
+    public_host: &str,
+) {
+    strip_hop_by_hop(headers);
+
+    // X-Forwarded-For: append, preserving any chain an upstream proxy set.
+    // The visitor can spoof this; `source_ip` itself comes from
+    // `CF-Connecting-IP` or the TCP peer, so a backend that trusts the last
+    // entry gets the honest value.
+    let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        Some(existing) if !existing.is_empty() => format!("{existing}, {source_ip}"),
+        _ => source_ip.to_string(),
+    };
+    set_header(headers, "x-forwarded-for", &xff);
+    set_header(headers, "x-forwarded-proto", scheme);
+    set_header(headers, "x-forwarded-host", public_host);
+
+    // RFC 7239 Forwarded. `for` needs brackets+quotes for IPv6.
+    let for_node = match source_ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("\"[{v6}]\""),
+    };
+    let forwarded = match headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        Some(existing) if !existing.is_empty() => format!("{existing}, for={for_node}"),
+        _ => format!("for={for_node}"),
+    };
+    set_header(headers, "forwarded", &forwarded);
+}
+
+// ---------------------------------------------------------------------------
+// Fixed responses
+// ---------------------------------------------------------------------------
+
+/// Fixed-text error response. The body always matches the status: no visitor
+/// ever sees "bad request" on a 404, and nothing here names a service or a
+/// NodeID.
+fn fixed_error(status: StatusCode) -> Response<RespBody> {
+    let text = match status {
+        StatusCode::BAD_REQUEST => "bad request\n",
+        StatusCode::NOT_FOUND => "not found\n",
+        StatusCode::NOT_IMPLEMENTED => "not implemented\n",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload too large\n",
+        StatusCode::TOO_MANY_REQUESTS => "too many requests\n",
+        StatusCode::SERVICE_UNAVAILABLE => "service unavailable\n",
+        StatusCode::BAD_GATEWAY => "bad gateway\n",
+        StatusCode::GATEWAY_TIMEOUT => "gateway timeout\n",
+        _ => "error\n",
+    };
+    simple(status, text)
+}
+
+fn simple(status: StatusCode, text: &'static str) -> Response<RespBody> {
+    let mut resp = Response::new(
+        Full::new(Bytes::from_static(text.as_bytes()))
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed(),
+    );
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// TLS
+// ---------------------------------------------------------------------------
+
+fn load_tls(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<Arc<rustls::ServerConfig>> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let cert_bytes = std::fs::read(cert_path)
+        .with_context(|| format!("read TLS cert {}", cert_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_bytes.as_slice()))
+            .collect::<std::result::Result<_, _>>()
+            .context("parse TLS certificate chain (PEM)")?;
+    if certs.is_empty() {
+        anyhow::bail!("TLS cert {} contains no certificates", cert_path.display());
+    }
+
+    let key_bytes = std::fs::read(key_path)
+        .with_context(|| format!("read TLS key {}", key_path.display()))?;
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()))
+            .context("parse TLS private key (PEM)")?
+            .ok_or_else(|| anyhow::anyhow!("TLS key {} contains no key", key_path.display()))?;
+
+    // Pin the `ring` provider explicitly instead of relying on a process-wide
+    // default: the workspace forbids pulling a second TLS stack (`aws-lc-rs`)
+    // into the release matrix, and iroh already builds `ring`.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("rustls protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("build rustls server config")?;
+    // We only speak HTTP/1.1 to visitors (the tunnel is HTTP/1.1 too).
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "meshly-server.mysoul.fun";
+    const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+
+    #[test]
+    fn host_parses_the_uuid_label() {
+        assert_eq!(
+            uuid_from_host(&format!("{UUID}.{BASE}"), BASE).as_deref(),
+            Some(UUID)
+        );
+    }
+
+    #[test]
+    fn host_is_case_insensitive_and_ignores_port() {
+        let upper = format!("{UUID}.{}", BASE.to_uppercase());
+        assert_eq!(uuid_from_host(&upper, BASE).as_deref(), Some(UUID));
+        assert_eq!(
+            uuid_from_host(&format!("{UUID}.{BASE}:8443"), BASE).as_deref(),
+            Some(UUID)
+        );
+    }
+
+    #[test]
+    fn host_rejects_other_domains_and_extra_labels() {
+        for host in [
+            format!("{UUID}.evil.test"),
+            format!("{UUID}.{BASE}.evil.test"),
+            format!("evil.{BASE}"),
+            format!("a.{UUID}.{BASE}"),
+            BASE.to_string(),
+            format!("{UUID}.{BASE}."),
+        ] {
+            assert!(
+                uuid_from_host(&host, BASE).is_none(),
+                "{host:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn host_rejects_bad_uuid_shapes() {
+        for label in [
+            "not-a-uuid",
+            "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
+            "3f2a1c9e-7b4d-1a10-9c2e-6f8b1d3a5c70",
+            "",
+        ] {
+            let host = format!("{label}.{BASE}");
+            assert!(uuid_from_host(&host, BASE).is_none(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn strip_port_handles_bad_suffixes() {
+        assert_eq!(strip_port("a.test:443"), Some("a.test"));
+        assert_eq!(strip_port("a.test"), Some("a.test"));
+        assert_eq!(strip_port("a.test:"), None);
+        assert_eq!(strip_port("a.test:https"), None);
+        assert_eq!(strip_port("[::1]:443"), None);
+    }
+
+    #[test]
+    fn single_host_requires_exactly_one_header() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(single_host(&headers), Err(StatusCode::BAD_REQUEST));
+        headers.insert(HOST, HeaderValue::from_static("a.test"));
+        assert_eq!(single_host(&headers), Ok("a.test"));
+        headers.append(HOST, HeaderValue::from_static("b.test"));
+        assert_eq!(single_host(&headers), Err(StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn forward_headers_are_added_and_host_is_preserved() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("public.example"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9"),
+        );
+        rewrite_upstream_headers(
+            &mut headers,
+            "198.51.100.7".parse().unwrap(),
+            "https",
+            "public.example",
+        );
+        assert_eq!(headers[HOST], "public.example");
+        assert_eq!(
+            headers["x-forwarded-for"],
+            "203.0.113.9, 198.51.100.7"
+        );
+        assert_eq!(headers["x-forwarded-proto"], "https");
+        assert_eq!(headers["x-forwarded-host"], "public.example");
+        assert_eq!(headers["forwarded"], "for=198.51.100.7");
+    }
+
+    #[test]
+    fn hop_by_hop_headers_are_stripped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("x-custom", HeaderValue::from_static("ok"));
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get(CONNECTION).is_none());
+        assert!(headers.get("keep-alive").is_none());
+        assert_eq!(headers["x-custom"], "ok");
+    }
+
+    #[test]
+    fn ipv6_forwarded_value_is_quoted_and_bracketed() {
+        let mut headers = HeaderMap::new();
+        rewrite_upstream_headers(
+            &mut headers,
+            "2001:db8::1".parse().unwrap(),
+            "http",
+            "h.example",
+        );
+        assert_eq!(headers["forwarded"], "for=\"[2001:db8::1]\"");
+        assert_eq!(headers["x-forwarded-proto"], "http");
+    }
+
+    #[test]
+    fn per_ip_bucket_refills_over_time() {
+        let mut b = TokenBucket::new();
+        // Burn the burst.
+        for _ in 0..PER_IP_BURST as usize {
+            assert!(b.take());
+        }
+        assert!(!b.take());
+        // Pretend a second passed: the refill is rate * 1s.
+        b.last = Instant::now() - Duration::from_secs(1);
+        let allowed = b.take();
+        assert!(allowed, "one second of refill should admit one request");
+    }
+
+    // -- B1: trusted-proxy handling ---------------------------------------
+
+    fn hdrs(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                HeaderName::from_static(k),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn cf_connecting_ip_is_ignored_from_an_untrusted_peer() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let headers = hdrs(&[("cf-connecting-ip", "198.51.100.7")]);
+        // Default: no trusted networks.
+        assert_eq!(resolve_source_ip(&headers, peer, &[]), peer);
+        // A network that does not contain the peer is equally untrusted.
+        let not_matching = [IpCidr::parse("10.0.0.0/8").unwrap()];
+        assert_eq!(resolve_source_ip(&headers, peer, &not_matching), peer);
+    }
+
+    #[test]
+    fn cf_connecting_ip_is_used_from_a_trusted_peer() {
+        let peer: IpAddr = "173.245.50.3".parse().unwrap();
+        let trusted = [IpCidr::parse("173.245.48.0/20").unwrap()];
+        let headers = hdrs(&[("cf-connecting-ip", "198.51.100.7")]);
+        assert_eq!(
+            resolve_source_ip(&headers, peer, &trusted),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn trusted_peer_with_a_garbage_cf_header_falls_back_to_the_peer() {
+        let peer: IpAddr = "173.245.50.3".parse().unwrap();
+        let trusted = [IpCidr::parse("173.245.48.0/20").unwrap()];
+        for bad in ["not-an-ip", "", "1.2.3.4:5678"] {
+            let headers = hdrs(&[("cf-connecting-ip", bad)]);
+            assert_eq!(resolve_source_ip(&headers, peer, &trusted), peer);
+        }
+        // Missing header likewise.
+        assert_eq!(resolve_source_ip(&HeaderMap::new(), peer, &trusted), peer);
+    }
+
+    // -- B5: error text matches the status -------------------------------
+
+    #[test]
+    fn error_bodies_match_their_status() {
+        for (status, expected) in [
+            (StatusCode::BAD_REQUEST, "bad request\n"),
+            (StatusCode::NOT_FOUND, "not found\n"),
+            (StatusCode::NOT_IMPLEMENTED, "not implemented\n"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "payload too large\n"),
+            (StatusCode::TOO_MANY_REQUESTS, "too many requests\n"),
+            (StatusCode::SERVICE_UNAVAILABLE, "service unavailable\n"),
+            (StatusCode::BAD_GATEWAY, "bad gateway\n"),
+            (StatusCode::GATEWAY_TIMEOUT, "gateway timeout\n"),
+        ] {
+            let resp = fixed_error(status);
+            assert_eq!(resp.status(), status);
+            let body = resp.into_body();
+            let bytes = futures::executor::block_on(async {
+                use http_body_util::BodyExt;
+                body.collect().await.unwrap().to_bytes()
+            });
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected);
+        }
+    }
+
+    // -- B3: concurrent requests from one IP are not spuriously rejected --
+
+    #[tokio::test]
+    async fn a_burst_from_one_ip_is_admitted_concurrently() {
+        let limits = Arc::new(build_limits(&[]));
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..(PER_IP_BURST as usize) {
+            let limits = limits.clone();
+            tasks.spawn(async move { limits.allow_ip(ip).await });
+        }
+        let mut granted = 0usize;
+        while let Some(result) = tasks.join_next().await {
+            if result.unwrap() {
+                granted += 1;
+            }
+        }
+        assert_eq!(
+            granted, PER_IP_BURST as usize,
+            "every request inside the burst must be admitted, even concurrently"
+        );
+        assert!(
+            !limits.allow_ip(ip).await,
+            "the burst must still be exhausted afterwards"
+        );
+    }
+
+    // -- B2: idle entries are swept, active ones survive ------------------
+
+    #[tokio::test]
+    async fn sweep_drops_idle_buckets_and_semaphores() {
+        let limits = build_limits(&[]);
+        let idle_ip: IpAddr = "198.51.100.1".parse().unwrap();
+        let active_ip: IpAddr = "198.51.100.2".parse().unwrap();
+        assert!(limits.allow_ip(idle_ip).await);
+        assert!(limits.allow_ip(active_ip).await);
+
+        // Age the idle bucket past the TTL.
+        {
+            let bucket = limits.per_ip.get(&idle_ip).unwrap().value().clone();
+            let mut guard = bucket.lock().await;
+            guard.last = Instant::now() - IP_BUCKET_IDLE_TTL - Duration::from_secs(1);
+        }
+        // An in-flight request holds a clone of the active bucket.
+        let active = limits.per_ip.get(&active_ip).unwrap().value().clone();
+
+        limits.sweep();
+        assert!(!limits.per_ip.contains_key(&idle_ip));
+        assert!(limits.per_ip.contains_key(&active_ip));
+        drop(active);
+
+        // Once nothing holds it and it is fresh, it stays.
+        limits.sweep();
+        assert!(limits.per_ip.contains_key(&active_ip));
+
+        // Semaphores use the same rule: a held permit keeps the entry.
+        let sem = limits.uuid_semaphore("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70");
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        limits.sweep();
+        assert_eq!(limits.per_uuid.len(), 1);
+        drop(permit);
+        drop(sem);
+        limits.sweep();
+        assert!(limits.per_uuid.is_empty());
+    }
+
+    // -- B4: body idle and total deadlines -------------------------------
+
+    struct NeverBody;
+
+    impl Body for NeverBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+            Poll::Pending
+        }
+    }
+
+    async fn body_with_deadlines(idle: Duration, total: Duration) -> ForwardBody {
+        let sem = Arc::new(Semaphore::new(2));
+        ForwardBody {
+            inner: BoxBody::new(NeverBody),
+            audit: None,
+            conn_task: None,
+            response_bytes: 0,
+            expected: None,
+            saw_error: false,
+            idle,
+            idle_sleep: Box::pin(tokio::time::sleep(idle)),
+            total_sleep: Box::pin(tokio::time::sleep(total)),
+            _global: sem.clone().acquire_owned().await.unwrap(),
+            _uuid: sem.acquire_owned().await.unwrap(),
+        }
+    }
+
+    async fn poll_once(body: &mut ForwardBody) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx))).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_body_is_aborted_after_the_idle_timeout() {
+        let mut body = body_with_deadlines(Duration::from_secs(5), Duration::from_secs(60)).await;
+        // Still inside the idle window.
+        assert!(poll_once(&mut body).await.is_pending());
+        tokio::time::advance(Duration::from_secs(6)).await;
+        match poll_once(&mut body).await {
+            Poll::Ready(Some(Err(_))) => {}
+            other => panic!("expected an idle-timeout error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_is_aborted_at_the_total_deadline_even_if_active() {
+        // A long idle window cannot save a stream past the total cap.
+        let mut body = body_with_deadlines(Duration::from_secs(600), Duration::from_secs(10)).await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        match poll_once(&mut body).await {
+            Poll::Ready(Some(Err(_))) => {}
+            other => panic!("expected a total-deadline error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policies_are_keyed_by_lowercase_uuid() {
+        let limits = build_limits(&[PublishPolicyConfig {
+            uuid: UUID.to_string(),
+            provider: None,
+            max_conns: 3,
+            bytes_per_sec: 0,
+            idle_timeout_secs: 30,
+        }]);
+        let p = limits.policies.get(UUID).expect("policy present");
+        assert_eq!(p.max_conns, 3);
+        assert_eq!(p.idle_timeout, Duration::from_secs(30));
+    }
+}
