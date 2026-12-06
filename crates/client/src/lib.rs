@@ -327,20 +327,40 @@ pub fn load_identity(
     expose::load_identity_for_client(identity_path)
 }
 
-/// This host's NodeID in iroh's canonical string form.
+/// This host's NodeID in iroh's canonical string form, which at iroh 1.x is
+/// 64-char lowercase hex (`PublicKey`'s `Display`).
 ///
-/// Identical to `meshly-core-client id --base32 --quiet --identity <path>` for
-/// the same `identity_path`, and it persists the generated key if there was
-/// none yet, so a later [`run`] reuses the same identity.
+/// Identical to `meshly-core-client id --quiet --identity <path>` for the same
+/// `identity_path`, and it persists the generated key if there was none yet, so
+/// a later [`run`] reuses the same identity. For the base32 form see
+/// [`node_id_base32`].
 pub fn node_id(identity_path: Option<&Path>) -> Result<String> {
     Ok(load_identity(identity_path)?.1)
 }
 
 /// This host's NodeID as lowercase hex.
 ///
-/// Identical to `meshly-core-client id --quiet --identity <path>`.
+/// Identical to `meshly-core-client id --quiet --identity <path>`, and the same
+/// string [`node_id`] returns, because iroh prints public keys as hex.
 pub fn node_id_hex(identity_path: Option<&Path>) -> Result<String> {
     Ok(hex::encode(load_identity(identity_path)?.0.public().as_bytes()))
+}
+
+/// Encode a public key as unpadded RFC 4648 base32.
+///
+/// This is the other form iroh's `PublicKey: FromStr` accepts (it upper-cases
+/// the input before decoding), and what `meshly-core-client id --base32`
+/// prints.
+pub fn node_id_to_base32(node_id: &iroh::PublicKey) -> String {
+    data_encoding::BASE32_NOPAD.encode(node_id.as_bytes())
+}
+
+/// This host's NodeID as unpadded RFC 4648 base32.
+///
+/// Identical to `meshly-core-client id --base32 --quiet --identity <path>` for
+/// the same `identity_path`.
+pub fn node_id_base32(identity_path: Option<&Path>) -> Result<String> {
+    Ok(node_id_to_base32(&load_identity(identity_path)?.0.public()))
 }
 
 /// Push an event without ever blocking the engine.

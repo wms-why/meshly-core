@@ -31,7 +31,7 @@ timeout_secs  = 600
 # registry held by ServerState (see crates/server/src/registry.rs).
 #
 # `[[relay.rate_override]]` rows identify a consumer by its EndpointID
-# (canonical z-base32 or 64-char hex). The server reads the consumer's
+# (64-char hex or unpadded base32). The server reads the consumer's
 # NodeID from the DataOpen frame and checks it against the QUIC
 # connection peer before applying it — a mismatched claim is rejected.
 [relay]
@@ -40,7 +40,7 @@ bytes_per_sec = 102400      # 100 KiB/s default when enabled
 
 # Example overrides (commented out):
 # [[relay.rate_override]]
-# node_id       = "abcdef...zbase32-or-64-hex-chars..."
+# node_id       = "abcdef...64-hex-chars-or-base32..."
 # bytes_per_sec = 1048576  # 1 MiB/s for this consumer
 #
 # [[relay.rate_override]]

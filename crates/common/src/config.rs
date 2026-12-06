@@ -172,7 +172,7 @@ pub struct RelayConfig {
     pub bytes_per_sec: u64,
 
     /// Per-consumer overrides keyed by the consumer's EndpointID (as
-    /// canonical z-base32 or 64-char hex). When a consumer opens a
+    /// 64-char hex or unpadded base32). When a consumer opens a
     /// relayed tunnel, the server looks it up here and uses the
     /// override as the initial rate for that connection. Consumers not
     /// listed fall back to `bytes_per_sec` above.
@@ -206,8 +206,9 @@ impl Default for RelayConfig {
 /// Server-side: one row of the per-consumer rate-override table.
 ///
 /// `node_id` is the consumer's EndpointID, accepted in the same string
-/// forms as the rest of the project (z-base32 default; 64-char hex also
-/// recognized — see `parse_endpoint_id`). `bytes_per_sec = 0` means
+/// forms as the rest of the project (hex is what `EndpointId::to_string()`
+/// prints; unpadded base32 is also recognized — see `parse_endpoint_id`).
+/// `bytes_per_sec = 0` means
 /// unlimited for that specific consumer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -506,7 +507,7 @@ impl RootConfig {
             let id = crate::endpoint::parse_endpoint_id(&ov.node_id).ok_or_else(|| {
                 v(format!(
                     "relay.rate_override[{}].node_id {:?} is not a valid EndpointID \
-                     (expected canonical z-base32 or 64-char hex)",
+                     (expected 64-char hex or unpadded base32)",
                     idx, ov.node_id
                 ))
             })?;

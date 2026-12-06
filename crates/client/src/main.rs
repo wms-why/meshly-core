@@ -294,8 +294,9 @@ async fn run_id(args: IdArgs) -> Result<()> {
     };
     let node_id = key.public();
     let s = if args.base32 {
-        // iroh PublicKey's Display already returns the canonical z-base-32.
-        node_id.to_string()
+        // Unpadded RFC 4648 base32. iroh's `Display` is hex, so this is a real
+        // second form, and `PublicKey: FromStr` parses it back.
+        meshly_core_client::node_id_to_base32(&node_id)
     } else {
         hex::encode(node_id.as_bytes())
     };

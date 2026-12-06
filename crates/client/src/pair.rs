@@ -60,7 +60,8 @@ const ERROR_CORRECTION: qrcode::EcLevel = qrcode::EcLevel::M;
 pub struct PairingPayload {
     /// Format version; always [`PAYLOAD_VERSION`] today.
     pub v: u32,
-    /// Control-plane server NodeID (hex or z-base32, engine accepts either).
+    /// Control-plane server NodeID (hex or unpadded base32; the engine accepts
+    /// either).
     pub srv: String,
     /// Group token shared by every client in the group.
     pub grp: String,

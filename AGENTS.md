@@ -59,8 +59,9 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
 - Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
   `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus`,
   `pair::{decode, decode_image, PairingPayload, PairError}`, and
-  `node_id` / `node_id_hex` / `load_identity` (identical output to
-  `meshly-core-client id`, and it persists a generated key).
+  `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
+  `load_identity` (identical output to `meshly-core-client id` and
+  `id --base32`, and it persists a generated key).
 
 ## Architecture in 60 seconds
 
@@ -154,9 +155,10 @@ raw byte bridge):
   **`anyhow::Error` does not implement `std::error::Error`**: use
   `AcceptError::from_boxed(e.into())` via
   `let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();`.
-- `EndpointId = PublicKey`. `Display` already yields the canonical
-  z-base32 string; `FromStr` parses it. `Endpoint` itself is at
-  `iroh::Endpoint`.
+- `EndpointId = PublicKey`. `Display` yields 64-char lowercase hex at
+  iroh 1.x (it used to be z-base32 — do not write that in new docs);
+  `FromStr` parses hex or unpadded RFC 4648 base32. `Endpoint` itself is
+  at `iroh::Endpoint`.
 
 ## Config gotchas
 
