@@ -135,6 +135,17 @@ async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
         .0
 }
 
+/// Same, but with the public relay servers disabled, so dialing an
+/// `EndpointId` the lookup cannot resolve fails instead of succeeding
+/// through n0's relay. See `test_endpoint_in_lookup_without_relay`.
+async fn make_consumer_without_relay(lookup: Arc<MemoryLookup>) -> Endpoint {
+    let dir = tempdir().unwrap();
+    common::test_endpoint_in_lookup_without_relay(dir.path(), lookup)
+        .await
+        .unwrap()
+        .0
+}
+
 /// Build a fresh ConsumeState pointing at the supplied endpoint /
 /// provider id, with the provider already cached so `dial_stream`
 /// skips `subscribe()`.
@@ -365,7 +376,12 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
 
     // Consumer endpoint on the consumer_lookup (which has the server
     // but NOT the provider — so dial_direct will fail transport).
-    let consumer = make_consumer(consumer_lookup).await;
+    //
+    // Relays are off for this endpoint: with n0's public relay enabled, a
+    // `connect(provider_id)` that the lookup cannot resolve still succeeds
+    // through the relay as soon as both peers have registered, so "direct must
+    // fail" was really "direct must be slower than the relay".
+    let consumer = make_consumer_without_relay(consumer_lookup).await;
 
     // Use the REAL provider_id. dial_direct fails because the lookup
     // can't resolve it; dial_relay succeeds because the server can

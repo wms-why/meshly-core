@@ -95,6 +95,31 @@ pub async fn test_endpoint_in_lookup(
     Ok((endpoint, key))
 }
 
+/// Build an endpoint that uses a shared in-memory `MemoryLookup` for
+/// peer discovery, with n0's public relay servers **disabled**.
+///
+/// `presets::N0` dials the production relays, which resolve a bare
+/// `EndpointId` that carries no address information. A test that expects "this
+/// `connect(id)` must fail because the lookup has no addresses" is then only
+/// as reliable as the relay's registration timing: it passed locally and
+/// failed on CI, where the relay round-trip was fast enough to succeed. With
+/// relays off, an unknown id really has no route.
+pub async fn test_endpoint_in_lookup_without_relay(
+    identity_path: &Path,
+    lookup: Arc<MemoryLookup>,
+) -> Result<(Endpoint, SecretKey)> {
+    let _ = identity_path;
+    let key = SecretKey::generate();
+    let endpoint = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .address_lookup(lookup.clone())
+        .secret_key(key.clone())
+        .bind()
+        .await?;
+    lookup.add_endpoint_info(endpoint.addr());
+    Ok((endpoint, key))
+}
+
 /// Spin up a provider endpoint using a shared `MemoryLookup`.
 pub async fn test_provider_in_lookup<T>(
     identity_path: &Path,
