@@ -19,6 +19,9 @@ elsewhere unless describing a self-hosted install.
   process; `[[expose]]` / `[[static]]` / `[[ssh]]` vs `[[consume]]` /
   `[[ssh_forward]]` may coexist.
 - `meshly-core-client id` — print or generate this host's Iroh NodeID.
+- `meshly-core-client uuid` — print a fresh canonical v4 uuid for a public
+  endpoint. Writes nothing; paste it into `uuid` on an `[[expose]]` /
+  `[[static]]` entry.
 - `meshly-core-client pair` — emit a pairing QR (group token +
   per-service secret) for one published service, or read one back.
 
@@ -57,11 +60,19 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   emitted once per actual change (`RuntimeStatus::changed()`), never on a
   timer.
 - Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
-  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus`,
+  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus` /
+  `PublisherState` / `PublisherStatus`,
   `pair::{decode, decode_image, PairingPayload, PairError}`, and
   `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
   `load_identity` (identical output to `meshly-core-client id` and
   `id --base32`, and it persists a generated key).
+- **`RuntimeSnapshot` grows.** It gained `publishers` for public endpoints;
+  a future field is another source-level break for an embedder building the
+  struct with an exhaustive literal. `RuntimeSnapshot: Default` exists so
+  callers can write `..Default::default()` — use it rather than pinning
+  every field. (e.g. `meshly-desktop` constructed a literal at the time of
+  writing; it pins a `rev`, so it must adopt `..Default::default()` when it
+  bumps.)
 
 ## Architecture in 60 seconds
 
@@ -72,6 +83,13 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
 - **Relay path**: consumer dials the server on `meshly-core/data`, sends
   `DataOpen { target_service, target_provider }`; the server dials the
   provider on `meshly-core/<service>` and copies both directions.
+- **Public HTTP path (v1)**: a visitor requests
+  `https://{uuid}.{base_domain}/…`; `server/src/http.rs` resolves the uuid,
+  dials the provider on `meshly-core/<service>`, writes `AuthRelay` as the
+  first frame, and hands the bi-stream to a hyper HTTP/1.1 client. The
+  provider accepts `AuthRelay` only from its configured `server_node_id`
+  and only for a service that carries `uuid`. No meshly client, no HMAC
+  secret, no group token on the visitor side.
 - **Discovery**: client → server `Hello` + `Subscribe`; server replies
   with the provider's NodeID.
 
@@ -83,8 +101,14 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
 Tag ranges:
 - `0x01..=0x0F` — data-plane auth (AuthNonce / AuthProof / AuthOk / AuthErr)
 - `0x05` — DataOpen (relay handshake)
+- `0x07` — AuthRelay (server → provider, first frame on a public-HTTP
+  tunnel; empty payload, replaces AuthHello for that path)
 - `0x10..=0x1F` — control plane (Hello / HelloOk / Register / RegisterOk /
-  Subscribe / SubscribeOk / Heartbeat / Error)
+  Subscribe / SubscribeOk / Heartbeat / Error / Publish 0x17 /
+  PublishOk 0x18 / Unpublish 0x19 / UnpublishOk 0x1A)
+
+New tags need a `Frame` variant, an `encode_payload` arm, a `decode` arm,
+and an entry in `frame_round_trip_all_variants`.
 
 ## ALPN scheme
 
@@ -94,11 +118,21 @@ Tag ranges:
   `[a-z0-9-]{1,32}` and not be reserved (`control`, `data`, `status`,
   `reload`, `admin`, `metrics`, `ping`).
 
-## HMAC proof
+## Data-plane authentication
+
+Two first frames are accepted on a fresh bi-stream:
+
+- `AuthHello` → the HMAC exchange below. Required for every group consumer.
+- `AuthRelay` → the server relaying a public HTTP request. Accepted only
+  when `conn.remote_id()` equals the configured `server_node_id` **and**
+  the service has a `uuid`; otherwise `AuthErr` (`AUTH_ERR_RELAY_DENIED`)
+  and close. `[[ssh]]` never accepts it.
 
 `HMAC_SHA256(key=shared_secret, msg=service_name || nonce)` — always
 service-bound, so a proof for service A cannot be replayed against
 service B. Comparison is constant-time (`subtle::ConstantTimeEq`).
+`client::handshake::server_handshake` implements both paths; all three
+provider handlers (`expose`, `static_http`, `ssh`) call it.
 
 ## One Iroh connection per service
 
@@ -134,9 +168,12 @@ raw byte bridge):
   provider-cache invalidation.
 - `[[ssh_forward]].local_bind` may use port `0` (ephemeral); the resolved
   address is written to `runtime.consumers.<name>.local_addr`.
-- The server-side HMAC handshake lives in `client::handshake`. `ssh.rs`
-  uses it; `expose.rs` and `static_http.rs` still inline their own copies
-  — prefer migrating them when you touch it.
+- The provider handshake lives in `client::handshake` and all three
+  handlers use it. Don't inline another copy.
+- `[[expose]]` and `[[static]]` accept an optional `uuid`. It is **not** a
+  name: it does not occupy the shared service-name namespace, and an
+  entry without it stays group-only. `[[ssh]]` has no `uuid` (v1 does not
+  publish SSH).
 
 ## Iroh 1.0 API notes
 
@@ -160,12 +197,77 @@ raw byte bridge):
   `FromStr` parses hex or unpadded RFC 4648 base32. `Endpoint` itself is
   at `iroh::Endpoint`.
 
+## Public HTTP publishing (v1)
+
+`server/src/http.rs` is the visitor-facing ingress; the control plane
+(`control.rs`) and registry (`registry.rs`) own the bookkeeping.
+
+- **Enable** with `[http]` (`base_domain`, `listen`, optional
+  `tls_cert`/`tls_key`/`public_scheme`). `public_scheme` is what
+  `PublishOk.url` advertises and defaults to `https` even on a plaintext
+  listener (the normal front-proxy setup); `X-Forwarded-Proto` always
+  reflects the listener. Without `[http]` there is no ingress and
+  `Publish` is answered with `ControlError`; a new client talking to such
+  a server logs a warning and keeps every group feature working. Same for
+  a new client on an old server that never sends `PublishOk`.
+- **Publish flow**: after `Register`, the client sends
+  `Publish { service, uuid }` for each entry with a `uuid`. The server
+  validates the uuid, checks `lookup_service(group, service) == remote`
+  (nobody publishes somebody else's service), and answers
+  `PublishOk { url }`. Re-publishing the same triple is idempotent, which
+  is what a control reconnect does. `Unpublish` on shutdown is
+  best-effort; session drop GCs the endpoint anyway.
+- **v1 has no allow-list.** Any connection that passed the group token
+  may publish its own services. `[[publish]]` rows are parsed and
+  validated but are **limits only** (`max_conns`, `bytes_per_sec`,
+  `idle_timeout_secs`), not admission. Do not add an implicit allow-list.
+- **Registry invariants**: `uuid` is global (one DNS label on one base
+  domain), so the reverse map is not per group; one service carries at
+  most one uuid; `ServiceRecord.public_uuid` mirrors the map so
+  `drop_session` and re-`Register` can clean it. `register_service` calls
+  `validate_service_name` — do not weaken that back to a length check.
+- **Strict Host**: exactly one `Host` header, origin-form request line,
+  no `CONNECT`, case folded, port ignored, leftmost label must be the
+  uuid. Anything else → 400. Unknown uuid → 404. Provider
+  unreachable/refusing → 502. Error bodies are fixed strings and never
+  name a service or NodeID.
+- **Forwarding**: `X-Forwarded-For` (appended), `X-Forwarded-Proto`
+  (`https` when TLS is on, else `http`), `X-Forwarded-Host`, `Forwarded`.
+  The backend's `Host` stays the public `{uuid}.{base_domain}`.
+- **Proxy trust is opt-in.** `CF-Connecting-IP` is only used as the source
+  IP when the TCP peer is inside `[http].trusted_proxy_cidrs` (default
+  empty = nobody). Otherwise the peer address is used, and it is the last
+  element we append to `X-Forwarded-For`; anything before it is
+  visitor-supplied and unverified. Do not hardcode Cloudflare's ranges as
+  a default — a direct client would then spoof a fresh IP per request and
+  bypass the per-IP bucket.
+- **Limits**: per-IP token bucket (waiting on the bucket, never rejecting
+  on a lock race), global and per-uuid concurrent-request semaphores,
+  header-read timeout, `[http].max_request_secs` total cap,
+  `[[publish]].idle_timeout_secs` **body-idle** timeout, and a 100 MiB
+  request-body cap (413). Per-IP buckets and per-uuid semaphores are swept
+  (5 min cadence, 10 min idle TTL) with hard caps (100k IPs / 10k uuids).
+  No bandwidth cap in v1 (the body is streamed through hyper, not an
+  `AsyncRead`).
+- **No connection reuse** (one tunnel per visitor request, `Connection:
+  close`) and **no `Upgrade`/WebSocket** (501). Both are deliberate v1
+  cuts; see the module docs.
+- **Audit log**: source IP, first 8 uuid chars, service, status, request
+  and response bytes, duration. Never the full uuid, never payload.
+
 ## Config gotchas
 
 - The schema is `common::config::RootConfig`. Top-level client fields
   (`server_node_id`, `group_token`, `[[expose]]`, `[[static]]`,
   `[[ssh]]`, `[[consume]]`, `[[ssh_forward]]`) sit **outside** `[common]`;
-  `[common.identity_path]` and `[common.logging]` are nested.
+  `[common.identity_path]` and `[common.logging]` are nested. Server-only
+  sections are `[relay]`, `[http]` and `[[publish]]`; `validate_client`
+  rejects all three in a client config.
+- Public endpoints: `uuid` on `[[expose]]` / `[[static]]` must pass
+  `common::uuid::validate_public_uuid` — canonical lowercase v4,
+  hyphenated `8-4-4-4-12`, 36 chars. No uppercase, braces, or unhyphenated
+  form. Two entries may not share a uuid. `validate_public_uuid` is the
+  single source of truth for client, server and ingress.
 - TOML table scope: any key after `[common.logging]` belongs to
   `common.logging` until the next header. Put top-level keys **before**
   `[common.*]`, or use an explicit `[common]` block to reset scope.
