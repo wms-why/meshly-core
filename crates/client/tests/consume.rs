@@ -135,12 +135,12 @@ async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
         .0
 }
 
-/// Same, but with the public relay servers disabled, so dialing an
-/// `EndpointId` the lookup cannot resolve fails instead of succeeding
-/// through n0's relay. See `test_endpoint_in_lookup_without_relay`.
-async fn make_consumer_without_relay(lookup: Arc<MemoryLookup>) -> Endpoint {
+/// Same, but with no n0 discovery (relay or DNS), so dialing an
+/// `EndpointId` the memory lookup cannot resolve really fails.
+/// See `test_endpoint_in_lookup_offline`.
+async fn make_consumer_offline(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup_without_relay(dir.path(), lookup)
+    common::test_endpoint_in_lookup_offline(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -375,13 +375,13 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
     consumer_lookup.add_endpoint_info(server_ep.addr());
 
     // Consumer endpoint on the consumer_lookup (which has the server
-    // but NOT the provider — so dial_direct will fail transport).
+    // but NOT the provider — so dial_direct fails transport).
     //
-    // Relays are off for this endpoint: with n0's public relay enabled, a
-    // `connect(provider_id)` that the lookup cannot resolve still succeeds
-    // through the relay as soon as both peers have registered, so "direct must
-    // fail" was really "direct must be slower than the relay".
-    let consumer = make_consumer_without_relay(consumer_lookup).await;
+    // No n0 discovery on this endpoint: `presets::N0` also resolves peers
+    // through n0's DNS, so a bare `connect(provider_id)` could succeed there
+    // even though the memory lookup knows nothing about the provider — the
+    // test then measured DNS instead of the relay fallback.
+    let consumer = make_consumer_offline(consumer_lookup).await;
 
     // Use the REAL provider_id. dial_direct fails because the lookup
     // can't resolve it; dial_relay succeeds because the server can
