@@ -9,8 +9,12 @@
 
 mod common;
 
+#[path = "../../server/src/audit.rs"]
+mod audit;
 #[path = "../../server/src/control.rs"]
 mod control;
+#[path = "../../server/src/policy.rs"]
+mod policy;
 #[path = "../../server/src/registry.rs"]
 mod registry;
 
@@ -63,6 +67,9 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: None,
         },
+        policy: crate::policy::PolicyEngine::default_free(),
+        audit: crate::audit::AuditLog::new(),
+        publish_allowlist: Vec::new(),
     })
 }
 

@@ -35,14 +35,17 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use iroh::{EndpointId, SecretKey};
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
 use meshly_core_common::group::{is_derived_scope_key, redact_scope_key};
 use meshly_core_common::identity::canonical_node_id;
+use meshly_core_common::policy::{Capability, CapabilitySet, Decision, DenyReason};
 use meshly_core_common::protocol::{
     CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP, PeerInfo,
     PeerServiceInfo,
 };
 use meshly_core_common::uuid::validate_public_uuid;
+
+use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_control_code};
 
 /// Display prefix used for ad-hoc groups, whose real name is a derived,
 /// effectively unguessable `scope_key`. Logs and `--status` show
@@ -73,6 +76,12 @@ pub struct ServerState {
     /// `allow_adhoc = true`, so a rotated password cannot silently re-create
     /// an orphaned group for clients still holding the old one.
     revoked_scopes: DashMap<String, RevocationEntry>,
+    /// Serialises the "count published endpoints, decide, then insert" step.
+    ///
+    /// Without it, two concurrent `Publish` frames can both observe
+    /// `published.len() == publish_max_endpoints - 1` and both insert. Never
+    /// held across an `.await`.
+    publish_lock: std::sync::Mutex<()>,
 }
 
 /// Why a group's credentials were revoked.
@@ -133,6 +142,11 @@ impl GroupKind {
 pub struct SessionReject {
     pub code: u16,
     pub reason: String,
+    /// The policy denial behind this rejection, when one applies.
+    ///
+    /// Gate 1 records this in the audit log; non-policy rejections (unknown
+    /// group, revocation, ad-hoc disabled) leave it `None`.
+    pub deny_reason: Option<DenyReason>,
 }
 
 impl SessionReject {
@@ -140,6 +154,7 @@ impl SessionReject {
         Self {
             code: CONTROL_ERR_UNKNOWN_GROUP,
             reason: "unknown group".into(),
+            deny_reason: None,
         }
     }
 }
@@ -186,6 +201,22 @@ pub struct Session {
     /// The `Hello.node_label`, or the client's `client_info` when it did not
     /// send one. Never a secret.
     pub node_label: String,
+    /// The capability snapshot taken when the session was admitted.
+    ///
+    /// Gating points check *both* this snapshot and the live policy, so a
+    /// policy update cannot retroactively grant a stale session more than it
+    /// was told at `Hello`.
+    pub caps: CapabilitySet,
+}
+
+impl Session {
+    fn new(node_label: String, caps: CapabilitySet) -> Self {
+        Self {
+            last_heartbeat: Instant::now(),
+            node_label,
+            caps,
+        }
+    }
 }
 
 /// One registered service.
@@ -260,6 +291,7 @@ impl ServerState {
             allow_adhoc: policy.allow_adhoc,
             max_adhoc_groups: policy.max_adhoc_groups,
             revoked_scopes: DashMap::new(),
+            publish_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -305,26 +337,42 @@ impl ServerState {
     /// session insert all happen under **one** write lock, which is what
     /// makes this safe against a concurrent [`ServerState::drop_session`]
     /// reclamation.
+    ///
+    /// `caps` is the capability snapshot to store on the session (from
+    /// `PolicyEngine::session_caps`). `policy` is evaluated **under the same
+    /// write lock** that adds the session, so the `max_sessions` quota (and
+    /// any future session-level rule in `PolicyEngine::decide`) is checked
+    /// atomically and two concurrent `Hello`s cannot both slip past the last
+    /// slot. Sessions that already exist for `node` are re-touched, not
+    /// counted twice.
     pub fn accept_session(
         &self,
         scope_key: &str,
         node: EndpointId,
         node_label: String,
+        caps: CapabilitySet,
+        policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
         let mut inner = self.inner.write().map_err(|_| SessionReject {
             code: CONTROL_ERR_UNKNOWN_GROUP,
             reason: "registry lock poisoned".into(),
+            deny_reason: None,
         })?;
 
         if let Some(entry) = self.revoked_scopes.get(scope_key) {
             return Err(SessionReject {
                 code: CONTROL_ERR_SCOPE_REVOKED,
                 reason: format!("group credentials rotated or revoked: {}", entry.reason),
+                deny_reason: None,
             });
         }
 
         if let Some(group) = inner.groups.get(scope_key) {
-            group.touch_session(node, node_label);
+            let is_new_session = !group.sessions.contains_key(&node);
+            if is_new_session {
+                decide_new_session(policy, &inner, scope_key, node, &caps)?;
+            }
+            group.touch_session_with_caps(node, node_label, caps);
             return Ok(group.clone());
         }
 
@@ -344,6 +392,7 @@ impl ServerState {
             return Err(SessionReject {
                 code: CONTROL_ERR_UNKNOWN_GROUP,
                 reason: "ad-hoc groups require a derived scope key (g1:<64 hex>)".into(),
+                deny_reason: None,
             });
         }
         if self.max_adhoc_groups > 0 {
@@ -356,10 +405,12 @@ impl ServerState {
                 return Err(SessionReject {
                     code: CONTROL_ERR_ADHOC_DISABLED,
                     reason: "ad-hoc group limit reached".into(),
+                    deny_reason: None,
                 });
             }
         }
 
+        decide_new_session(policy, &inner, scope_key, node, &caps)?;
         let group = Arc::new(Group {
             scope_key: scope_key.to_string(),
             display_name: adhoc_display_name(scope_key),
@@ -367,7 +418,7 @@ impl ServerState {
             sessions: DashMap::new(),
             services: DashMap::new(),
         });
-        group.touch_session(node, node_label);
+        group.touch_session_with_caps(node, node_label, caps);
         inner.groups.insert(scope_key.to_string(), group.clone());
         tracing::info!(
             group = %group.display_name,
@@ -523,9 +574,33 @@ impl ServerState {
         Ok(prev.map(|r| r.provider_id))
     }
 
-    /// Publish one already-registered service at `uuid`.
+    /// Publish one already-registered service at `uuid` without a policy
+    /// callback.
     ///
-    /// Rules (v1):
+    /// Tooling/tests only. The gated server path is
+    /// [`ServerState::publish_checked`], which evaluates the policy while
+    /// holding the publish lock.
+    #[allow(dead_code)]
+    pub fn publish(
+        &self,
+        group_key: &str,
+        service: &str,
+        provider: EndpointId,
+        uuid: &str,
+    ) -> Result<PublishedEndpoint, PublishError> {
+        self.publish_checked(group_key, service, provider, uuid, |_, _| Decision::Allow)
+    }
+
+    /// Publish with an atomic policy check.
+    ///
+    /// `decide(already_published, published_count)` runs under
+    /// [`ServerState::publish_lock`], together with the insert, so two
+    /// concurrent `Publish` frames can never both pass a
+    /// `publish_max_endpoints` check and overshoot the cap. The callback sees
+    /// the *exact* current count and whether this call is an idempotent
+    /// re-publish, so the quota can exempt reconnects.
+    ///
+    /// Rules:
     ///
     /// - `uuid` must pass [`validate_public_uuid`];
     /// - the caller must be the provider of `service` in `group`
@@ -534,10 +609,34 @@ impl ServerState {
     ///   idempotent (that is what a control-plane reconnect does); a
     ///   different service or provider reusing the uuid is rejected;
     /// - one service can carry at most one uuid.
-    ///
-    /// No allow-list: v1 accepts any caller that already passed `Hello`, as
-    /// long as it owns the service record.
-    pub fn publish(
+    pub fn publish_checked<F>(
+        &self,
+        group_key: &str,
+        service: &str,
+        provider: EndpointId,
+        uuid: &str,
+        decide: F,
+    ) -> Result<PublishedEndpoint, PublishError>
+    where
+        F: FnOnce(bool, u64) -> Decision,
+    {
+        // Never held across an `.await`: this is a pure in-memory section.
+        let _guard = match self.publish_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let already_published = self.is_already_published(group_key, service, provider, uuid);
+        let published_count = self.published.len() as u64;
+        if let Decision::Deny(reason) = decide(already_published, published_count) {
+            return Err(PublishError::PolicyDenied(reason));
+        }
+
+        self.publish_unlocked(group_key, service, provider, uuid)
+    }
+
+    /// The actual insert, called only with [`ServerState::publish_lock`] held.
+    fn publish_unlocked(
         &self,
         group_key: &str,
         service: &str,
@@ -746,6 +845,55 @@ impl ServerState {
         out
     }
 
+    /// The capability snapshot stored for one live session.
+    pub fn session_caps(&self, scope_key: &str, node: EndpointId) -> Option<CapabilitySet> {
+        let group = self.group_by_scope_key(scope_key)?;
+        group.sessions.get(&node).map(|s| s.caps.clone())
+    }
+
+    /// Number of distinct published public endpoints.
+    ///
+    /// Gated publishing reads the count inside
+    /// [`ServerState::publish_checked`] instead (under the publish lock);
+    /// this is for tooling and tests.
+    #[allow(dead_code)]
+    pub fn published_count(&self) -> usize {
+        self.published.len()
+    }
+
+    /// Whether this exact publish call is a no-op reconnect re-publish.
+    ///
+    /// A reconnect re-sends `Publish` for endpoints that are already live;
+    /// those must not count against `publish_max_endpoints` again, otherwise a
+    /// server at the cap would refuse every reconnect.
+    pub fn is_already_published(
+        &self,
+        scope_key: &str,
+        service: &str,
+        provider: EndpointId,
+        uuid: &str,
+    ) -> bool {
+        self.published.get(uuid).is_some_and(|cur| {
+            cur.scope_key == scope_key && cur.service == service && cur.provider_id == provider
+        })
+    }
+
+    /// Published endpoints whose uuid is absent from `allowlist`, sorted by
+    /// uuid. `--status` reports these so an operator flipping
+    /// `admission = "allowlist"` can see exactly what will drop.
+    pub fn unlisted_published(&self, allowlist: &[PublishPolicyConfig]) -> Vec<PublishedEndpoint> {
+        let listed: std::collections::HashSet<&str> =
+            allowlist.iter().map(|row| row.uuid.as_str()).collect();
+        let mut out: Vec<PublishedEndpoint> = self
+            .published
+            .iter()
+            .filter(|e| !listed.contains(e.value().uuid.as_str()))
+            .map(|e| e.value().clone())
+            .collect();
+        out.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+        out
+    }
+
     /// Number of active sessions across all groups.
     pub fn session_count(&self) -> usize {
         self.inner
@@ -856,13 +1004,29 @@ impl Group {
     }
 
     /// Insert or update a session for `client`, refreshing its label.
+    ///
+    /// The capability snapshot defaults to the Free set; production `Hello`
+    /// goes through [`ServerState::accept_session`] with the policy engine's
+    /// snapshot instead. Kept for tests and tooling that seed sessions.
+    #[allow(dead_code)]
     pub fn touch_session(&self, client_id: EndpointId, node_label: String) {
-        let mut entry = self.sessions.entry(client_id).or_insert_with(|| Session {
-            last_heartbeat: Instant::now(),
-            node_label: node_label.clone(),
-        });
+        self.touch_session_with_caps(client_id, node_label, CapabilitySet::free_defaults());
+    }
+
+    /// Insert or update a session and its capability snapshot.
+    pub fn touch_session_with_caps(
+        &self,
+        client_id: EndpointId,
+        node_label: String,
+        caps: CapabilitySet,
+    ) {
+        let mut entry = self
+            .sessions
+            .entry(client_id)
+            .or_insert_with(|| Session::new(node_label.clone(), caps.clone()));
         entry.last_heartbeat = Instant::now();
         entry.node_label = node_label;
+        entry.caps = caps;
     }
 
     /// Refresh an existing session's heartbeat timestamp.
@@ -897,6 +1061,42 @@ impl Group {
     }
 }
 
+/// Evaluate Gate 1 for a genuinely new session.
+///
+/// Runs while holding the group-map write lock, so `active` cannot grow before
+/// the caller inserts the session — the quota check and the insert are
+/// atomic with respect to other `Hello`s. The decision itself still goes
+/// through `PolicyEngine::decide`, so P3/P4 rules run here too.
+fn decide_new_session(
+    policy: &PolicyEngine,
+    inner: &ServerStateInner,
+    scope_key: &str,
+    node: EndpointId,
+    caps: &CapabilitySet,
+) -> Result<(), SessionReject> {
+    let active: u64 = inner
+        .groups
+        .values()
+        .map(|group| group.sessions.len() as u64)
+        .sum();
+    let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
+    let usage = UsageCheck {
+        active_sessions: Some(active),
+        published_endpoints: None,
+    };
+    match policy.decide(&ctx, Capability::Mesh, &usage) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(SessionReject {
+            code: deny_reason_to_control_code(reason),
+            reason: match reason {
+                DenyReason::QuotaExceeded => "session quota exceeded".to_string(),
+                _ => "session not permitted by server policy".to_string(),
+            },
+            deny_reason: Some(reason),
+        }),
+    }
+}
+
 /// Reasons a service registration can be rejected.
 #[derive(Debug, thiserror::Error)]
 pub enum RegisterError {
@@ -917,6 +1117,9 @@ pub enum PublishError {
     UuidTaken,
     #[error("service is already published at {0}")]
     ServiceAlreadyPublished(String),
+    /// Policy denied the publish (capability or quota).
+    #[error("publish denied by server policy: {0}")]
+    PolicyDenied(DenyReason),
 }
 
 /// Identity bootstrap helper: load or generate the server's secret key.

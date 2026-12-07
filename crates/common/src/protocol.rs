@@ -104,6 +104,13 @@ pub const AUTH_ERR_WRONG_SERVICE: u8 = 5;
 /// A relayed peer tried to use `AuthRelay` on a service that is not
 /// public, or from a NodeID that is not the configured server.
 pub const AUTH_ERR_RELAY_DENIED: u8 = 6;
+/// The caller must authenticate before this capability is available
+/// (reserved for P6 unauthenticated gating).
+pub const AUTH_ERR_AUTH_REQUIRED: u8 = 7;
+/// The server's policy does not grant the capability this tunnel needs.
+pub const AUTH_ERR_CAPABILITY_DENIED: u8 = 8;
+/// A policy quota would be exceeded by this tunnel.
+pub const AUTH_ERR_QUOTA_EXCEEDED: u8 = 9;
 
 // ---------------------------------------------------------------------------
 // Control-plane error codes (`ControlError::code`)
@@ -128,6 +135,13 @@ pub const CONTROL_ERR_SCOPE_REVOKED: u16 = 9;
 /// derived scope key. Distinct from [`CONTROL_ERR_UNKNOWN_GROUP`] so a client
 /// can tell "wrong credentials" from "this server will not create groups".
 pub const CONTROL_ERR_ADHOC_DISABLED: u16 = 10;
+/// The caller must authenticate before this operation is available
+/// (reserved for P6).
+pub const CONTROL_ERR_AUTH_REQUIRED: u16 = 6;
+/// The server's policy does not grant the capability this frame needs.
+pub const CONTROL_ERR_CAPABILITY_DENIED: u16 = 7;
+/// A policy quota (sessions, published endpoints, ...) is exhausted.
+pub const CONTROL_ERR_QUOTA_EXCEEDED: u16 = 8;
 
 // ---------------------------------------------------------------------------
 // Error type

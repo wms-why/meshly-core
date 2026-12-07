@@ -21,13 +21,18 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+use meshly_core_common::config::PublishPolicyConfig;
+use meshly_core_common::identity::canonical_node_id;
+use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED,
     CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED, DiscoverOk, Frame, HelloOk, Publish,
     Register, Subscribe, Unpublish,
 };
 
-use crate::registry::{Group, ServerState};
+use crate::audit::{AuditLog, DenialEntry};
+use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_control_code};
+use crate::registry::{Group, PublishError, ServerState};
 
 /// Server-side configuration knobs.
 #[derive(Debug, Clone)]
@@ -50,6 +55,13 @@ pub struct ControlConfig {
 pub struct ControlHandler {
     pub state: Arc<ServerState>,
     pub config: ControlConfig,
+    /// Capability/quota decisions for gates 1 and 2.
+    pub policy: Arc<PolicyEngine>,
+    /// Denial counters for `--status` / the P4 admin snapshot.
+    pub audit: Arc<AuditLog>,
+    /// The `[[publish]]` rows. Limits under `admission = "open"`; the
+    /// admission key under `"allowlist"`.
+    pub publish_allowlist: Vec<PublishPolicyConfig>,
 }
 
 impl ProtocolHandler for ControlHandler {
@@ -96,12 +108,31 @@ impl ControlHandler {
             .clone()
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| hello.client_info.clone());
-        let group = match self
-            .state
-            .accept_session(&hello.group_token, remote, node_label.clone())
-        {
+        // Gate 1: admit the session with the current capability snapshot.
+        // `accept_session` runs `PolicyEngine::decide` under its write lock,
+        // so the session quota is atomic with the insert. Capabilities never
+        // deny `Hello` — a missing `relay`/`publish` only refuses those
+        // operations later.
+        let caps = self.policy.session_caps();
+        let group = match self.state.accept_session(
+            &hello.group_token,
+            remote,
+            node_label.clone(),
+            caps,
+            &self.policy,
+        ) {
             Ok(g) => g,
             Err(reject) => {
+                // Any policy denial at Gate 1 is audited, not just quota.
+                if let Some(reason) = reject.deny_reason {
+                    let node = canonical_node_id(&remote);
+                    self.audit.record_denial(
+                        DenialEntry::new("session_denied", reason)
+                            .node(&node)
+                            .scope(&hello.group_token)
+                            .detail(&reject.reason),
+                    );
+                }
                 warn!(remote = %remote.fmt_short(), code = reject.code, reason = %reject.reason,
                     "control hello rejected");
                 let _ = Frame::ControlError {
@@ -185,15 +216,8 @@ impl ControlHandler {
                     Self::handle_discover(&self.state, group.as_ref(), &mut s).await?;
                 }
                 Frame::Publish(pubreq) => {
-                    Self::handle_publish(
-                        &self.state,
-                        &group.scope_key,
-                        remote,
-                        &pubreq,
-                        &self.config,
-                        &mut s,
-                    )
-                    .await?;
+                    self.handle_publish(&group.scope_key, remote, &pubreq, &mut s)
+                        .await?;
                 }
                 Frame::Unpublish(unpub) => {
                     Self::handle_unpublish(&self.state, &group.scope_key, remote, &unpub, &mut s)
@@ -274,18 +298,20 @@ impl ControlHandler {
     /// `Publish`: expose one of this client's registered services at a
     /// public uuid.
     ///
-    /// v1 has no allow-list. The only admission checks are (a) the server
-    /// has a public ingress configured, (b) the uuid is canonical, and
-    /// (c) the caller is the provider of `service` in its own group.
+    /// Gate 2. Order matters:
+    /// 1. `publish` must be enabled by policy (never drops the session);
+    /// 2. `publish_max_endpoints` must have room — an idempotent re-publish of
+    ///    an already-live endpoint is exempt, so a reconnect at the cap works;
+    /// 3. under `admission = "allowlist"`, the uuid (and the provider, when
+    ///    the row names one) must be pre-registered.
     async fn handle_publish(
-        state: &Arc<ServerState>,
+        &self,
         group_key: &str,
         remote: EndpointId,
         pubreq: &Publish,
-        config: &ControlConfig,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        let Some(domain) = config.public_base_domain.as_deref() else {
+        let Some(domain) = self.config.public_base_domain.as_deref() else {
             warn!(service = %pubreq.service,
                 "publish rejected: server has no [http] section");
             let _ = Frame::ControlError {
@@ -297,9 +323,78 @@ impl ControlHandler {
             return Ok(());
         };
 
-        match state.publish(group_key, &pubreq.service, remote, &pubreq.uuid) {
+        // Admission is stateless and checked first; the capability/quota
+        // decision runs under the registry's publish lock (see
+        // `publish_checked`), so concurrent frames cannot overshoot
+        // `publish_max_endpoints`.
+        if let Decision::Deny(reason) =
+            self.policy
+                .check_publish_admission(&pubreq.uuid, remote, &self.publish_allowlist)
+        {
+            self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
+            warn!(
+                service = %pubreq.service,
+                uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                "publish denied: uuid is not allowlisted"
+            );
+            let _ = Frame::ControlError {
+                code: deny_reason_to_control_code(reason),
+                reason: "publish uuid is not allowlisted".into(),
+            }
+            .write_to(send)
+            .await;
+            return Ok(());
+        }
+
+        let caps = self
+            .state
+            .session_caps(group_key, remote)
+            .unwrap_or_default();
+        let ctx = SessionCtx::new(remote, group_key.to_string(), caps);
+        let published = self.state.publish_checked(
+            group_key,
+            &pubreq.service,
+            remote,
+            &pubreq.uuid,
+            |already_published, published_count| {
+                self.policy.decide(
+                    &ctx,
+                    Capability::Publish,
+                    &UsageCheck {
+                        active_sessions: None,
+                        published_endpoints: if already_published {
+                            // Idempotent reconnect re-publish: the endpoint
+                            // already exists and must not be charged again.
+                            None
+                        } else {
+                            Some(published_count)
+                        },
+                    },
+                )
+            },
+        );
+
+        match published {
+            Err(PublishError::PolicyDenied(reason)) => {
+                self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
+                let control_reason = match reason {
+                    DenyReason::QuotaExceeded => "publish quota exceeded",
+                    _ => "publish not permitted by server policy",
+                };
+                warn!(
+                    service = %pubreq.service,
+                    uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                    %reason, "publish denied by policy"
+                );
+                let _ = Frame::ControlError {
+                    code: deny_reason_to_control_code(reason),
+                    reason: control_reason.into(),
+                }
+                .write_to(send)
+                .await;
+            }
             Ok(entry) => {
-                let url = format!("{}://{}.{}", config.public_scheme, entry.uuid, domain);
+                let url = format!("{}://{}.{}", self.config.public_scheme, entry.uuid, domain);
                 info!(
                     service = %entry.service,
                     uuid_prefix = %&entry.uuid[..8],
@@ -327,6 +422,23 @@ impl ControlHandler {
             }
         }
         Ok(())
+    }
+
+    /// Record one publish denial, with the uuid redacted to a prefix.
+    fn record_publish_denial(
+        &self,
+        remote: EndpointId,
+        group_key: &str,
+        uuid: &str,
+        reason: DenyReason,
+    ) {
+        let node = canonical_node_id(&remote);
+        self.audit.record_denial(
+            DenialEntry::new("publish_denied", reason)
+                .node(&node)
+                .scope(group_key)
+                .uuid(uuid),
+        );
     }
 
     /// `Unpublish`: withdraw a public endpoint. Only the provider that

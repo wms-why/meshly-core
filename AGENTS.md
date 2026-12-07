@@ -255,6 +255,82 @@ A **node group** is defined by `name` + `password`. From that pair the
 form emitted: `--status`, `DiscoverOk`, `SubscribeOk`, pairing. Base32
 remains input-compatible through `common::parse_endpoint_id`.
 
+## Capability catalog & gating points (P2)
+
+`common::policy` is the single vocabulary for feature gating; `server::policy`
+evaluates it. Three kinds of thing, never conflated (see
+`docs/open-core-feature-gating.md` §1):
+
+- **Capability** — may this happen at all? `common::policy::Capability`.
+- **Quota** — how much? `QuotaTable`, `None` = ∞. Free/Pro standalone are
+  unlimited (decision 10); only managed installs set numbers.
+- **Policy data** — which data is allowed? `PublishAdmission` + the
+  `[[publish]]` rows. Never licence-gated.
+
+### The seven capabilities (`meshly.core.*`)
+
+| Short | Canonical | Free standalone |
+| --- | --- | --- |
+| `mesh` | `meshly.core.mesh` | on, **never disableable** |
+| `relay` | `meshly.core.relay` | on |
+| `publish` | `meshly.core.publish` | on |
+| `admin` | `meshly.core.admin` | on (local) |
+| `admin-remote` | `meshly.core.admin-remote` | off |
+| `metrics` | `meshly.core.metrics` | off |
+| `audit-export` | `meshly.core.audit-export` | off |
+
+Config accepts both spellings (`capabilities = ["mesh", "meshly.core.relay"]`);
+serialization always uses the canonical one. An unknown name fails
+`validate_server` rather than silently gating nothing.
+
+### The three gating points
+
+Register every new capability at exactly one of these — there is no fourth
+place, and none of them may drop the control session:
+
+1. **`server::control::ControlHandler::run_session`** — gate 1. Computes the
+   session's capability snapshot (`PolicyEngine::session_caps`) and enforces
+   `max_sessions` atomically inside `ServerState::accept_session`. A missing
+   `relay`/`publish` **never** rejects `Hello`.
+2. **`server::control::ControlHandler::handle_publish`** — gate 2.
+   `publish` capability, `publish_max_endpoints` (idempotent re-publish is
+   exempt), then `check_publish_admission`.
+3. **`server::relay::RelayHandler::accept_loop`** — gate 3. After
+   `verify_relay_target`, `relay` capability (denial answers `AuthErr` on
+   that stream only), then `effective_relay_bps` clamps the reply rate —
+   including a local `0`/unlimited override and even when `[relay].enabled`
+   is false.
+
+> **Rule:** every new capability must be added to `common::policy::Capability`
+> *and* enforced at one of the documented gating points.
+
+Denials map to stable wire codes (`server::policy`): `NotAuthenticated` →
+6/7, `NotLicensed`/`NotEntitled`/`PolicyDenied` → 7/8,
+`QuotaExceeded` → 8/9 (`ControlError`/`AuthErr`). Every denial is recorded by
+`server::audit::AuditLog` with a redacted scope key and an 8-char uuid prefix.
+
+### Config
+
+```toml
+[policy]
+capabilities = ["mesh", "relay", "publish", "admin"]  # optional; default = Free set
+
+[policy.publish]
+admission = "open"        # "open" (default) | "allowlist"
+
+[policy.quotas]           # optional; omitted = unlimited
+# max_sessions           = 100
+# publish_max_endpoints  = 10
+# publish_max_conns      = 64
+# relay_bytes_per_sec    = 1048576
+# audit_retention_days   = 0
+```
+
+`[policy]` is server-only and must sit **outside** `[[publish]]`: TOML gives
+the top-level `publish` key to the `[[publish]]` array-of-tables, which is why
+admission lives under `[policy.publish]`. There is deliberately no `max_groups`
+and no Free quota ceiling.
+
 ## Iroh 1.0 API notes
 
 - `Endpoint::builder(presets::N0).secret_key(k).bind().await?` — the
@@ -297,10 +373,13 @@ remains input-compatible through `common::parse_endpoint_id`.
   `PublishOk { url }`. Re-publishing the same triple is idempotent, which
   is what a control reconnect does. `Unpublish` on shutdown is
   best-effort; session drop GCs the endpoint anyway.
-- **v1 has no allow-list.** Any connection that passed the group token
-  may publish its own services. `[[publish]]` rows are parsed and
-  validated but are **limits only** (`max_conns`, `bytes_per_sec`,
-  `idle_timeout_secs`), not admission. Do not add an implicit allow-list.
+- **Default admission is `open`.** Any connection that passes `Hello` may
+  publish its own services; `[[publish]]` rows are then **limits only**
+  (`max_conns`, `bytes_per_sec`, `idle_timeout_secs`). `allowlist` is an
+  **explicit opt-in** via `[policy.publish].admission = "allowlist"`
+  (never an implicit allow-list): only listed uuids — and, when the row
+  names one, that provider — may publish. `--status` reports
+  `unlisted_published_uuids` so an operator can see what would drop.
 - **Registry invariants**: `uuid` is global (one DNS label on one base
   domain), so the reverse map is not per group; one service carries at
   most one uuid; `ServiceRecord.public_uuid` mirrors the map so
@@ -341,8 +420,8 @@ remains input-compatible through `common::parse_endpoint_id`.
   (`server_node_id`, `group_token`, `[[join]]`, `[[expose]]`, `[[static]]`,
   `[[ssh]]`, `[[consume]]`, `[[ssh_forward]]`) sit **outside** `[common]`;
   `[common.identity_path]` and `[common.logging]` are nested. Server-only
-  sections are `[groups]`, `[relay]`, `[http]` and `[[publish]]`;
-  `validate_client` rejects all four in a client config.
+  sections are `[groups]`, `[policy]`, `[relay]`, `[http]` and `[[publish]]`;
+  `validate_client` rejects all five in a client config.
 - `RootConfig::is_server()` is true when `[[group]]` **or** `[groups]` is
   present. A `[groups]`-only config (allow_adhoc, no static group) is a
   valid server and must not be rejected as a client.

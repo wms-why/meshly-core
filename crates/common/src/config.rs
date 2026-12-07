@@ -64,6 +64,14 @@ pub struct RootConfig {
     /// only carry limits; a `[[publish]]` row with an unknown uuid is inert.
     #[serde(default, rename = "publish", skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<PublishPolicyConfig>,
+    /// Server-only: the local policy (capabilities, quotas, publish admission).
+    ///
+    /// `Some` only when the TOML contains a `[policy]` section. Absent means
+    /// [`Policy::default_free`] (mesh/relay/publish/admin, no quotas, open
+    /// admission) — the same behaviour as before P2. `[policy]` in a client
+    /// config is rejected by `validate_client`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
 
     // ---- client-only fields ----
     /// Client-only: server's Iroh NodeID (hex).
@@ -115,6 +123,7 @@ impl std::fmt::Debug for RootConfig {
             .field("relay", &self.relay)
             .field("http", &self.http)
             .field("publish", &self.publish)
+            .field("policy", &self.policy)
             .field("server_node_id", &self.server_node_id)
             .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
             .field("join", &self.join)
@@ -252,6 +261,110 @@ pub struct GroupsPolicyConfig {
     /// a memory-exhaustion guard rather than a quota.
     #[serde(default)]
     pub max_adhoc_groups: usize,
+}
+
+/// Server-side: the local `[policy]` section.
+///
+/// This is the on-disk form of [`crate::policy::Policy`]: the same shape a P4
+/// remote bundle carries, so a future remote update swaps the data without
+/// changing any call site.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Capability overrides, canonical (`meshly.core.relay`) or short
+    /// (`relay`) names. `None` means [`CapabilitySet::free_defaults`]; when
+    /// present, `mesh` is always added back (it is never disableable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub quotas: QuotaConfig,
+    #[serde(default)]
+    pub publish: PublishPolicySection,
+}
+
+/// Server-side: `[policy.quotas]`.
+///
+/// Every cap is optional and `None` means unlimited, which is the Free/Pro
+/// standalone default (decision 10: self-hosting is not metered). Only
+/// managed installations set values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_max_endpoints: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_max_conns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_retention_days: Option<u32>,
+}
+
+/// Server-side: `[policy.publish]`.
+///
+/// Note this is nested under `[policy]` on purpose: the top-level `publish`
+/// key already belongs to `[[publish]]` (array-of-tables), and TOML forbids
+/// using one key for both a table and an array-of-tables.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishPolicySection {
+    /// `"open"` (default, v1 behaviour) or `"allowlist"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<String>,
+}
+
+impl PolicyConfig {
+    /// Convert the TOML section into the runtime [`Policy`] document.
+    ///
+    /// Always guarantees `Capability::Mesh`: a config that omits it (or that
+    /// a future remote bundle omits it) still has a working data plane.
+    pub fn to_policy(&self) -> Result<crate::policy::Policy, crate::policy::PolicyError> {
+        use crate::policy::{
+            Capability, CapabilitySet, POLICY_SCHEMA_VERSION, Policy, PolicySource,
+            PublishAdmission,
+        };
+
+        let capabilities = match &self.capabilities {
+            Some(names) => {
+                let mut set: CapabilitySet = names
+                    .iter()
+                    .map(|n| Capability::parse(n))
+                    .collect::<Result<_, _>>()?;
+                // The data plane is never disableable, even if a config
+                // forgets to list it.
+                set.insert(Capability::Mesh);
+                set
+            }
+            None => CapabilitySet::free_defaults(),
+        };
+
+        let admission = match self.publish.admission.as_deref() {
+            None | Some("open") => PublishAdmission::Open,
+            Some("allowlist") => PublishAdmission::Allowlist,
+            Some(other) => {
+                return Err(crate::policy::PolicyError::UnknownAdmission(
+                    other.to_string(),
+                ));
+            }
+        };
+
+        Ok(Policy {
+            schema_version: POLICY_SCHEMA_VERSION,
+            rev: 0,
+            source: PolicySource::Local,
+            capabilities,
+            quotas: crate::policy::QuotaTable {
+                max_sessions: self.quotas.max_sessions,
+                publish_max_endpoints: self.quotas.publish_max_endpoints,
+                publish_max_conns: self.quotas.publish_max_conns,
+                relay_bytes_per_sec: self.quotas.relay_bytes_per_sec,
+                audit_retention_days: self.quotas.audit_retention_days.unwrap_or(0),
+            },
+            publish_admission: admission,
+        })
+    }
 }
 
 /// Server-side: heartbeat tuning.
@@ -840,7 +953,8 @@ impl RootConfig {
         // Detect role: server if any `[[group]]` or `[groups]` is defined,
         // else client. A `[groups]`-only server (allow_adhoc, no static
         // groups) is legal and must not be mistaken for a client.
-        let has_server_fields = !self.groups.is_empty() || self.groups_policy.is_some();
+        let has_server_fields =
+            !self.groups.is_empty() || self.groups_policy.is_some() || self.policy.is_some();
         let has_client_fields = self.server_node_id.is_some()
             || self.group_token.is_some()
             || !self.join.is_empty()
@@ -851,9 +965,11 @@ impl RootConfig {
             || !self.ssh_forward.is_empty();
 
         if has_server_fields && has_client_fields {
-            return Err(v("config mixes server ([[group]] / [groups]) and client \
-                 ([[expose]]/[[consume]]) fields"
-                .into()));
+            return Err(v(
+                "config mixes server ([[group]] / [groups] / [policy]) and client \
+                 ([[expose]] / [[consume]] / [[join]]) fields"
+                    .into(),
+            ));
         }
         if !has_server_fields && !has_client_fields {
             return Err(v(
@@ -941,6 +1057,42 @@ impl RootConfig {
                     g.name
                 )));
             }
+        }
+
+        // `[policy]`: unknown capability names or admission values are typos
+        // that would silently gate the wrong thing, so they fail load. `0`
+        // numeric caps are rejected because "0" would be ambiguous between
+        // "unlimited" and "blocked" (`None` already means unlimited);
+        // omitting the key is how you spell unlimited.
+        if let Some(policy) = &self.policy {
+            if let Some(names) = &policy.capabilities {
+                for name in names {
+                    crate::policy::Capability::parse(name)
+                        .map_err(|err| v(format!("policy.capabilities: {err}")))?;
+                }
+            }
+            if let Some(admission) = &policy.publish.admission
+                && !matches!(admission.as_str(), "open" | "allowlist")
+            {
+                return Err(v(format!(
+                    "policy.publish.admission {admission:?} must be \"open\" or \"allowlist\""
+                )));
+            }
+            if policy.quotas.publish_max_conns == Some(0) {
+                return Err(v(
+                    "policy.quotas.publish_max_conns must be > 0 (omit it for unlimited)".into(),
+                ));
+            }
+            if policy.quotas.relay_bytes_per_sec == Some(0) {
+                return Err(v(
+                    "policy.quotas.relay_bytes_per_sec must be > 0 (omit it for unlimited)".into(),
+                ));
+            }
+            // Final consistency pass: the same conversion the server runs at
+            // startup, so a config that validates cannot fail to load later.
+            policy
+                .to_policy()
+                .map_err(|err| v(format!("policy: {err}")))?;
         }
 
         // Each [[relay.rate_override]] entry must reference a valid
@@ -1064,6 +1216,14 @@ impl RootConfig {
             return Err(v(
                 "[groups] is server-only and must not appear in client configs; \
                  ad-hoc group creation is administered by the server operator"
+                    .into(),
+            ));
+        }
+        if self.policy.is_some() {
+            return Err(v(
+                "[policy] is server-only and must not appear in client configs; \
+                 capabilities, quotas and publish admission are administered by \
+                 the server operator"
                     .into(),
             ));
         }
@@ -1269,7 +1429,7 @@ impl RootConfig {
     /// `[groups]` policy section. A server may legitimately have zero static
     /// groups when `[groups].allow_adhoc = true`.
     pub fn is_server(&self) -> bool {
-        !self.groups.is_empty() || self.groups_policy.is_some()
+        !self.groups.is_empty() || self.groups_policy.is_some() || self.policy.is_some()
     }
 
     /// Names of the groups this client joins, in config order.
@@ -3410,5 +3570,203 @@ shared_secret = "s"
             "RootConfig Debug leaked the group_token: {debug}"
         );
         assert!(debug.contains("<redacted>"));
+    }
+
+    // -- P2 policy --------------------------------------------------------
+
+    const POLICY_SERVER: &str = r#"
+[[group]]
+name = "home"
+password = "home-pw"
+
+[policy]
+capabilities = ["mesh", "meshly.core.relay", "publish"]
+
+[policy.publish]
+admission = "allowlist"
+
+[policy.quotas]
+max_sessions = 10
+publish_max_endpoints = 4
+publish_max_conns = 8
+relay_bytes_per_sec = 1048576
+audit_retention_days = 30
+"#;
+
+    #[test]
+    fn policy_section_parses_and_converts_to_a_policy_document() {
+        use crate::policy::{Capability, PublishAdmission};
+
+        let cfg = RootConfig::load_from_str(POLICY_SERVER).unwrap();
+        assert!(cfg.is_server());
+        let policy = cfg
+            .policy
+            .as_ref()
+            .expect("policy present")
+            .to_policy()
+            .unwrap();
+        assert_eq!(policy.schema_version, crate::policy::POLICY_SCHEMA_VERSION);
+        assert_eq!(policy.rev, 0);
+        assert_eq!(policy.source, crate::policy::PolicySource::Local);
+        assert_eq!(policy.publish_admission, PublishAdmission::Allowlist);
+        assert!(policy.capabilities.contains(Capability::Mesh));
+        assert!(policy.capabilities.contains(Capability::Relay));
+        assert!(policy.capabilities.contains(Capability::Publish));
+        assert!(!policy.capabilities.contains(Capability::Admin));
+        assert_eq!(policy.quotas.max_sessions, Some(10));
+        assert_eq!(policy.quotas.publish_max_endpoints, Some(4));
+        assert_eq!(policy.quotas.publish_max_conns, Some(8));
+        assert_eq!(policy.quotas.relay_bytes_per_sec, Some(1048576));
+        assert_eq!(policy.quotas.audit_retention_days, 30);
+    }
+
+    #[test]
+    fn policy_without_capabilities_starts_from_free_defaults() {
+        let cfg = RootConfig::load_from_str(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[policy.publish]
+admission = "open"
+"#,
+        )
+        .unwrap();
+        let policy = cfg.policy.as_ref().unwrap().to_policy().unwrap();
+        assert_eq!(
+            policy.capabilities,
+            crate::policy::CapabilitySet::free_defaults()
+        );
+        assert_eq!(
+            policy.publish_admission,
+            crate::policy::PublishAdmission::Open
+        );
+        assert_eq!(policy.quotas, crate::policy::QuotaTable::default());
+    }
+
+    #[test]
+    fn mesh_is_re_added_even_when_the_policy_omits_it() {
+        let cfg = RootConfig::load_from_str(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[policy]
+capabilities = ["publish"]
+"#,
+        )
+        .unwrap();
+        let policy = cfg.policy.as_ref().unwrap().to_policy().unwrap();
+        assert!(
+            policy
+                .capabilities
+                .contains(crate::policy::Capability::Mesh),
+            "the data plane is never disableable"
+        );
+        assert!(
+            !policy
+                .capabilities
+                .contains(crate::policy::Capability::Relay)
+        );
+    }
+
+    #[test]
+    fn unknown_capability_name_fails_validation() {
+        let bad = r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[policy]
+capabilities = ["mesh", "meshly.core.telepathy"]
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("unknown capability"), "msg: {s}");
+                assert!(s.contains("telepathy"), "msg: {s}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_publish_admission_fails_validation() {
+        let bad = r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[policy.publish]
+admission = "closed"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("admission"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_numeric_quotas_are_rejected_as_ambiguous() {
+        for extra in ["publish_max_conns = 0", "relay_bytes_per_sec = 0"] {
+            let bad = format!(
+                "[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[policy.quotas]\n{extra}\n"
+            );
+            let err = RootConfig::load_from_str(&bad).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => {
+                    assert!(s.contains("must be > 0"), "{extra}: {s}")
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn policy_is_server_only() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "legacy"
+
+[policy]
+capabilities = ["mesh", "relay"]
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("server-only") || s.contains("mixes"), "msg: {s}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_alone_does_not_make_a_valid_server() {
+        let bad = r#"
+[policy]
+capabilities = ["mesh"]
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("allow_adhoc"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_is_redacted_from_root_config_debug_only_for_secrets() {
+        // The policy section has no secrets (capabilities/quotas/admission),
+        // so it can appear verbatim in Debug output; this test pins that it
+        // is at least included so a config dump is useful.
+        let cfg = RootConfig::load_from_str(POLICY_SERVER).unwrap();
+        assert!(format!("{cfg:?}").contains("PolicyConfig"));
     }
 }

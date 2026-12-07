@@ -75,7 +75,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame as BodyFrame, Incoming, SizeHint};
 use hyper::header::{
-    HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, UPGRADE,
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, UPGRADE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
@@ -83,6 +83,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+
+use crate::policy::PolicyEngine;
 use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -155,6 +157,9 @@ struct Policy {
 
 struct Limits {
     global: Arc<Semaphore>,
+    /// Live policy, read per request so a P3/P4 `PolicyEngine::replace`
+    /// immediately changes the per-uuid ceiling. Never frozen at startup.
+    policy: Arc<PolicyEngine>,
     per_uuid: DashMap<String, Arc<Semaphore>>,
     per_ip: DashMap<IpAddr, Arc<Mutex<TokenBucket>>>,
     policies: HashMap<String, Policy>,
@@ -246,11 +251,12 @@ impl Limits {
     }
 
     fn uuid_semaphore(&self, uuid: &str) -> Arc<Semaphore> {
-        let max = self
-            .policies
-            .get(uuid)
-            .map(|p| p.max_conns as usize)
-            .unwrap_or(64);
+        // The row's own `max_conns`, clamped by the *live* policy ceiling.
+        // The `unwrap_or(64)` default is v1's per-endpoint concurrency and is
+        // clamped the same way, so a policy cap covers endpoints without a
+        // `[[publish]]` row too.
+        let base = self.policies.get(uuid).map(|p| p.max_conns).unwrap_or(64);
+        let max = self.policy.effective_publish_max_conns(base) as usize;
         if let Some(entry) = self.per_uuid.get(uuid) {
             return entry.value().clone();
         }
@@ -289,8 +295,7 @@ impl Limits {
                 Err(_) => true,
             }
         });
-        self.per_uuid
-            .retain(|_, sem| Arc::strong_count(sem) > 1);
+        self.per_uuid.retain(|_, sem| Arc::strong_count(sem) > 1);
     }
 }
 
@@ -319,11 +324,15 @@ pub struct HttpIngress {
 /// Returns an error only on bind/TLS-load failures; a per-connection error is
 /// logged and forgotten, because one bad client must never take the listener
 /// down.
+///
+/// `policy` is shared with the control/relay gating points; the ingress reads
+/// it per request so policy updates apply immediately.
 pub async fn run(
     endpoint: Endpoint,
     state: Arc<ServerState>,
     cfg: HttpConfig,
     policies: Vec<PublishPolicyConfig>,
+    policy: Arc<PolicyEngine>,
     cancel: CancellationToken,
 ) -> Result<()> {
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
@@ -336,7 +345,7 @@ pub async fn run(
     };
 
     let base_domain = cfg.base_domain.to_ascii_lowercase();
-    let limits = Arc::new(build_limits(&policies));
+    let limits = Arc::new(build_limits(&policies, policy));
     let trusted_proxies = cfg.trusted_proxies();
     if trusted_proxies.is_empty() {
         info!("public ingress: no trusted proxy networks; CF-Connecting-IP ignored");
@@ -400,7 +409,7 @@ pub async fn run(
     Ok(())
 }
 
-fn build_limits(policies: &[PublishPolicyConfig]) -> Limits {
+fn build_limits(policies: &[PublishPolicyConfig], policy: Arc<PolicyEngine>) -> Limits {
     let policies = policies
         .iter()
         .map(|p| {
@@ -416,6 +425,7 @@ fn build_limits(policies: &[PublishPolicyConfig]) -> Limits {
         .collect();
     Limits {
         global: Arc::new(Semaphore::new(GLOBAL_MAX_CONNS)),
+        policy,
         per_uuid: DashMap::new(),
         per_ip: DashMap::new(),
         policies,
@@ -613,28 +623,26 @@ impl HttpIngress {
         };
 
         let io = TokioIo::new(BiStream::new(tunnel.recv, tunnel.send));
-        let (mut sender, conn) = match tokio::time::timeout(
-            PROVIDER_TIMEOUT,
-            hyper::client::conn::http1::handshake(io),
-        )
-        .await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                warn!(
-                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
-                    err = %e, "public ingress: tunnel HTTP handshake failed"
-                );
-                return fixed_error(StatusCode::BAD_GATEWAY);
-            }
-            Err(_) => {
-                warn!(
-                    source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
-                    "public ingress: tunnel HTTP handshake timed out"
-                );
-                return fixed_error(StatusCode::BAD_GATEWAY);
-            }
-        };
+        let (mut sender, conn) =
+            match tokio::time::timeout(PROVIDER_TIMEOUT, hyper::client::conn::http1::handshake(io))
+                .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    warn!(
+                        source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                        err = %e, "public ingress: tunnel HTTP handshake failed"
+                    );
+                    return fixed_error(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) => {
+                    warn!(
+                        source_ip = %audit.source_ip, uuid_prefix = %audit.uuid_prefix,
+                        "public ingress: tunnel HTTP handshake timed out"
+                    );
+                    return fixed_error(StatusCode::BAD_GATEWAY);
+                }
+            };
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -677,9 +685,7 @@ impl HttpIngress {
         let expected = resp_body.size_hint().exact();
         let remaining = self.max_request.saturating_sub(audit.started.elapsed());
         let body = ForwardBody {
-            inner: resp_body
-                .map_err(|e| -> BoxError { Box::new(e) })
-                .boxed(),
+            inner: resp_body.map_err(|e| -> BoxError { Box::new(e) }).boxed(),
             audit: Some(audit.finish(resp_parts.status)),
             conn_task: Some(conn_task),
             response_bytes: 0,
@@ -699,8 +705,7 @@ impl HttpIngress {
         let alpn = alpn_for_service(service)?;
         let conn = tokio::time::timeout(
             PROVIDER_TIMEOUT,
-            self.endpoint
-                .connect(EndpointAddr::new(provider), &alpn),
+            self.endpoint.connect(EndpointAddr::new(provider), &alpn),
         )
         .await
         .context("provider connect timed out")?
@@ -726,7 +731,11 @@ impl HttpIngress {
         match reply {
             Frame::AuthOk(AuthOk) => Ok(Tunnel { send, recv }),
             Frame::AuthErr(e) => {
-                anyhow::bail!("provider refused relay: code={} reason={}", e.code, e.reason)
+                anyhow::bail!(
+                    "provider refused relay: code={} reason={}",
+                    e.code,
+                    e.reason
+                )
             }
             other => anyhow::bail!("unexpected frame from provider: {other:?}"),
         }
@@ -834,21 +843,17 @@ impl Body for RequestBody {
                     received = over,
                     "public ingress: request body over the configured limit"
                 );
-                return Poll::Ready(Some(Err(
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "request body too large",
-                    )) as BoxError,
-                )));
+                return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request body too large",
+                )) as BoxError)));
             }
             this.remaining -= n;
             this.counter.fetch_add(n, Ordering::Relaxed);
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Some(Err(Box::new(e) as BoxError)))
-            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e) as BoxError))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -956,10 +961,7 @@ impl ForwardBody {
 
     /// Terminate the stream with an error, log the audit line once and
     /// release the tunnel (and, via `Drop`, the permits).
-    fn fail(
-        &mut self,
-        reason: &'static str,
-    ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
+    fn fail(&mut self, reason: &'static str) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
         warn!(
             source_ip = %self.audit.as_ref().map(|a| a.source_ip).unwrap_or_else(|| "0.0.0.0".parse().unwrap()),
             uuid_prefix = %self.audit.as_ref().map(|a| a.uuid_prefix.as_str()).unwrap_or("-"),
@@ -972,10 +974,9 @@ impl ForwardBody {
         if let Some(task) = self.conn_task.take() {
             task.abort();
         }
-        Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            reason,
-        )) as BoxError)))
+        Poll::Ready(Some(Err(
+            Box::new(std::io::Error::new(std::io::ErrorKind::TimedOut, reason)) as BoxError,
+        )))
     }
 }
 
@@ -1195,8 +1196,8 @@ fn load_tls(
         anyhow::bail!("TLS cert {} contains no certificates", cert_path.display());
     }
 
-    let key_bytes = std::fs::read(key_path)
-        .with_context(|| format!("read TLS key {}", key_path.display()))?;
+    let key_bytes =
+        std::fs::read(key_path).with_context(|| format!("read TLS key {}", key_path.display()))?;
     let key: PrivateKeyDer<'static> =
         rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()))
             .context("parse TLS private key (PEM)")?
@@ -1299,10 +1300,7 @@ mod tests {
     fn forward_headers_are_added_and_host_is_preserved() {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("public.example"));
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.9"),
-        );
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
         rewrite_upstream_headers(
             &mut headers,
             "198.51.100.7".parse().unwrap(),
@@ -1310,10 +1308,7 @@ mod tests {
             "public.example",
         );
         assert_eq!(headers[HOST], "public.example");
-        assert_eq!(
-            headers["x-forwarded-for"],
-            "203.0.113.9, 198.51.100.7"
-        );
+        assert_eq!(headers["x-forwarded-for"], "203.0.113.9, 198.51.100.7");
         assert_eq!(headers["x-forwarded-proto"], "https");
         assert_eq!(headers["x-forwarded-host"], "public.example");
         assert_eq!(headers["forwarded"], "for=198.51.100.7");
@@ -1434,7 +1429,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_burst_from_one_ip_is_admitted_concurrently() {
-        let limits = Arc::new(build_limits(&[]));
+        let limits = Arc::new(build_limits(
+            &[],
+            crate::policy::PolicyEngine::default_free(),
+        ));
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..(PER_IP_BURST as usize) {
@@ -1461,7 +1459,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_drops_idle_buckets_and_semaphores() {
-        let limits = build_limits(&[]);
+        let limits = build_limits(&[], crate::policy::PolicyEngine::default_free());
         let idle_ip: IpAddr = "198.51.100.1".parse().unwrap();
         let active_ip: IpAddr = "198.51.100.2".parse().unwrap();
         assert!(limits.allow_ip(idle_ip).await);
@@ -1558,15 +1556,53 @@ mod tests {
 
     #[test]
     fn policies_are_keyed_by_lowercase_uuid() {
-        let limits = build_limits(&[PublishPolicyConfig {
-            uuid: UUID.to_string(),
-            provider: None,
-            max_conns: 3,
-            bytes_per_sec: 0,
-            idle_timeout_secs: 30,
-        }]);
+        let limits = build_limits(
+            &[PublishPolicyConfig {
+                uuid: UUID.to_string(),
+                provider: None,
+                max_conns: 3,
+                bytes_per_sec: 0,
+                idle_timeout_secs: 30,
+            }],
+            crate::policy::PolicyEngine::default_free(),
+        );
         let p = limits.policies.get(UUID).expect("policy present");
         assert_eq!(p.max_conns, 3);
         assert_eq!(p.idle_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn live_policy_max_conns_cap_clamps_rows_and_the_default() {
+        let mut document = meshly_core_common::policy::Policy::default_free();
+        document.quotas.publish_max_conns = Some(4);
+        let policy = crate::policy::PolicyEngine::from_local(document);
+        let limits = build_limits(
+            &[PublishPolicyConfig {
+                uuid: UUID.to_string(),
+                provider: None,
+                max_conns: 32,
+                bytes_per_sec: 0,
+                idle_timeout_secs: 30,
+            }],
+            policy.clone(),
+        );
+        // A configured row is clamped by the policy ceiling.
+        let capped = limits.uuid_semaphore(UUID);
+        assert_eq!(capped.available_permits(), 4);
+        // An endpoint without a row uses the 64 default, also clamped.
+        let defaulted = limits.uuid_semaphore("9b1c4d2e-5f3a-4b21-8c7d-1e2f3a4b5c6d");
+        assert_eq!(defaulted.available_permits(), 4);
+
+        // A live policy update is observed by the *next* new uuid, because
+        // the ceiling is read per request rather than frozen at startup.
+        let mut relaxed = meshly_core_common::policy::Policy::default_free();
+        relaxed.quotas.publish_max_conns = Some(12);
+        policy.replace(relaxed);
+        let relaxed = limits.uuid_semaphore("11111111-2222-4333-8444-555555555555");
+        assert_eq!(
+            relaxed.available_permits(),
+            12,
+            "the ingress must see the updated policy"
+        );
     }
 }

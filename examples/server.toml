@@ -84,8 +84,43 @@ listen      = "127.0.0.1:8088"
 # trusted_proxy_cidrs = ["173.245.48.0/20", "2400:cb00::/32"]
 # max_request_secs = 300
 
-# Per-endpoint limits. v1 has no allow-list; these rows only clamp an
-# endpoint once its uuid is known. `provider` is parsed but not enforced.
+
+# ---------------------------------------------------------------------------
+# Policy (P2): capabilities, quotas, publish admission
+# ---------------------------------------------------------------------------
+#
+# The Free standalone policy is the default: mesh/relay/publish/admin on, no
+# quotas, publish admission `open`. Everything below is opt-in.
+#
+#   [policy]
+#   # Canonical (`meshly.core.relay`) or short (`relay`) names both parse.
+#   # `mesh` is always on: the data plane is never disableable.
+#   capabilities = ["mesh", "relay", "publish", "admin"]
+#
+#   # Public uuid admission. `open` (default) = any group member may publish
+#   # its own uuid; `allowlist` = only uuids pre-registered in [[publish]]
+#   # (and, when the row names a `provider`, only that NodeID). `--status`
+#   # lists published endpoints missing from the allowlist as a migration aid.
+#   [policy.publish]
+#   admission = "open"
+#
+#   # Numeric caps; omit a key (or the whole table) for unlimited.
+#   # `publish_max_conns = 0` and `relay_bytes_per_sec = 0` are rejected at
+#   # load time, so omit those instead. `max_sessions = 0` and
+#   # `publish_max_endpoints = 0` are legal and block every new session /
+#   # publish; `audit_retention_days = 0` keeps only the local rolling log.
+#   [policy.quotas]
+#   max_sessions          = 100
+#   publish_max_endpoints = 10
+#   publish_max_conns     = 64
+#   relay_bytes_per_sec   = 1048576
+#   audit_retention_days  = 0
+
+# Per-endpoint limits. Under the default `[policy.publish].admission = "open"`
+# these rows only clamp an endpoint once its uuid is known, and `provider` is
+# parsed but not enforced. Under `admission = "allowlist"` the same rows become
+# the admission key: only listed uuids (and, when `provider` is set, only that
+# NodeID) may publish.
 #
 # [[publish]]
 # uuid              = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
