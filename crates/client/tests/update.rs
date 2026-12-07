@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,11 +29,17 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn env_guard() -> std::sync::MutexGuard<'static, ()> {
     let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Every test starts from "nothing configured" unless it says otherwise.
+    // Every test starts from a known configuration unless it says otherwise.
+    //
+    // The public key is pinned to a throwaway test key, not cleared: the crate
+    // now embeds the production key, and clearing the override would make every
+    // test demand a signature from a key no test can hold. `MESHLY_UPDATE_PUBKEY`
+    // is the documented escape hatch, and using it here also keeps the tests
+    // honest about the real precedence rule (env beats the embedded key).
     // SAFETY: the guard above means no other test in this file touches these
     // variables concurrently.
     unsafe {
-        std::env::remove_var(PUBKEY_ENV);
+        std::env::set_var(PUBKEY_ENV, test_public_key());
         std::env::remove_var(update::API_BASE_URL_ENV);
         std::env::remove_var(update::BASE_URL_ENV);
         std::env::remove_var(update::VERSION_ENV);
@@ -41,7 +47,29 @@ fn env_guard() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
-/// Public key used by the signature tests: a real, parseable minisign key.
+/// Throwaway signing key for the tests, generated once per process.
+///
+/// Generated rather than committed so no test can accidentally depend on the
+/// production key, and so a leaked test key is never a release key.
+static TEST_KEY: LazyLock<minisign::KeyPair> = LazyLock::new(|| {
+    minisign::KeyPair::generate_unencrypted_keypair()
+        .expect("generate the throwaway test minisign key pair")
+});
+
+fn test_public_key() -> String {
+    TEST_KEY.pk.to_base64()
+}
+
+/// Sign a manifest exactly as `release.yml` signs it: prehashed, with a trusted
+/// comment, and no password on the key.
+fn sign_manifest(manifest: &str) -> String {
+    minisign::sign(None, &TEST_KEY.sk, manifest.as_bytes(), None, None)
+        .expect("sign the test manifest")
+        .to_string()
+}
+
+/// Public key used by the signature tests: a real, parseable minisign key that
+/// is **not** [`TEST_KEY`], so a signature made with the test key cannot verify.
 const TEST_PUBKEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 
 /// A structurally valid minisign signature that verifies against a different
@@ -177,6 +205,8 @@ struct Release {
     asset: String,
     archive: Vec<u8>,
     checksums: String,
+    /// minisign signature over [`Self::checksums`], as `checksums.txt.minisig`.
+    signature: String,
 }
 
 impl Release {
@@ -185,11 +215,13 @@ impl Release {
         let member = Binary::Client.member_name();
         let archive = tar_gz(&member, binary_bytes);
         let checksums = format!("{}  {}\n", sha256(&archive), asset);
+        let signature = sign_manifest(&checksums);
         Self {
             tag: tag.to_string(),
             asset,
             archive,
             checksums,
+            signature,
         }
     }
 
@@ -198,12 +230,23 @@ impl Release {
         format!("/releases/download/{}", self.tag)
     }
 
-    fn routes(&self) -> HashMap<String, Reply> {
+    /// Manifest plus signature only: no archive. Used by tests that assert
+    /// `check` never downloads the archive.
+    fn manifest_routes(&self) -> HashMap<String, Reply> {
         let mut routes = HashMap::new();
         routes.insert(
             format!("{}/checksums.txt", self.path()),
             Reply::text(self.checksums.clone()),
         );
+        routes.insert(
+            format!("{}/checksums.txt.minisig", self.path()),
+            Reply::text(self.signature.clone()),
+        );
+        routes
+    }
+
+    fn routes(&self) -> HashMap<String, Reply> {
+        let mut routes = self.manifest_routes();
         routes.insert(
             format!("{}/{}", self.path(), self.asset),
             Reply::ok(self.archive.clone()),
@@ -289,7 +332,10 @@ async fn happy_path_installs_through_a_symlink_and_keeps_a_backup() {
     assert_eq!(report.bytes, release.archive.len() as u64);
     assert_eq!(report.sha256, sha256(&release.archive));
     assert!(report.checksum_verified);
-    assert!(!report.signature_verified, "no key configured in this test");
+    assert!(
+        report.signature_verified,
+        "the test key is configured, so the signature must be checked"
+    );
     assert!(!report.dry_run);
 
     #[cfg(unix)]
@@ -381,12 +427,9 @@ async fn check_is_up_to_date_and_never_downloads_the_archive() {
     let _env = env_guard();
     // The release's own version, so nothing should be newer.
     let release = Release::new("v0.1.0", b"NEW");
-    let mut routes = HashMap::new();
-    // Only the manifest: if `check` downloaded the archive this would 404.
-    routes.insert(
-        format!("{}/checksums.txt", release.path()),
-        Reply::text(release.checksums.clone()),
-    );
+    // Only the manifest and its signature: if `check` downloaded the archive
+    // this would 404.
+    let routes = release.manifest_routes();
     let addr = serve(|_| routes).await;
 
     let plan = check_pinned(addr, &release.tag, UpdateOptions::new())
@@ -469,7 +512,8 @@ async fn missing_signature_with_a_configured_key_refuses() {
 
     let release = Release::new("v9.9.9", b"NEW");
     // No `checksums.txt.minisig` route: the release is unsigned.
-    let routes = release.routes();
+    let mut routes = release.routes();
+    routes.remove(&format!("{}/checksums.txt.minisig", release.path()));
     let addr = serve(|_| routes).await;
 
     let err = check_pinned(addr, &release.tag, UpdateOptions::new())
@@ -539,6 +583,12 @@ async fn latest_tag_is_discovered_by_following_the_redirect() {
     routes.insert(
         "/latest/download/checksums.txt".to_string(),
         Reply::redirect(redirect_target.clone()),
+    );
+    // The signature is fetched from the same base URL as the manifest, so it
+    // needs its own redirect.
+    routes.insert(
+        "/latest/download/checksums.txt.minisig".to_string(),
+        Reply::redirect(format!("{}/checksums.txt.minisig", release.path())),
     );
     routes.insert(
         format!("/latest/download/{}", release.asset),

@@ -317,13 +317,17 @@ raw byte bridge):
   tag and the built version are the same string; a prerelease tag
   (`v0.2.0-rc.1`) means the version in `Cargo.toml` must carry the same suffix.
 - **minisign signs `checksums.txt`, not the archives.** One signature
-  authenticates every hash. `MINISIGN_PUBLIC_KEY` in `update.rs` is the baked-in
-  key (`MESHLY_UPDATE_PUBKEY` overrides it, tests rely on that); the release
-  workflow signs when `MINISIGN_PRIVATE_KEY` is present and emits a
-  `::warning::` otherwise. With no key the updater still installs — on the
-  sha256 alone — and prints a loud warning. Never make that warning quiet, and
-  never make a configured key optional: a key present ⇒ a signature is
-  mandatory.
+  authenticates every hash. `MINISIGN_PUBLIC_KEY` in `update.rs` holds the
+  project key (id `AAD8F832863AE039`, ed25519), so releases are authenticated,
+  not merely integrity-checked; the private half lives only in the
+  `MINISIGN_PRIVATE_KEY` repository secret. `MESHLY_UPDATE_PUBKEY` overrides the
+  baked-in key — the tests depend on that, because they cannot hold the
+  production secret key and generate a throwaway one instead. A key present ⇒
+  a signature is **mandatory**; with no key configured the updater installs on
+  the sha256 alone and prints a loud warning. Never make that warning quiet, and
+  never empty the constant to make an unsigned release installable.
+  Key rotation has no key *list*: publish the new key in a release, wait for
+  clients to reach it, then rotate the secret.
 - **`update` must not exit or restart the process.** systemd, the desktop app,
   and the DSH plugin own these processes; a self-restart races its supervisor.
   Print "restart to take effect" and return. Do not add `exec`.

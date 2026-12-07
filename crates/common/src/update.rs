@@ -124,16 +124,25 @@ pub const API_BASE_URL_ENV: &str = "MESHLY_API_BASE_URL";
 
 /// Embedded minisign public key used to authenticate `checksums.txt`.
 ///
+/// This is the project key (base64 body of `minisign.pub`, key id `AAD8F832863AE039`).
+/// A configured key makes the signature **mandatory**: a release that publishes
+/// no `checksums.txt.minisig`, or one that does not verify, is refused.
+///
 /// Empty means "no key baked into this build" — the updater then verifies the
-/// sha256 only and says so loudly. Release builds are expected to embed the
-/// project key here; self-hosted forks embed their own. Rotation is:
+/// sha256 only and says so loudly. That is the correct state for a fork that
+/// has not set up signing; **never** empty it in a release build to make an
+/// unsigned release installable.
+///
+/// Rotation (the old key keeps verifying releases published before the change
+/// only if you keep it; there is no key list, so publish the new key first):
 ///
 /// ```text
-/// minisign -G -p minisign.pub -s minisign.key
-/// # commit the base64 body of minisign.pub here, and add MINISIGN_PRIVATE_KEY
-/// # (+ optional MINISIGN_PASSWORD) as a repository secret.
+/// minisign -G -E -W -p minisign.pub -s minisign.key   # -E: ed25519, not SLH-DSA
+/// # commit the base64 body of minisign.pub here, and add the whole of
+/// # minisign.key as the MINISIGN_PRIVATE_KEY repository secret
+/// # (MINISIGN_PASSWORD too, if the key is encrypted).
 /// ```
-pub const MINISIGN_PUBLIC_KEY: &str = "";
+pub const MINISIGN_PUBLIC_KEY: &str = "RWQ54DqGMvjYqtCom35wUxz7iQ3Kcfiru38C7JFKuQ7kG3lNcpJFibWj";
 
 /// How many redirect hops tag discovery will follow before giving up.
 const MAX_REDIRECT_HOPS: usize = 10;
@@ -1247,6 +1256,19 @@ mod tests {
 
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn embedded_public_key_parses_or_is_empty() {
+        // A typo here would make every release uninstallable (a malformed key is
+        // an error, not a warning), and it is not visible until a real update
+        // runs — the one code path no test can exercise against the real key.
+        let key = MINISIGN_PUBLIC_KEY.trim();
+        if key.is_empty() {
+            return;
+        }
+        minisign_verify::PublicKey::from_base64(key)
+            .expect("MINISIGN_PUBLIC_KEY must be the base64 body of a minisign public key");
     }
 
     #[test]
