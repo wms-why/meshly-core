@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, decode, decode_image,
@@ -23,7 +23,11 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "meshly-core-client", about = "meshly-core client: expose local + consume remote services", version)]
+#[command(
+    name = "meshly-core-client",
+    about = "meshly-core client: expose local + consume remote services",
+    version
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -40,6 +44,11 @@ enum Command {
     Uuid,
     /// Produce or read a pairing QR code for one exposed service.
     Pair(PairArgs),
+    /// Print the peers and services discovered in each joined group.
+    ///
+    /// Runs the engine briefly (like `--status`), so it needs the same
+    /// reachable control plane. Passwords and `data_key`s are never printed.
+    Peers(PeersArgs),
     /// Update this binary from the published `meshly-core` release.
     ///
     /// Replaces the running executable in place and keeps the previous one as
@@ -110,6 +119,25 @@ struct PairDecodeArgs {
 }
 
 #[derive(clap::Args, Debug)]
+struct PeersArgs {
+    /// Path to TOML config file.
+    #[arg(short, long, default_value = "client.toml")]
+    config: PathBuf,
+
+    /// Only show this group (default: every joined group).
+    #[arg(long)]
+    group: Option<String>,
+
+    /// How long to wait for group discovery before printing what we have.
+    #[arg(long, default_value_t = 10)]
+    timeout_secs: u64,
+
+    /// Print the raw `RuntimeSnapshot` instead of just the peer list.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
 struct RunArgs {
     /// Path to TOML config file.
     #[arg(short, long, default_value = "client.toml")]
@@ -175,6 +203,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Pair(args) => {
             run_pair(args)?;
         }
+        Command::Peers(args) => {
+            run_peers(args).await?;
+        }
         Command::Uuid => {
             println!("{}", meshly_core_common::new_public_uuid());
         }
@@ -209,14 +240,19 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
             args.config.display()
         );
     }
-    let srv = cfg
-        .server_node_id
-        .clone()
-        .ok_or_else(|| anyhow!("config has no `server_node_id`; pairing needs the control-plane server"))?;
-    let grp = cfg
-        .group_token
-        .clone()
-        .ok_or_else(|| anyhow!("config has no `group_token`; pairing needs it to join the group"))?;
+    let srv = cfg.server_node_id.clone().ok_or_else(|| {
+        anyhow!("config has no `server_node_id`; pairing needs the control-plane server")
+    })?;
+    // Pairing predates `[[join]]`: it embeds one legacy group token plus one
+    // explicit service secret. A derived-group service has no `group_token`
+    // to embed and may rely on the group data key, so those configs use
+    // `--status` / `peers` instead.
+    let grp = cfg.group_token.clone().ok_or_else(|| {
+        anyhow!(
+            "config uses [[join]]; pairing embeds a legacy `group_token`. \
+             Use `meshly-core-client peers` to inspect group membership instead"
+        )
+    })?;
 
     // The three provider tables carry the same three facts; pick the one the
     // requested name is declared in, and fail loudly rather than guessing.
@@ -248,7 +284,7 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
 
 /// Resolve `(service, shared_secret)` from whichever provider table declares it.
 fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, String)> {
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
     for e in &cfg.expose {
         found.push((e.name.clone(), e.shared_secret.clone()));
     }
@@ -258,6 +294,19 @@ fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, Str
     for s in &cfg.ssh {
         found.push((s.name.clone(), s.shared_secret.clone()));
     }
+    // A service without an explicit `shared_secret` authenticates consumers
+    // with the group `data_key`, which cannot be embedded in a pairing code.
+    let found: Vec<(String, String)> = found
+        .into_iter()
+        .map(|(name, secret)| {
+            secret.map(|s| (name.clone(), s)).ok_or_else(|| {
+                anyhow!(
+                    "service {name:?} has no explicit shared_secret; it uses the group \
+                     data_key and cannot be paired with a QR code"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     match wanted {
         Some(name) => found
@@ -283,8 +332,8 @@ fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, Str
 fn run_pair_decode(args: PairDecodeArgs) -> Result<()> {
     let payload = match &args.image {
         Some(path) => {
-            let bytes = std::fs::read(path)
-                .with_context(|| format!("read image {}", path.display()))?;
+            let bytes =
+                std::fs::read(path).with_context(|| format!("read image {}", path.display()))?;
             decode_image(&bytes).context("decode QR from image")?
         }
         None => {
@@ -309,7 +358,9 @@ fn run_pair_decode(args: PairDecodeArgs) -> Result<()> {
 /// public NodeID. Replaces the old standalone `meshly-core-id` binary.
 async fn run_id(args: IdArgs) -> Result<()> {
     let (key, paths) = match &args.identity {
-        Some(p) => meshly_core_common::load_or_generate_at(p).context("load identity at explicit path")?,
+        Some(p) => {
+            meshly_core_common::load_or_generate_at(p).context("load identity at explicit path")?
+        }
         None => meshly_core_common::load_or_generate().context("load or generate identity")?,
     };
     let node_id = key.public();
@@ -318,7 +369,7 @@ async fn run_id(args: IdArgs) -> Result<()> {
         // second form, and `PublicKey: FromStr` parses it back.
         meshly_core_client::node_id_to_base32(&node_id)
     } else {
-        hex::encode(node_id.as_bytes())
+        meshly_core_common::canonical_node_id(&node_id)
     };
     if args.quiet {
         println!("{s}");
@@ -341,7 +392,10 @@ async fn run_client(cli: RunArgs) -> Result<()> {
 
     let log_level = cfg.common.logging.level.clone();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log_level));
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
 
     // Print the NodeID before the engine binds. The engine reads the same
     // identity file again when it starts; this call is what persists a freshly
@@ -362,8 +416,9 @@ async fn run_client(cli: RunArgs) -> Result<()> {
         // A startup failure explains why no status ever arrived; report it
         // rather than the vaguer "no status" error.
         if let (Err(status_err), Err(engine_err)) = (&outcome, &stopped) {
-            return Err(anyhow!("{engine_err:#}")
-                .context(format!("engine stopped before a status was available ({status_err:#})")));
+            return Err(anyhow!("{engine_err:#}").context(format!(
+                "engine stopped before a status was available ({status_err:#})"
+            )));
         }
         return outcome;
     }
@@ -399,6 +454,27 @@ async fn status_query(
     events: &mut mpsc::Receiver<ClientEvent>,
     timeout_secs: u64,
 ) -> Result<()> {
+    let snapshot = collect_snapshot(events, timeout_secs).await?;
+    print_status(cfg, node_id, &snapshot);
+    if matches!(snapshot.control.state, ControlState::Registered) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "control plane did not reach Registered within {}s (state={:?})",
+            timeout_secs,
+            snapshot.control.state
+        ))
+    }
+}
+
+/// Wait for the first settled control-plane snapshot, or the timeout.
+///
+/// "Settled" is the aggregate state: every group `Registered`, or at least
+/// one `Reconnecting`. Per-group progress is carried in the snapshot itself.
+async fn collect_snapshot(
+    events: &mut mpsc::Receiver<ClientEvent>,
+    timeout_secs: u64,
+) -> Result<RuntimeSnapshot> {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut snapshot: Option<RuntimeSnapshot> = None;
     loop {
@@ -420,35 +496,97 @@ async fn status_query(
             Ok(Some(ClientEvent::Phase(_))) => {}
         }
     }
+    snapshot.ok_or_else(|| anyhow!("engine produced no status before shutdown"))
+}
 
-    let Some(snapshot) = snapshot else {
-        return Err(anyhow!("engine produced no status before shutdown"));
-    };
-    print_status(cfg, node_id, &snapshot);
-    if matches!(snapshot.control.state, ControlState::Registered) {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "control plane did not reach Registered within {}s (state={:?})",
-            timeout_secs,
-            snapshot.control.state
-        ))
+/// `meshly-core-client peers`: list same-group peers and their services.
+async fn run_peers(args: PeersArgs) -> Result<()> {
+    let cfg = RootConfig::load(&args.config)
+        .with_context(|| format!("load config {}", args.config.display()))?;
+    if cfg.is_server() {
+        anyhow::bail!(
+            "config {} defines [[group]] / [groups]; refusing to start as client",
+            args.config.display()
+        );
     }
+    let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
+    let server_node_id = cfg.server_node_id.clone();
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = meshly_core_client::CancellationToken::new();
+    let engine = tokio::spawn(meshly_core_client::run(cfg, cancel.clone(), tx));
+    let snapshot = collect_snapshot(&mut rx, args.timeout_secs).await;
+    cancel.cancel();
+    let stopped = join_engine(engine.await);
+    let snapshot = match (snapshot, stopped) {
+        (Ok(snapshot), _) => snapshot,
+        (Err(err), Err(engine_err)) => {
+            return Err(anyhow!("{engine_err:#}").context(format!(
+                "engine stopped before a status was available ({err:#})"
+            )));
+        }
+        (Err(err), Ok(())) => return Err(err),
+    };
+
+    let groups: Vec<_> = snapshot
+        .groups
+        .values()
+        .filter(|g| args.group.as_deref().is_none_or(|want| want == g.name))
+        .map(|g| {
+            serde_json::json!({
+                "name": g.name,
+                "kind": g.kind,
+                "scope_key_prefix": g.scope_key_prefix,
+                "state": g.control.state,
+                "last_error": g.control.last_error,
+                "peers": g.peers,
+            })
+        })
+        .collect();
+    if groups.is_empty() {
+        anyhow::bail!(
+            "group {:?} is not joined by this config (joined: {:?})",
+            args.group,
+            snapshot.groups.keys().collect::<Vec<_>>()
+        );
+    }
+    let out = if args.json {
+        serde_json::json!({ "node_id": node_id, "runtime": snapshot })
+    } else {
+        serde_json::json!({
+            "node_id": node_id,
+            "server_node_id": server_node_id,
+            "groups": groups,
+        })
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+    );
+    Ok(())
 }
 
 fn print_status(cfg: &RootConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
     let out = serde_json::json!({
         "node_id": node_id,
         "server_node_id": cfg.server_node_id,
+        // Group names only: passwords and derived keys never appear here.
+        // Derived from `group_credentials()` so a legacy token config reports
+        // its single `default` group instead of an empty list.
+        "groups": cfg.group_credentials().iter().map(|c| serde_json::json!({
+            "name": c.name(),
+            "kind": if c.is_legacy() { "legacy" } else { "derived" },
+        })).collect::<Vec<_>>(),
         "expose": cfg.expose.iter().map(|e| serde_json::json!({
             "name": e.name,
             "local_addr": e.local_addr.to_string(),
+            "groups": cfg.provider_groups(&e.groups),
             "uuid": e.uuid,
         })).collect::<Vec<_>>(),
         "static": cfg.static_services.iter().map(|s| serde_json::json!({
             "name": s.name,
             "root_dir": s.root_dir.display().to_string(),
             "allow_directory_listing": s.allow_directory_listing,
+            "groups": cfg.provider_groups(&s.groups),
             "uuid": s.uuid,
         })).collect::<Vec<_>>(),
         "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
@@ -456,10 +594,12 @@ fn print_status(cfg: &RootConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
             "local_addr": s.local_addr.to_string(),
             "user": s.user,
             "keepalive_secs": s.keepalive_secs,
+            "groups": cfg.provider_groups(&s.groups),
         })).collect::<Vec<_>>(),
         "consume": cfg.consume.iter().map(|c| serde_json::json!({
             "name": c.name,
             "local_bind": c.local_bind.to_string(),
+            "group": cfg.consumer_group(c.group.as_deref()),
         })).collect::<Vec<_>>(),
         // `local_bind` is what was *requested*; the port actually bound
         // (which matters when it was 0) lives under
@@ -469,8 +609,12 @@ fn print_status(cfg: &RootConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
             "local_bind": s.local_bind.to_string(),
             "user": s.user,
             "keepalive_secs": s.keepalive_secs,
+            "group": cfg.consumer_group(s.group.as_deref()),
         })).collect::<Vec<_>>(),
         "runtime": snapshot,
     });
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+    );
 }

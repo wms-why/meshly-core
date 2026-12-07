@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::{Notify, RwLock};
 
+use meshly_core_common::protocol::PeerInfo;
+
 /// State of the control-plane session.
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -67,9 +69,50 @@ pub struct PublisherStatus {
     pub last_error: Option<String>,
 }
 
+/// One online peer in the same group, as reported by the server's
+/// `Discover` capability.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PeerStatus {
+    /// Canonical 64-char lowercase hex NodeID.
+    pub node_id: String,
+    pub label: String,
+    pub services: Vec<PeerServiceStatus>,
+}
+
+/// One service published by a discovered peer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PeerServiceStatus {
+    pub name: String,
+    /// `"tcp"` | `"static"` | `"ssh"`.
+    pub kind: String,
+    /// True when the provider requires its own `shared_secret`; false means
+    /// the group `data_key` connects.
+    pub requires_service_secret: bool,
+}
+
+/// Per-group connection and discovery state.
+///
+/// One of these exists for every joined group. A failure in group A shows up
+/// here for A only; group B keeps its own `ControlStatus`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct GroupStatus {
+    /// Local name from `[[join]]` (or `"default"` for a legacy token).
+    pub name: String,
+    /// `"derived"` (name + password) or `"legacy"` (raw `group_token`).
+    pub kind: String,
+    /// Redacted `scope_key` prefix. The full key is never shown: it names a
+    /// group, and `--status` output tends to be pasted into bug reports.
+    pub scope_key_prefix: String,
+    pub control: ControlStatus,
+    /// Online same-group peers from the server's `Discover` snapshot.
+    pub peers: Vec<PeerStatus>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ConsumerStatus {
     pub state: ConsumerState,
+    /// The group this consumer resolves its provider in.
+    pub group: Option<String>,
     /// Service kind as declared in the config: `"tcp"` for a plain
     /// `[[consume]]` entry, `"ssh"` for an `[[ssh_forward]]` entry.
     ///
@@ -94,7 +137,11 @@ pub struct ConsumerStatus {
 }
 
 pub struct RuntimeStatus {
+    /// Aggregate control state, preserved for embedders that only look at
+    /// the top-level field. With several groups it reports `Registered` only
+    /// when every group is registered; per-group truth lives in `groups`.
     control: RwLock<ControlStatus>,
+    groups: RwLock<BTreeMap<String, GroupStatus>>,
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
     publishers: RwLock<BTreeMap<String, PublisherStatus>>,
     /// Signalled (coalesced, one permit) after every actual state change.
@@ -116,6 +163,7 @@ impl RuntimeStatus {
             .collect();
         Arc::new(Self {
             control: RwLock::new(ControlStatus::default()),
+            groups: RwLock::new(BTreeMap::new()),
             consumers: RwLock::new(consumers),
             publishers: RwLock::new(BTreeMap::new()),
             changed: Notify::new(),
@@ -135,9 +183,68 @@ impl RuntimeStatus {
     pub async fn snapshot(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
             control: self.control.read().await.clone(),
+            groups: self.groups.read().await.clone(),
             consumers: self.consumers.read().await.clone(),
             publishers: self.publishers.read().await.clone(),
         }
+    }
+
+    /// Pre-populate one joined group so `--status` lists it before the first
+    /// connection attempt.
+    pub async fn describe_group(&self, name: &str, kind: &str, scope_key_prefix: &str) {
+        let mut g = self.groups.write().await;
+        let entry = g.entry(name.to_string()).or_default();
+        entry.name = name.to_string();
+        entry.kind = kind.to_string();
+        entry.scope_key_prefix = scope_key_prefix.to_string();
+        drop(g);
+        self.touch();
+    }
+
+    /// Record a group's control-plane state and refresh the aggregate.
+    pub async fn set_group_control_state(
+        &self,
+        name: &str,
+        state: ControlState,
+        err: Option<&str>,
+    ) {
+        let aggregate = {
+            let mut g = self.groups.write().await;
+            let entry = g.entry(name.to_string()).or_default();
+            entry.name = name.to_string();
+            entry.control.state = state;
+            if let Some(e) = err {
+                entry.control.last_error = Some(e.to_string());
+            } else {
+                entry.control.last_error = None;
+            }
+            if matches!(state, ControlState::Registered) {
+                entry.control.last_registered_at_ms = Some(now_ms());
+            }
+            aggregate_control(&g)
+        };
+        *self.control.write().await = aggregate;
+        self.touch();
+    }
+
+    /// Record a heartbeat for one group.
+    pub async fn record_group_heartbeat(&self, name: &str) {
+        let aggregate = {
+            let mut g = self.groups.write().await;
+            let entry = g.entry(name.to_string()).or_default();
+            entry.control.last_heartbeat_at_ms = Some(now_ms());
+            aggregate_control(&g)
+        };
+        *self.control.write().await = aggregate;
+        self.touch();
+    }
+
+    /// Replace one group's discovered peer list.
+    pub async fn set_group_peers(&self, name: &str, peers: Vec<PeerStatus>) {
+        let mut g = self.groups.write().await;
+        g.entry(name.to_string()).or_default().peers = peers;
+        drop(g);
+        self.touch();
     }
 
     /// Record a service that the config marked with a `uuid`, before the
@@ -193,6 +300,15 @@ impl RuntimeStatus {
 
     pub async fn record_heartbeat(&self) {
         self.control.write().await.last_heartbeat_at_ms = Some(now_ms());
+        self.touch();
+    }
+
+    /// Record the group a consumer resolves in, so `--status` can explain
+    /// which control session a forwarded service depends on.
+    pub async fn set_consumer_group(&self, name: &str, group: &str) {
+        let mut g = self.consumers.write().await;
+        g.entry(name.to_string()).or_default().group = Some(group.to_string());
+        drop(g);
         self.touch();
     }
 
@@ -255,10 +371,60 @@ impl RuntimeStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RuntimeSnapshot {
     pub control: ControlStatus,
+    /// Per-group control state and discovered peers, keyed by local group
+    /// name. Empty for a legacy config only after startup; every joined group
+    /// is described before its first connection attempt.
+    pub groups: BTreeMap<String, GroupStatus>,
     pub consumers: BTreeMap<String, ConsumerStatus>,
     /// Public (`uuid`) endpoints requested by this client, keyed by service
     /// name. Empty for a client that never set `uuid`.
     pub publishers: BTreeMap<String, PublisherStatus>,
+}
+
+/// Fold per-group states into the embedder-facing aggregate.
+fn aggregate_control(groups: &BTreeMap<String, GroupStatus>) -> ControlStatus {
+    if groups.is_empty() {
+        return ControlStatus::default();
+    }
+    let states: Vec<ControlState> = groups.values().map(|g| g.control.state).collect();
+    let state = if states.iter().all(|s| *s == ControlState::Registered) {
+        ControlState::Registered
+    } else if states.contains(&ControlState::Registering) {
+        ControlState::Registering
+    } else if states.contains(&ControlState::Reconnecting) {
+        ControlState::Reconnecting
+    } else {
+        ControlState::Unregistered
+    };
+    ControlStatus {
+        state,
+        last_registered_at_ms: groups
+            .values()
+            .filter_map(|g| g.control.last_registered_at_ms)
+            .max(),
+        last_heartbeat_at_ms: groups
+            .values()
+            .filter_map(|g| g.control.last_heartbeat_at_ms)
+            .max(),
+        last_error: groups.values().find_map(|g| g.control.last_error.clone()),
+    }
+}
+
+/// Convert a wire `PeerInfo` into the status shape.
+pub fn peer_status(peer: &PeerInfo) -> PeerStatus {
+    PeerStatus {
+        node_id: peer.node_id.clone(),
+        label: peer.label.clone(),
+        services: peer
+            .services
+            .iter()
+            .map(|s| PeerServiceStatus {
+                name: s.name.clone(),
+                kind: s.kind.clone(),
+                requires_service_secret: s.requires_service_secret,
+            })
+            .collect(),
+    }
 }
 
 fn now_ms() -> i64 {
@@ -302,7 +468,10 @@ mod tests {
             .await;
         let p = &rt.snapshot().await.publishers["web"];
         assert_eq!(p.state, PublisherState::Pending);
-        assert_eq!(p.uuid.as_deref(), Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"));
+        assert_eq!(
+            p.uuid.as_deref(),
+            Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70")
+        );
         assert!(p.public_url.is_none());
 
         rt.set_publisher_url("web", "https://web.example").await;
@@ -312,7 +481,8 @@ mod tests {
         assert!(p.last_error.is_none());
 
         // A later refusal clears the URL: the endpoint is no longer live.
-        rt.set_publisher_error("web", "uuid is already in use").await;
+        rt.set_publisher_error("web", "uuid is already in use")
+            .await;
         let p = &rt.snapshot().await.publishers["web"];
         assert_eq!(p.state, PublisherState::Failed);
         assert!(p.public_url.is_none());

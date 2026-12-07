@@ -7,6 +7,7 @@
 pub mod alpn;
 pub mod config;
 pub mod endpoint;
+pub mod group;
 pub mod identity;
 pub mod net;
 pub mod protocol;
@@ -20,20 +21,28 @@ pub use config::{
     ReconnectConfig, RootConfig, ServerConfig,
 };
 pub use endpoint::parse_endpoint_id;
-pub use identity::{IdentityPaths, load_or_generate, load_or_generate_at};
+pub use group::{
+    GroupError, SCOPE_KEY_PREFIX, canonical_message, derive_data_key, derive_scope_key,
+    has_derived_scope_prefix, is_derived_scope_key, redact_scope_key, validate_group_name,
+    validate_group_password,
+};
+pub use identity::{IdentityPaths, canonical_node_id, load_or_generate, load_or_generate_at};
 pub use net::{CidrError, IpCidr, parse_ip_cidrs};
 pub use protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_NO_NONCE, AUTH_ERR_OK, AUTH_ERR_RELAY_DENIED, AUTH_ERR_TIMEOUT,
-    AuthErr, AuthNonce, AuthOk, AuthProof, CONTROL_HELLO, CONTROL_HELLO_OK, CONTROL_PUBLISH,
-    CONTROL_PUBLISH_OK, CONTROL_REGISTER, CONTROL_REGISTER_OK, CONTROL_SUBSCRIBE,
+    AuthErr, AuthNonce, AuthOk, AuthProof, CAPABILITY_DISCOVER, CONTROL_DISCOVER,
+    CONTROL_DISCOVER_OK, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_HELLO_ALREADY_RECEIVED,
+    CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_SCOPE_REVOKED,
+    CONTROL_ERR_UNKNOWN_GROUP, CONTROL_ERR_UNPUBLISH_FAILED, CONTROL_HELLO, CONTROL_HELLO_OK,
+    CONTROL_PUBLISH, CONTROL_PUBLISH_OK, CONTROL_REGISTER, CONTROL_REGISTER_OK, CONTROL_SUBSCRIBE,
     CONTROL_SUBSCRIBE_OK, CONTROL_UNPUBLISH, CONTROL_UNPUBLISH_OK, DATA_AUTH_RELAY, DATA_OPEN,
-    Frame, FrameError, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk, Subscribe,
-    SubscribeOk, Unpublish, UnpublishOk, compute_proof,
+    Discover, DiscoverOk, Frame, FrameError, Hello, HelloOk, PeerInfo, PeerServiceInfo, Publish,
+    PublishOk, Register, RegisterOk, Subscribe, SubscribeOk, Unpublish, UnpublishOk, compute_proof,
 };
 pub use tunnel::{BiStream, BridgeStats, bridge};
-pub use uuid::{UuidError, is_public_uuid, new_public_uuid, validate_public_uuid};
 pub use update::{
     Arch, Binary, Channel, DEFAULT_BASE_URL_LATEST, DEFAULT_BASE_URL_VERSION, InstallReport,
     MINISIGN_PUBLIC_KEY, Os, UpdateOptions, UpdatePlan, asset_name, check, current_asset,
     current_exe_path, download_and_install, expected_sha256, parse_checksums,
 };
+pub use uuid::{UuidError, is_public_uuid, new_public_uuid, validate_public_uuid};

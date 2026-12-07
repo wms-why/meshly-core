@@ -1,0 +1,50 @@
+# meshly-core client example: one process, two node groups.
+#
+# A group is `(name, password)`. The client derives a `scope_key` (sent to the
+# server) and a `data_key` (stays on this host) from each pair. This process
+# keeps ONE Iroh identity/NodeID and opens ONE control session per group, so a
+# problem in one group never disturbs the other.
+#
+# Replace `server_node_id` with the value printed by `meshly-core-client id` on
+# the server host. Use a distinct `identity_path` per process.
+
+server_node_id = "REPLACE_ME_WITH_SERVER_NODE_ID_FROM_meshly-core-client-id"
+
+[common]
+identity_path = "./keys/multi-group.key"
+
+[common.logging]
+level = "info"
+
+[[join]]
+name     = "home"
+password = "my-home-secret"
+
+[[join]]
+name     = "work"
+password = "my-work-secret"
+
+# Multi-group rules (checked at startup):
+#   * every provider table MUST set `groups`, and every consumer table MUST
+#     set `group`;
+#   * `groups = ["*"]` means "every joined group" and may not be mixed with
+#     concrete names;
+#   * omitting `shared_secret` means "use that group's data_key".
+[[expose]]
+name       = "nas"
+local_addr = "127.0.0.1:8080"
+groups     = ["home"]
+
+# Per-service lock: peers need this secret, not the group data_key. The service
+# is still registered only in "home".
+[[ssh]]
+name          = "home-ssh"
+local_addr    = "127.0.0.1:22"
+groups        = ["home"]
+shared_secret = "optional-per-service-secret"
+
+# Consumed from the "work" group only.
+[[consume]]
+name       = "work-db"
+local_bind = "127.0.0.1:3307"
+group      = "work"

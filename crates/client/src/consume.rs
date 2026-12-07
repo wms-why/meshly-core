@@ -14,10 +14,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -25,12 +24,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::protocol::{
-    AuthNonce, AuthOk, AuthProof, AuthErr, Frame, Hello, HelloOk, Subscribe, SubscribeOk,
-};
-use meshly_core_common::tunnel::{bridge, BiStream};
+use meshly_core_common::protocol::{AuthErr, AuthNonce, AuthOk, AuthProof, Frame};
+use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::expose::make_proof;
+use crate::expose::{GroupControl, make_proof};
 use crate::status::{ConsumerState, RuntimeStatus};
 
 /// Description of one remote service to consume.
@@ -46,7 +43,12 @@ pub struct ConsumeSpec {
 pub struct ConsumeState {
     pub spec: ConsumeSpec,
     pub server_node_id: EndpointId,
-    pub group_token: String,
+    /// The control session of the group this consumer resolves in.
+    ///
+    /// Subscriptions go through the group's long-lived session (`Hello`
+    /// already done), so a consumer can only ever see providers in its own
+    /// group and a reconnect in one group never disturbs another.
+    pub group: Arc<GroupControl>,
     pub endpoint: Endpoint,
     pub cached_provider: Mutex<Option<EndpointId>>,
     pub reconnect: ReconnectConfig,
@@ -105,7 +107,9 @@ fn connect_hint(kind: &str, ssh_user: Option<&str>, local_addr: SocketAddr) -> O
 /// interprets `Some(ZERO)` as "send a keep-alive every zero seconds" —
 /// a busy loop that would pin a CPU and flood the peer. So `0` is
 /// treated as "unset" rather than doing something actively harmful.
-fn transport_config_for(keepalive_secs: Option<u64>) -> Option<iroh::endpoint::QuicTransportConfig> {
+fn transport_config_for(
+    keepalive_secs: Option<u64>,
+) -> Option<iroh::endpoint::QuicTransportConfig> {
     let secs = keepalive_secs.filter(|&s| s > 0)?;
     let d = Duration::from_secs(secs);
     let mut b = iroh::endpoint::QuicTransportConfig::builder();
@@ -131,65 +135,6 @@ impl Default for ReconnectConfig {
     }
 }
 
-/// Subscribe to `service` and return the provider's NodeID.
-pub async fn subscribe(
-    endpoint: &Endpoint,
-    server_node_id: EndpointId,
-    group_token: &str,
-    service: &str,
-) -> Result<EndpointId> {
-    let conn = endpoint
-        .connect(EndpointAddr::new(server_node_id), b"meshly-core/control")
-        .await
-        .context("connect to server control plane")?;
-
-    let (mut send, mut recv) = conn.open_bi().await?;
-    Frame::Hello(Hello {
-        group_token: group_token.to_string(),
-        client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
-    })
-    .write_to(&mut send)
-    .await?;
-    match Frame::read_from(&mut recv).await? {
-        Frame::HelloOk(HelloOk { session_id }) => {
-            info!(session_id, "server hello-ok received (subscribe)");
-        }
-        Frame::ControlError { code, reason } => {
-            anyhow::bail!("server rejected hello: code={code} reason={reason}");
-        }
-        other => anyhow::bail!("unexpected frame after hello: {other:?}"),
-    }
-
-    // Open a second stream for the Subscribe request.
-    drop(send);
-    drop(recv);
-    let (mut s, mut r) = conn.open_bi().await?;
-    Frame::Subscribe(Subscribe { service: service.to_string() })
-        .write_to(&mut s)
-        .await?;
-    let resp = Frame::read_from(&mut r).await?;
-    let provider_id = match resp {
-        Frame::SubscribeOk(SubscribeOk {
-            provider_node_id: Some(id),
-            ..
-        }) => id,
-        Frame::SubscribeOk(SubscribeOk {
-            provider_node_id: None,
-            ..
-        }) => anyhow::bail!("server has no provider for service {service:?}"),
-        Frame::ControlError { code, reason } => {
-            anyhow::bail!("subscribe rejected: code={code} reason={reason}");
-        }
-        other => anyhow::bail!("unexpected frame after subscribe: {other:?}"),
-    };
-    let _ = s.shutdown().await;
-
-    let provider: EndpointId = provider_id
-        .parse()
-        .with_context(|| format!("invalid provider id {provider_id:?}"))?;
-    Ok(provider)
-}
-
 /// Run the consumer service: bind local listener, accept TCP, forward to provider.
 ///
 /// Returns `Ok(())` when [`ConsumeState::cancel`] fires, after aborting and
@@ -207,7 +152,10 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
     // it even before the bind lands; repeating it here keeps the state
     // self-consistent for any caller that builds a `ConsumeState`
     // directly.
-    state.status.describe_consumer(&state.spec.name, state.kind).await;
+    state
+        .status
+        .describe_consumer(&state.spec.name, state.kind)
+        .await;
     state
         .status
         .set_consumer_local_addr(&state.spec.name, &local_addr.to_string())
@@ -286,7 +234,11 @@ async fn forward_one(state: Arc<ConsumeState>, tcp: tokio::net::TcpStream) -> Re
 #[doc(hidden)]
 pub async fn dial_stream(
     state: &Arc<ConsumeState>,
-) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+) -> Result<(
+    Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+)> {
     let name = state.spec.name.clone();
     state
         .status
@@ -353,7 +305,11 @@ fn is_auth_error(e: &anyhow::Error) -> bool {
 pub async fn dial_direct(
     state: &Arc<ConsumeState>,
     provider_id: EndpointId,
-) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+) -> Result<(
+    Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+)> {
     let service_name = state.spec.name.clone();
     let shared_secret = state.spec.shared_secret.clone();
     let alpn = alpn_for_service(&service_name)?;
@@ -385,7 +341,10 @@ pub async fn dial_direct(
     // `accept_bi()` returning until that first write lands. We send an
     // empty `AuthHello` frame first to unblock the provider side
     // before we block waiting for its `AuthNonce` reply.
-    Frame::AuthHello.write_to(&mut send).await.context("write auth hello")?;
+    Frame::AuthHello
+        .write_to(&mut send)
+        .await
+        .context("write auth hello")?;
     let nonce_frame = Frame::read_from(&mut recv).await?;
     let nonce = match nonce_frame {
         Frame::AuthNonce(AuthNonce { nonce }) => nonce,
@@ -410,9 +369,9 @@ pub async fn dial_direct(
             debug!(service = %service_name, "direct auth ok");
             Ok((conn, send, recv))
         }
-        Ok(Frame::AuthErr(AuthErr { code, reason })) => {
-            Err(anyhow!("provider rejected proof: code={code} reason={reason}"))
-        }
+        Ok(Frame::AuthErr(AuthErr { code, reason })) => Err(anyhow!(
+            "provider rejected proof: code={code} reason={reason}"
+        )),
         Ok(other) => Err(anyhow!("expected AuthOk, got {other:?}")),
         Err(e) => Err(anyhow!(
             "provider rejected proof: code={} reason=connection lost ({e})",
@@ -425,7 +384,11 @@ pub async fn dial_direct(
 pub async fn dial_relay(
     state: &Arc<ConsumeState>,
     provider_id: EndpointId,
-) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+) -> Result<(
+    Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+)> {
     let conn = state
         .endpoint
         .connect(EndpointAddr::new(state.server_node_id), b"meshly-core/data")
@@ -439,7 +402,9 @@ pub async fn dial_relay(
     Frame::DataOpen {
         target_service: state.spec.name.clone(),
         target_provider: provider_id.to_string(),
-        consumer_node_id: state.endpoint.secret_key().public().to_string(),
+        consumer_node_id: meshly_core_common::canonical_node_id(
+            &state.endpoint.secret_key().public(),
+        ),
         proof: [0u8; 32],
     }
     .write_to(&mut send)
@@ -497,13 +462,17 @@ async fn ensure_provider_id(state: &Arc<ConsumeState>) -> Result<EndpointId> {
     if let Some(id) = *state.cached_provider.lock().await {
         return Ok(id);
     }
-    let id = subscribe(
-        &state.endpoint,
-        state.server_node_id,
-        &state.group_token,
-        &state.spec.name,
-    )
-    .await?;
+    let id = state
+        .group
+        .subscribe(&state.spec.name)
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "group {:?} has no provider for service {:?}",
+                state.group.name,
+                state.spec.name
+            )
+        })?;
     *state.cached_provider.lock().await = Some(id);
     Ok(id)
 }

@@ -9,18 +9,18 @@ mod common;
 
 // Re-include the client crate's private modules so the tests can call
 // `subscribe` and `register_with_server` from the test binary.
-#[path = "../src/status.rs"]
-mod status;
+#[path = "../src/consume.rs"]
+mod consume;
+#[path = "../src/expose.rs"]
+mod expose;
 #[path = "../src/handshake.rs"]
 mod handshake;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/static_http.rs"]
 mod static_http;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/consume.rs"]
-mod consume;
+#[path = "../src/status.rs"]
+mod status;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -31,14 +31,70 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::protocol::{
-    Frame, HelloOk, RegisterOk, SubscribeOk,
-};
+use meshly_core_common::protocol::{Frame, HelloOk, RegisterOk, SubscribeOk};
 
-use crate::consume::subscribe;
-use crate::expose::register_with_server;
+use crate::expose::{Registration, ServiceRegistration, register_with_server, subscribe_on};
 
 const TEST_GROUP_TOKEN: &str = "test-token";
+
+/// Build the per-group registration these tests send.
+fn registration(services: &[&str]) -> Registration {
+    Registration {
+        scope_key: TEST_GROUP_TOKEN.to_string(),
+        client_info: "test/0.1".into(),
+        node_label: None,
+        services: services
+            .iter()
+            .map(|s| ServiceRegistration {
+                name: (*s).to_string(),
+                kind: "tcp".into(),
+                requires_service_secret: false,
+            })
+            .collect(),
+        publishes: Vec::new(),
+    }
+}
+
+/// Test-local control handshake followed by one `Subscribe`.
+///
+/// Production consumers share their group's long-lived session and call
+/// `subscribe_on` directly; these tests script a fresh connection per case,
+/// so they need the `Hello` step too.
+async fn subscribe(
+    endpoint: &iroh::Endpoint,
+    server_node_id: iroh::EndpointId,
+    group_token: &str,
+    service: &str,
+) -> anyhow::Result<iroh::EndpointId> {
+    use meshly_core_common::protocol::Hello;
+
+    let conn = endpoint
+        .connect(
+            iroh::EndpointAddr::new(server_node_id),
+            b"meshly-core/control",
+        )
+        .await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    Frame::Hello(Hello {
+        group_token: group_token.to_string(),
+        client_info: "meshly-core-client/test".into(),
+        node_label: None,
+    })
+    .write_to(&mut send)
+    .await?;
+    match Frame::read_from(&mut recv).await? {
+        Frame::HelloOk(_) => {}
+        Frame::ControlError { code, reason } => {
+            anyhow::bail!("server rejected hello: code={code} reason={reason}");
+        }
+        other => anyhow::bail!("unexpected frame after hello: {other:?}"),
+    }
+    let _ = send.shutdown().await;
+    drop(recv);
+    subscribe_on(&conn, service)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("server has no provider for service {service:?}"))
+}
 
 // ----------------------------------------------------------------------
 // Fake server: scripted ProtocolHandler that replays a pre-recorded
@@ -49,8 +105,12 @@ const TEST_GROUP_TOKEN: &str = "test-token";
 enum FakeStep {
     /// Read any incoming frame, then send the supplied response.
     ExpectAnyThenRespond(Frame),
-    /// Expect `Hello`, then respond with `HelloOk { session_id: 42 }`.
+    /// Expect `Hello`, then respond with `HelloOk { session_id: 42 }`
+    /// and no capabilities (an old server).
     ExpectHelloThenHelloOk,
+    /// Expect `Hello`, then respond with a `HelloOk` advertising
+    /// `capabilities` (a group-aware server).
+    ExpectHelloThenHelloOkWithCapabilities(Vec<String>),
     /// Expect `Hello`, then respond with `ControlError`.
     ExpectHelloThenError { code: u16, reason: String },
     /// Expect `Register`, then echo back `RegisterOk { service }`.
@@ -116,7 +176,14 @@ impl ProtocolHandler for FakeControlHandler {
                 Some(FakeStep::ExpectAnyThenRespond(f)) => Some(f),
                 Some(FakeStep::ExpectHelloThenHelloOk) => Some(Frame::HelloOk(HelloOk {
                     session_id: 42,
+                    capabilities: vec![],
                 })),
+                Some(FakeStep::ExpectHelloThenHelloOkWithCapabilities(capabilities)) => {
+                    Some(Frame::HelloOk(HelloOk {
+                        session_id: 43,
+                        capabilities,
+                    }))
+                }
                 Some(FakeStep::ExpectHelloThenError { code, reason }) => {
                     Some(Frame::ControlError { code, reason })
                 }
@@ -152,7 +219,11 @@ impl ProtocolHandler for FakeControlHandler {
 async fn spawn_fake_server(
     steps: Vec<FakeStep>,
     lookup: Arc<MemoryLookup>,
-) -> (iroh::Endpoint, iroh::protocol::Router, Arc<FakeControlHandler>) {
+) -> (
+    iroh::Endpoint,
+    iroh::protocol::Router,
+    Arc<FakeControlHandler>,
+) {
     let handler = Arc::new(FakeControlHandler::new(steps));
     let dir = tempdir().unwrap();
     let (ep, router) = common::test_provider_in_lookup(
@@ -343,18 +414,9 @@ async fn register_with_server_registers_multiple_services_in_order() {
     // Pick arbitrary names; the values don't matter because the fake
     // server never dials back. Registration carries names only — the
     // service kind (expose / static / ssh) is local metadata.
-    let services = vec!["ssh".to_string(), "web".to_string()];
-
-    let _conn = register_with_server(
-        &client_ep,
-        server_id,
-        TEST_GROUP_TOKEN,
-        "test/0.1",
-        &services,
-        &[],
-    )
-    .await
-    .expect("register_with_server should succeed");
+    let _conn = register_with_server(&client_ep, server_id, &registration(&["ssh", "web"]))
+        .await
+        .expect("register_with_server should succeed");
 
     // Verify the order of Register frames captured by the fake server.
     let captured = handler.captured();
@@ -401,23 +463,80 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
 
     let (client_ep, _key) = make_client(lookup).await;
 
-    let services = vec!["ssh".to_string(), "BAD!".to_string()]; // "BAD!" is
-                                                              // rejected by the fake server
-    let err = register_with_server(
-        &client_ep,
-        server_id,
-        TEST_GROUP_TOKEN,
-        "test/0.1",
-        &services,
-        &[],
-    )
-    .await
-    .expect_err("register_with_server should fail when one service is rejected");
+    // "BAD!" is rejected by the fake server.
+    let err = register_with_server(&client_ep, server_id, &registration(&["ssh", "BAD!"]))
+        .await
+        .expect_err("register_with_server should fail when one service is rejected");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("server rejected register") && msg.contains("BAD!"),
         "error should mention rejected service name; got {msg}"
     );
+
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+// ----------------------------------------------------------------------
+// Capability negotiation: `Discover` is only sent to a server that
+// advertises it, never to an old one. `register_with_server` is what
+// records the capability list; the engine sends `Discover` only when it
+// contains "discover", so these two cases pin the compatibility rule.
+// ----------------------------------------------------------------------
+#[tokio::test]
+async fn an_old_server_does_not_advertise_discovery() {
+    use meshly_core_common::protocol::CAPABILITY_DISCOVER;
+
+    let lookup = Arc::new(MemoryLookup::new());
+    let (server_ep, router, handler) = spawn_fake_server(
+        vec![
+            FakeStep::ExpectHelloThenHelloOk,
+            FakeStep::ExpectRegisterThenRegisterOk {
+                service: "web".into(),
+            },
+        ],
+        lookup.clone(),
+    )
+    .await;
+    let server_id = server_ep.secret_key().public();
+    let (client_ep, _key) = make_client(lookup).await;
+
+    let session = register_with_server(&client_ep, server_id, &registration(&["web"]))
+        .await
+        .expect("register should succeed against an old server");
+    assert!(
+        !session.supports(CAPABILITY_DISCOVER),
+        "an old server's HelloOk carries no capabilities"
+    );
+    // Nothing beyond Hello + Register was ever sent: no Discover frame.
+    assert_eq!(handler.captured().len(), 2);
+
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn a_group_aware_server_advertises_discovery() {
+    use meshly_core_common::protocol::CAPABILITY_DISCOVER;
+
+    let lookup = Arc::new(MemoryLookup::new());
+    let (server_ep, router, _handler) = spawn_fake_server(
+        vec![
+            FakeStep::ExpectHelloThenHelloOkWithCapabilities(vec![CAPABILITY_DISCOVER.to_string()]),
+            FakeStep::ExpectRegisterThenRegisterOk {
+                service: "web".into(),
+            },
+        ],
+        lookup.clone(),
+    )
+    .await;
+    let server_id = server_ep.secret_key().public();
+    let (client_ep, _key) = make_client(lookup).await;
+
+    let session = register_with_server(&client_ep, server_id, &registration(&["web"]))
+        .await
+        .expect("register should succeed");
+    assert!(session.supports(CAPABILITY_DISCOVER));
 
     drop(client_ep);
     router.shutdown().await.ok();

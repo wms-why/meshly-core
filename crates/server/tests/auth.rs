@@ -19,12 +19,12 @@ mod common;
 // `register_with_server`. We don't call `register_with_server` from any
 // test, but the module must still compile, so re-include `static_http.rs`
 // here too.
+#[path = "../../client/src/expose.rs"]
+mod expose;
 #[path = "../../client/src/handshake.rs"]
 mod handshake;
 #[path = "../../client/src/static_http.rs"]
 mod static_http;
-#[path = "../../client/src/expose.rs"]
-mod expose;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,8 +38,8 @@ use tokio::net::TcpListener;
 
 use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::protocol::{
-    compute_proof, AuthNonce, AuthOk, AuthProof, AuthErr, Frame, AUTH_ERR_BAD_PROOF,
-    AUTH_ERR_RELAY_DENIED,
+    AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame,
+    compute_proof,
 };
 
 use crate::expose::{ExposeHandler, ExposeSpec};
@@ -116,7 +116,7 @@ async fn spawn_expose_provider_with(
         spec: Arc::new(ExposeSpec {
             name: service.to_string(),
             local_addr: backend_addr,
-            shared_secret: secret.to_vec(),
+            accepted_secrets: vec![secret.to_vec()],
             server_node_id,
             public,
         }),
@@ -208,10 +208,7 @@ enum AuthFailOutcome {
 /// handler returns, which can lose the AuthErr bytes still in the
 /// QUIC send buffer. We accept that as long as the connection was
 /// actually torn down (i.e. no AuthOk arrived).
-async fn read_auth_fail_outcome<R>(
-    recv: &mut R,
-    timeout: Duration,
-) -> AuthFailOutcome
+async fn read_auth_fail_outcome<R>(recv: &mut R, timeout: Duration) -> AuthFailOutcome
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -241,10 +238,7 @@ async fn open_relay_stream(
     relay: &iroh::Endpoint,
     provider_addr: iroh::EndpointAddr,
     service: &str,
-) -> (
-    iroh::endpoint::SendStream,
-    iroh::endpoint::RecvStream,
-) {
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
     let conn = tokio::time::timeout(
         Duration::from_secs(15),
         relay.connect(provider_addr, &alpn_for_service(service).unwrap()),
@@ -256,7 +250,10 @@ async fn open_relay_stream(
         .await
         .expect("open_bi timed out")
         .expect("open bi");
-    Frame::AuthRelay.write_to(&mut send).await.expect("write AuthRelay");
+    Frame::AuthRelay
+        .write_to(&mut send)
+        .await
+        .expect("write AuthRelay");
     (send, recv)
 }
 
@@ -280,8 +277,7 @@ async fn relay_from_the_configured_server_is_accepted_for_a_public_service() {
     )
     .await;
 
-    let (mut send, mut recv) =
-        open_relay_stream(&relay, provider_ep.addr(), TEST_SERVICE).await;
+    let (mut send, mut recv) = open_relay_stream(&relay, provider_ep.addr(), TEST_SERVICE).await;
 
     match tokio::time::timeout(Duration::from_secs(10), Frame::read_from(&mut recv))
         .await
@@ -381,7 +377,10 @@ async fn expose_accepts_correct_proof() {
 
     let conn = tokio::time::timeout(
         Duration::from_secs(15),
-        consumer.connect(provider_addr.clone(), &alpn_for_service(TEST_SERVICE).unwrap()),
+        consumer.connect(
+            provider_addr.clone(),
+            &alpn_for_service(TEST_SERVICE).unwrap(),
+        ),
     )
     .await
     .expect("connect timed out")
@@ -436,13 +435,8 @@ async fn expose_rejects_bad_proof() {
     let lookup = Arc::new(MemoryLookup::new());
     // Backend is unused in this test — auth fails before any bridge.
     let backend_addr = spawn_echo_backend().await;
-    let (provider_ep, router) = spawn_expose_provider(
-        TEST_SERVICE,
-        TEST_SECRET,
-        backend_addr,
-        lookup.clone(),
-    )
-    .await;
+    let (provider_ep, router) =
+        spawn_expose_provider(TEST_SERVICE, TEST_SECRET, backend_addr, lookup.clone()).await;
     let provider_addr = provider_ep.addr();
 
     let consumer = make_consumer(lookup).await;
@@ -475,10 +469,7 @@ async fn expose_rejects_bad_proof() {
     let outcome = read_auth_fail_outcome(&mut recv, Duration::from_secs(2)).await;
     match outcome {
         AuthFailOutcome::ErrFrame(AuthErr { code, reason }) => {
-            assert_eq!(
-                code, AUTH_ERR_BAD_PROOF,
-                "auth err code must be BAD_PROOF"
-            );
+            assert_eq!(code, AUTH_ERR_BAD_PROOF, "auth err code must be BAD_PROOF");
             assert!(
                 reason.contains("bad HMAC proof"),
                 "reason should explain bad HMAC, got {reason:?}"
@@ -591,13 +582,8 @@ async fn expose_rejects_proof_from_wrong_service() {
 async fn expose_rejects_unexpected_first_frame() {
     let lookup = Arc::new(MemoryLookup::new());
     let backend_addr = spawn_echo_backend().await;
-    let (provider_ep, router) = spawn_expose_provider(
-        TEST_SERVICE,
-        TEST_SECRET,
-        backend_addr,
-        lookup.clone(),
-    )
-    .await;
+    let (provider_ep, router) =
+        spawn_expose_provider(TEST_SERVICE, TEST_SECRET, backend_addr, lookup.clone()).await;
     let provider_addr = provider_ep.addr();
 
     let consumer = make_consumer(lookup).await;
@@ -617,9 +603,7 @@ async fn expose_rejects_unexpected_first_frame() {
 
     // Race the read against a 500 ms timeout — the timeout must fire
     // (no AuthOk arrives).
-    let read_attempt = async {
-        Frame::read_from(&mut recv).await
-    };
+    let read_attempt = async { Frame::read_from(&mut recv).await };
     match tokio::time::timeout(Duration::from_millis(500), read_attempt).await {
         Ok(Ok(f)) => panic!("expected no AuthOk, got frame {f:?}"),
         Ok(Err(e)) => {
@@ -667,13 +651,8 @@ async fn expose_backend_connect_failure_is_reported() {
     let dead_addr = probe.local_addr().unwrap();
     drop(probe);
 
-    let (provider_ep, router) = spawn_expose_provider(
-        TEST_SERVICE,
-        TEST_SECRET,
-        dead_addr,
-        lookup.clone(),
-    )
-    .await;
+    let (provider_ep, router) =
+        spawn_expose_provider(TEST_SERVICE, TEST_SECRET, dead_addr, lookup.clone()).await;
     let provider_addr = provider_ep.addr();
 
     let consumer = make_consumer(lookup).await;
@@ -697,8 +676,7 @@ async fn expose_backend_connect_failure_is_reported() {
     // We race the read against a generous 7-second timeout so the test
     // still completes if the timeout branch fires.
     let deadline = Duration::from_secs(7);
-    let read_result =
-        tokio::time::timeout(deadline, recv.read_to_end(64 * 1024)).await;
+    let read_result = tokio::time::timeout(deadline, recv.read_to_end(64 * 1024)).await;
     match read_result {
         Ok(Ok(got)) => {
             assert!(

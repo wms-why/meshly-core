@@ -9,7 +9,6 @@ mod self_update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -133,7 +132,7 @@ async fn real_main() -> Result<ExitCode> {
         .with_context(|| format!("load config {}", cli.config.display()))?;
     if !cfg.is_server() {
         anyhow::bail!(
-            "config {} does not define any [[group]]; refusing to start as server",
+            "config {} defines no [[group]] or [groups] section; refusing to start as server",
             cli.config.display()
         );
     }
@@ -168,7 +167,14 @@ async fn real_main() -> Result<ExitCode> {
                 .collect()
         })
         .unwrap_or_default();
-    let state = registry::ServerState::new(&cfg.groups, &rate_overrides);
+    let groups_policy = cfg.groups_policy.clone().unwrap_or_default();
+    let state = registry::ServerState::new(&cfg.groups, &groups_policy, &rate_overrides);
+    if groups_policy.allow_adhoc {
+        info!(
+            max_adhoc_groups = groups_policy.max_adhoc_groups,
+            "ad-hoc groups ENABLED (max = 0 means unlimited)"
+        );
+    }
 
     // Master switch. When off, the relay handler receives `None` and
     // skips rate-handle allocation entirely; relay tasks byte-bridge
@@ -242,6 +248,7 @@ async fn real_main() -> Result<ExitCode> {
     info!(
         node_id = %node_id,
         groups = cfg.groups.len(),
+        allow_adhoc = groups_policy.allow_adhoc,
         alpn_control = %String::from_utf8_lossy(&alpn_control()),
         alpn_data = %String::from_utf8_lossy(&alpn_data()),
         "meshly-core-server ready"
@@ -257,11 +264,14 @@ async fn real_main() -> Result<ExitCode> {
             let state = state.clone();
             let policies = cfg.publish.clone();
             let cancel = tokio_util::sync::CancellationToken::new();
-            Some((cancel.clone(), tokio::spawn(async move {
-                if let Err(e) = http::run(endpoint, state, hcfg, policies, cancel).await {
-                    tracing::error!(err = %e, "public HTTP ingress stopped with an error");
-                }
-            })))
+            Some((
+                cancel.clone(),
+                tokio::spawn(async move {
+                    if let Err(e) = http::run(endpoint, state, hcfg, policies, cancel).await {
+                        tracing::error!(err = %e, "public HTTP ingress stopped with an error");
+                    }
+                }),
+            ))
         }
         None => None,
     };
@@ -273,7 +283,10 @@ async fn real_main() -> Result<ExitCode> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(timeout).await;
-                sweep_dead_sessions(&state, timeout);
+                let dropped = state.sweep_expired(timeout);
+                if dropped > 0 {
+                    tracing::warn!(dropped, "heartbeat sweep dropped expired sessions");
+                }
             }
         });
     }
@@ -288,30 +301,6 @@ async fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Drop sessions whose last heartbeat is older than `timeout`.
-fn sweep_dead_sessions(state: &Arc<registry::ServerState>, timeout: Duration) {
-    let cutoff = std::time::Instant::now() - timeout;
-    // Walk groups.
-    for entry in state.dump_services() {
-        let group_name = &entry.0;
-        if let Some(g) = state.group(group_name) {
-            let dead: Vec<_> = g
-                .sessions
-                .iter()
-                .filter(|s| s.last_heartbeat < cutoff)
-                .map(|s| *s.key())
-                .collect();
-            for id in dead {
-                tracing::warn!(client = %id.fmt_short(), group = %group_name,
-                    "session expired (no heartbeat); dropping");
-                // Cleans the service table *and* the global uuid reverse
-                // map, so an expired provider's public URL stops resolving.
-                state.drop_session(&g, id);
-            }
-        }
-    }
-}
-
 fn print_status(
     state: &registry::ServerState,
     node_id: &str,
@@ -320,11 +309,27 @@ fn print_status(
     let out = serde_json::json!({
         "node_id": node_id,
         "session_count": state.session_count(),
+        "adhoc_groups": state.adhoc_group_count(),
+        "groups": state.groups_snapshot().into_iter()
+            .map(|g| serde_json::json!({
+                "name": g.display_name,
+                "scope_key_prefix": g.scope_key_prefix,
+                "kind": g.kind,
+                "sessions": g.sessions,
+                "services": g.services.into_iter()
+                    .map(|(name, provider, kind)| serde_json::json!({
+                        "service": name,
+                        "provider": meshly_core_common::canonical_node_id(&provider),
+                        "kind": kind,
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
         "services": state.dump_services().into_iter()
             .map(|(g, s, p)| serde_json::json!({
                 "group": g,
                 "service": s,
-                "provider": p.to_string(),
+                "provider": meshly_core_common::canonical_node_id(&p),
             }))
             .collect::<Vec<_>>(),
         // Public endpoints. `uuid_prefix` is the full uuid here: `--status`
@@ -334,7 +339,7 @@ fn print_status(
                 "uuid": e.uuid,
                 "service": e.service,
                 "group": e.group,
-                "provider": e.provider_id.to_string(),
+                "provider": meshly_core_common::canonical_node_id(&e.provider_id),
                 "url": http.map(|h| format!("{}://{}.{}", h.public_url_scheme(), e.uuid, h.base_domain)),
             }))
             .collect::<Vec<_>>(),
@@ -351,7 +356,7 @@ fn print_status(
             .collect::<Vec<_>>(),
         "relay_rate_overrides": state.relay_rate_overrides_snapshot().into_iter()
             .map(|(id, bps)| serde_json::json!({
-                "consumer": id.to_string(),
+                "consumer": meshly_core_common::canonical_node_id(&id),
                 "reply_bytes_per_sec": bps,
             }))
             .collect::<Vec<_>>(),

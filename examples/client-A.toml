@@ -4,6 +4,22 @@
 # distinct identity_path; the default location is shared with the server.
 
 server_node_id = "REPLACE_ME_WITH_SERVER_NODE_ID_FROM_meshly-core-client-id"
+
+# --- Group identity (pick ONE of the two forms) ---------------------------
+#
+# Preferred: a node group, defined by name + password. The client derives a
+# `scope_key` (sent to the server) and a `data_key` (never sent anywhere) from
+# the pair, so the password never leaves this host. Multiple `[[join]]` blocks
+# join multiple groups from one process (sharing one NodeID); every provider
+# table then needs `groups = [...]`, and every consumer needs `group = "..."`.
+#
+# [[join]]
+# name     = "home"
+# password = "my-home-secret"
+#
+# Legacy (still fully supported): a single operator-chosen token. Every
+# service needs an explicit `shared_secret` in this mode, and the token must
+# not start with `g1:` (that prefix is reserved for derived scope keys).
 group_token = "long-random-string-shared-with-clients"
 
 [common]
@@ -15,7 +31,13 @@ level = "info"
 [[expose]]
 name = "web"
 local_addr = "127.0.0.1:18081"
+# Optional with `[[join]]` (defaults to the group `data_key`); REQUIRED with a
+# legacy `group_token`. When set, it replaces the group key: peers must prove
+# this secret instead.
 shared_secret = "web-secret"
+# Optional: which joined groups may reach this service. Omit for a
+# single-group config; `["*"]` exposes to every joined group.
+# groups = ["home"]
 # Optional: publish this service as https://{uuid}.{server base domain}.
 # Generate one with `meshly-core-client uuid`. Omit it for group-only access.
 # uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"

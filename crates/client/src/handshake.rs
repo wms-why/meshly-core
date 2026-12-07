@@ -17,22 +17,29 @@
 //! and `consume::dial_direct` for the mirror-image client-side half.
 
 use anyhow::Result;
-use iroh::endpoint::{RecvStream, SendStream};
 use iroh::EndpointId;
+use iroh::endpoint::{RecvStream, SendStream};
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
+use subtle::ConstantTimeEq;
+
 use meshly_core_common::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame,
-    verify_proof,
+    compute_proof,
 };
 
 /// Everything a provider handler knows about the service it is serving.
 pub struct ServeContext<'a> {
     /// Service name; also the ALPN suffix.
     pub service: &'a str,
-    /// Secret a group consumer must prove.
-    pub shared_secret: &'a [u8],
+    /// Secrets a group consumer may prove, in preference order.
+    ///
+    /// A service with an explicit `shared_secret` accepts **only** that
+    /// secret. Otherwise it accepts the `data_key` of every group it is
+    /// exposed to (so a peer in any of those groups can connect with the
+    /// group default). An empty list rejects every proof.
+    pub accepted_secrets: &'a [Vec<u8>],
     /// The only NodeID allowed to use the `AuthRelay` path.
     pub server_node_id: EndpointId,
     /// Whether this service carries a public `uuid`. Group-only services
@@ -45,10 +52,7 @@ pub struct ServeContext<'a> {
 pub enum ServerHandshake {
     /// The peer is authenticated; the raw recv/send halves are ready to be
     /// bridged (TCP), served (HTTP), or otherwise driven.
-    Authenticated {
-        recv: RecvStream,
-        send: SendStream,
-    },
+    Authenticated { recv: RecvStream, send: SendStream },
     /// The peer misbehaved — wrong frame order, a bad HMAC proof, or a
     /// denied relay. The caller should drop the connection. Any `AuthErr`
     /// has already been written to the peer (best effort), so the remote
@@ -133,7 +137,10 @@ pub async fn server_handshake(
     // Server-issued nonce. Fresh per stream, never reused.
     let mut nonce = [0u8; 32];
     rand::Rng::fill(&mut rand::rngs::OsRng, &mut nonce[..]);
-    if let Err(e) = Frame::AuthNonce(AuthNonce { nonce }).write_to(&mut send).await {
+    if let Err(e) = Frame::AuthNonce(AuthNonce { nonce })
+        .write_to(&mut send)
+        .await
+    {
         tracing::warn!(service, err = %e, "failed to write AuthNonce");
         return ServerHandshake::Rejected("failed to write AuthNonce");
     }
@@ -151,8 +158,12 @@ pub async fn server_handshake(
         }
     };
 
-    if !verify_proof(ctx.shared_secret, service, &nonce, &proof) {
-        tracing::warn!(service, "bad HMAC proof");
+    if !any_secret_matches(ctx.accepted_secrets, service, &nonce, &proof) {
+        tracing::warn!(
+            service,
+            candidates = ctx.accepted_secrets.len(),
+            "bad HMAC proof"
+        );
         // Send AuthErr so the peer can distinguish bad auth from EOF.
         let _ = Frame::AuthErr(AuthErr {
             code: AUTH_ERR_BAD_PROOF,
@@ -171,6 +182,27 @@ pub async fn server_handshake(
     debug!(service, "auth ok");
 
     ServerHandshake::Authenticated { recv, send }
+}
+
+/// Whether `proof` matches any accepted secret, in constant time.
+///
+/// Every candidate is evaluated (no early return) and the results are OR-ed,
+/// so the number of secrets, and *which* secret matched, cannot be inferred
+/// from timing.
+pub fn any_secret_matches(
+    secrets: &[Vec<u8>],
+    service: &str,
+    nonce: &[u8; 32],
+    proof: &[u8; 32],
+) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    let mut ok = subtle::Choice::from(0u8);
+    for secret in secrets {
+        ok |= compute_proof(secret, service, nonce).ct_eq(proof);
+    }
+    bool::from(ok)
 }
 
 /// Dial `addr`, failing after `timeout`.
@@ -199,11 +231,42 @@ mod tests {
     }
 
     #[test]
+    fn accepts_any_configured_secret_and_only_those() {
+        let nonce = [0x11u8; 32];
+        let group_a = b"group-a-data-key".to_vec();
+        let group_b = b"group-b-data-key".to_vec();
+        let accepted = vec![group_a.clone(), group_b.clone()];
+
+        for secret in [&group_a, &group_b] {
+            let proof = compute_proof(secret, "ssh", &nonce);
+            assert!(any_secret_matches(&accepted, "ssh", &nonce, &proof));
+        }
+        let outsider = compute_proof(b"not-a-member", "ssh", &nonce);
+        assert!(!any_secret_matches(&accepted, "ssh", &nonce, &outsider));
+        // Empty candidate list rejects everything, including a proof made
+        // with an empty key.
+        let empty_key = compute_proof(b"", "ssh", &nonce);
+        assert!(!any_secret_matches(&[], "ssh", &nonce, &empty_key));
+        assert!(!any_secret_matches(&[], "ssh", &nonce, &[0u8; 32]));
+        // Proofs stay service-bound even with several accepted keys.
+        let wrong_service = compute_proof(&group_a, "web", &nonce);
+        assert!(!any_secret_matches(
+            &accepted,
+            "ssh",
+            &nonce,
+            &wrong_service
+        ));
+    }
+
+    #[test]
     fn relay_requires_the_configured_server_and_a_public_service() {
         let server = id();
         let other = id();
         assert!(relay_allowed(true, server, server));
-        assert!(!relay_allowed(true, other, server), "wrong peer must be denied");
+        assert!(
+            !relay_allowed(true, other, server),
+            "wrong peer must be denied"
+        );
         assert!(
             !relay_allowed(false, server, server),
             "group-only services must never accept a relayed peer"

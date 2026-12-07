@@ -11,10 +11,10 @@ mod common;
 
 // Re-include the server's private modules so we can construct
 // `ControlHandler` and `ServerState` from the test binary.
-#[path = "../src/registry.rs"]
-mod registry;
 #[path = "../src/control.rs"]
 mod control;
+#[path = "../src/registry.rs"]
+mod registry;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +42,10 @@ fn make_state() -> Arc<ServerState> {
     ServerState::new(
         &[GroupConfig {
             name: TEST_GROUP_NAME.into(),
-            group_token: TEST_GROUP_TOKEN.into(),
+            password: None,
+            group_token: Some(TEST_GROUP_TOKEN.into()),
         }],
+        &meshly_core_common::config::GroupsPolicyConfig::default(),
         &[],
     )
 }
@@ -136,13 +138,17 @@ async fn server_handles_hello_then_register() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut send)
     .await
     .expect("write hello");
     let resp = read_frame(&mut recv).await;
     match resp {
-        Frame::HelloOk(HelloOk { session_id }) => {
+        Frame::HelloOk(HelloOk {
+            session_id,
+            capabilities: _,
+        }) => {
             assert_ne!(session_id, 0, "session_id should be non-zero");
         }
         other => panic!("expected HelloOk, got {other:?}"),
@@ -153,6 +159,8 @@ async fn server_handles_hello_then_register() {
     let (mut s, mut r) = conn.open_bi().await.expect("open bi for register");
     Frame::Register(Register {
         service: "ssh".into(),
+        kind: None,
+        requires_service_secret: false,
     })
     .write_to(&mut s)
     .await
@@ -205,6 +213,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
     Frame::Hello(Hello {
         group_token: "wrong-token".into(),
         client_info: "test/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut send)
     .await
@@ -231,8 +240,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
             assert!(
                 matches!(
                     e.kind(),
-                    tokio::io::ErrorKind::NotConnected
-                        | tokio::io::ErrorKind::UnexpectedEof
+                    tokio::io::ErrorKind::NotConnected | tokio::io::ErrorKind::UnexpectedEof
                 ),
                 "unexpected io error: {e:?}"
             );
@@ -273,6 +281,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "provider/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut ps)
     .await
@@ -290,7 +299,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
     state
         .group(TEST_GROUP_NAME)
         .unwrap()
-        .register_service("web", provider_id)
+        .register_service("web", provider_id, None, false)
         .expect("register service web");
 
     // Consumer endpoint: subscribes to "web".
@@ -301,10 +310,14 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
         .connect(server_addr, b"meshly-core/control")
         .await
         .expect("consumer connects");
-    let (mut cs, mut cr) = consumer_conn.open_bi().await.expect("consumer open bi hello");
+    let (mut cs, mut cr) = consumer_conn
+        .open_bi()
+        .await
+        .expect("consumer open bi hello");
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "consumer/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut cs)
     .await
@@ -372,6 +385,7 @@ async fn server_returns_subscribe_err_when_service_unknown() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut s)
     .await
@@ -448,6 +462,7 @@ async fn open_control(
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut s)
     .await
@@ -479,6 +494,8 @@ async fn publish_registers_a_public_endpoint() {
         &conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -535,6 +552,8 @@ async fn publish_rejects_uuid_already_taken_by_another_service() {
             &conn,
             Frame::Register(Register {
                 service: service.into(),
+                kind: None,
+                requires_service_secret: false,
             }),
         )
         .await;
@@ -585,6 +604,8 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
         &owner_conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -601,6 +622,7 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.2".into(),
+        node_label: None,
     })
     .write_to(&mut s)
     .await
@@ -652,6 +674,8 @@ async fn publish_rejects_a_non_canonical_uuid() {
         &conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -691,6 +715,8 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
         &conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -734,6 +760,7 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.2".into(),
+        node_label: None,
     })
     .write_to(&mut s)
     .await
@@ -792,6 +819,7 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
     Frame::Hello(Hello {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
+        node_label: None,
     })
     .write_to(&mut s)
     .await
@@ -803,6 +831,8 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
         &conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -839,6 +869,8 @@ async fn dropping_a_session_garbage_collects_its_public_endpoint() {
         &conn,
         Frame::Register(Register {
             service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
         }),
     )
     .await;
@@ -876,6 +908,8 @@ async fn register_rejects_a_name_that_would_break_the_alpn_scheme() {
             &conn,
             Frame::Register(Register {
                 service: bad.into(),
+                kind: None,
+                requires_service_secret: false,
             }),
         )
         .await;
@@ -907,22 +941,24 @@ async fn server_reaps_expired_session_on_heartbeat_timeout() {
 
     // Synthetic provider id (no Iroh endpoint needed for this test;
     // we only care about the registry's session bookkeeping).
-    let fake_provider: EndpointId =
-        iroh::SecretKey::generate().public();
+    let fake_provider: EndpointId = iroh::SecretKey::generate().public();
 
     // Insert a session + service record as if the provider had
     // registered earlier, but with an OLD last_heartbeat (older than
     // the production `heartbeat.timeout_secs`) so the sweeper can
     // classify it as expired deterministically. `Instant` is not
     // mockable by tokio's paused clock, so we set the value directly.
-    group.touch_session(fake_provider);
+    group.touch_session(fake_provider, "test".to_string());
     {
         let old = Instant::now() - Duration::from_secs(120);
-        let mut entry = group.sessions.get_mut(&fake_provider).expect("session present");
+        let mut entry = group
+            .sessions
+            .get_mut(&fake_provider)
+            .expect("session present");
         entry.last_heartbeat = old;
     }
     group
-        .register_service("ssh", fake_provider)
+        .register_service("ssh", fake_provider, None, false)
         .expect("register service");
     assert_eq!(state.session_count(), 1);
     assert!(state.lookup_service(TEST_GROUP_NAME, "ssh").is_some());

@@ -33,7 +33,8 @@ pub struct StaticSpec {
     pub name: String,
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
-    pub shared_secret: Vec<u8>,
+    /// Secrets a peer may prove; see [`crate::handshake::ServeContext`].
+    pub accepted_secrets: Vec<Vec<u8>>,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.
     pub server_node_id: iroh::EndpointId,
@@ -73,7 +74,7 @@ impl StaticHandler {
         let (send, recv) = conn.accept_bi().await?;
         let ctx = ServeContext {
             service: &self.spec.name,
-            shared_secret: &self.spec.shared_secret,
+            accepted_secrets: &self.spec.accepted_secrets,
             server_node_id: self.spec.server_node_id,
             public: self.spec.public,
         };
@@ -680,7 +681,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -735,7 +736,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -784,7 +785,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -827,7 +828,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -873,7 +874,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -918,7 +919,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };
@@ -1046,7 +1047,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            shared_secret: b"unused".to_vec(),
+            accepted_secrets: vec![b"unused".to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         };

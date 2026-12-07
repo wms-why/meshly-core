@@ -63,8 +63,8 @@ pub struct SshSpec {
     pub name: String,
     /// Local `sshd` to bridge to.
     pub local_addr: SocketAddr,
-    /// Shared secret consumers must present.
-    pub shared_secret: Vec<u8>,
+    /// Secrets a peer may prove; see [`crate::handshake::ServeContext`].
+    pub accepted_secrets: Vec<Vec<u8>>,
     /// Optional login hint, for display only.
     pub user: Option<String>,
     /// NodeID of the server this client is configured with.
@@ -114,7 +114,7 @@ impl SshHandler {
         let (send, recv) = conn.accept_bi().await?;
         let ctx = ServeContext {
             service,
-            shared_secret: &self.spec.shared_secret,
+            accepted_secrets: &self.spec.accepted_secrets,
             server_node_id: self.spec.server_node_id,
             // v1 has no public SSH: `AuthRelay` is always denied here.
             public: false,
@@ -167,13 +167,16 @@ mod tests {
         let spec = SshSpec {
             name: "home".into(),
             local_addr: addr("127.0.0.1:22"),
-            shared_secret: b"s".to_vec(),
+            accepted_secrets: vec![b"s".to_vec()],
             user: Some("root".into()),
             server_node_id: iroh::SecretKey::generate().public(),
         };
         assert_eq!(spec.local_addr.port(), 22, "precondition: backend is on 22");
         let hint = render_connect_hint(spec.user.as_deref(), addr("127.0.0.1:49213"));
         assert!(hint.contains("49213"), "hint: {hint}");
-        assert!(!hint.contains("-p 22"), "hint leaked the backend port: {hint}");
+        assert!(
+            !hint.contains("-p 22"),
+            "hint leaked the backend port: {hint}"
+        );
     }
 }

@@ -13,10 +13,14 @@ identity_path = "./keys/consumer.key"
 [common.logging]
 level = "info"
 
+# With `[[join]]` instead of `group_token`, `group = "..."` selects which
+# joined group resolves this provider (required when joining more than one),
+# and `shared_secret` may be omitted to use that group's `data_key`.
 [[consume]]
 name          = "lan-db"
 local_bind    = "127.0.0.1:3307"
 shared_secret = "db-secret-from-remote-host"
+# group       = "home"
 
 [reconnect]
 initial_backoff_ms = 50
