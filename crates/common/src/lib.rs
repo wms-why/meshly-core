@@ -9,6 +9,7 @@ pub mod config;
 pub mod endpoint;
 pub mod group;
 pub mod identity;
+pub mod license;
 pub mod net;
 pub mod policy;
 pub mod protocol;
@@ -28,6 +29,12 @@ pub use group::{
     validate_group_password,
 };
 pub use identity::{IdentityPaths, canonical_node_id, load_or_generate, load_or_generate_at};
+pub use license::{
+    CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEY,
+    LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState,
+    ServerMode, default_license_path, default_sig_path, install_license, license_ceiling,
+    license_pubkey_b64, load_license_from_disk, now_secs, resolve_license_pubkey, verify_license,
+};
 pub use net::{CidrError, IpCidr, parse_ip_cidrs};
 pub use policy::{
     Capability, CapabilitySet, Decision, DenyReason, POLICY_SCHEMA_VERSION, Policy, PolicyError,
