@@ -72,6 +72,13 @@ pub struct RootConfig {
     /// config is rejected by `validate_client`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
+    /// Server-only: offline licence file location (`[license]`).
+    ///
+    /// Absent means "look in the default location"
+    /// ([`crate::license::default_license_path`]). There is deliberately **no
+    /// `mode` key**: the server mode comes only from a verified licence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<LicenseConfig>,
 
     // ---- client-only fields ----
     /// Client-only: server's Iroh NodeID (hex).
@@ -124,6 +131,7 @@ impl std::fmt::Debug for RootConfig {
             .field("http", &self.http)
             .field("publish", &self.publish)
             .field("policy", &self.policy)
+            .field("license", &self.license)
             .field("server_node_id", &self.server_node_id)
             .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
             .field("join", &self.join)
@@ -280,6 +288,21 @@ pub struct PolicyConfig {
     pub quotas: QuotaConfig,
     #[serde(default)]
     pub publish: PublishPolicySection,
+}
+
+/// Server-side: `[license]`.
+///
+/// Only the file location is configurable. `mode`, capabilities and quotas are
+/// strictly what the signed payload says — a TOML `mode` key is rejected by
+/// `deny_unknown_fields` on purpose.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LicenseConfig {
+    /// Path to the licence JSON payload. Defaults to
+    /// `<config_dir>/meshly-core/license.json`; the signature is
+    /// `<path>.minisig`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 /// Server-side: `[policy.quotas]`.
@@ -953,8 +976,10 @@ impl RootConfig {
         // Detect role: server if any `[[group]]` or `[groups]` is defined,
         // else client. A `[groups]`-only server (allow_adhoc, no static
         // groups) is legal and must not be mistaken for a client.
-        let has_server_fields =
-            !self.groups.is_empty() || self.groups_policy.is_some() || self.policy.is_some();
+        let has_server_fields = !self.groups.is_empty()
+            || self.groups_policy.is_some()
+            || self.policy.is_some()
+            || self.license.is_some();
         let has_client_fields = self.server_node_id.is_some()
             || self.group_token.is_some()
             || !self.join.is_empty()
@@ -966,15 +991,15 @@ impl RootConfig {
 
         if has_server_fields && has_client_fields {
             return Err(v(
-                "config mixes server ([[group]] / [groups] / [policy]) and client \
+                "config mixes server ([[group]] / [groups] / [policy] / [license]) and client \
                  ([[expose]] / [[consume]] / [[join]]) fields"
                     .into(),
             ));
         }
         if !has_server_fields && !has_client_fields {
             return Err(v(
-                "config defines no [[group]], [groups], [[join]], [[expose]], or [[consume]] \
-                 sections"
+                "config defines no [[group]], [groups], [policy], [license], [[join]], \
+                 [[expose]], or [[consume]] sections"
                     .into(),
             ));
         }
@@ -1227,6 +1252,13 @@ impl RootConfig {
                     .into(),
             ));
         }
+        if self.license.is_some() {
+            return Err(v(
+                "[license] is server-only and must not appear in client configs; \
+                 only a server has an offline licence"
+                    .into(),
+            ));
+        }
         if !self.publish.is_empty() {
             return Err(v(
                 "[[publish]] is server-only and must not appear in client configs; \
@@ -1429,7 +1461,10 @@ impl RootConfig {
     /// `[groups]` policy section. A server may legitimately have zero static
     /// groups when `[groups].allow_adhoc = true`.
     pub fn is_server(&self) -> bool {
-        !self.groups.is_empty() || self.groups_policy.is_some() || self.policy.is_some()
+        !self.groups.is_empty()
+            || self.groups_policy.is_some()
+            || self.policy.is_some()
+            || self.license.is_some()
     }
 
     /// Names of the groups this client joins, in config order.
@@ -3768,5 +3803,88 @@ capabilities = ["mesh"]
         // is at least included so a config dump is useful.
         let cfg = RootConfig::load_from_str(POLICY_SERVER).unwrap();
         assert!(format!("{cfg:?}").contains("PolicyConfig"));
+    }
+
+    // -- P3 license -------------------------------------------------------
+
+    #[test]
+    fn license_section_parses_and_defaults_to_no_path() {
+        let cfg = RootConfig::load_from_str(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[license]
+path = "/etc/meshly/license.json"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.license.as_ref().unwrap().path.as_deref(),
+            Some(std::path::Path::new("/etc/meshly/license.json"))
+        );
+
+        let cfg = RootConfig::load_from_str(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[license]
+"#,
+        )
+        .unwrap();
+        assert!(cfg.license.as_ref().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn license_mode_toggle_is_rejected() {
+        let bad = r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[license]
+mode = "managed"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        // SERDE rejects the unknown field before validation runs: the mode is
+        // only ever determined by the signed licence.
+        assert!(matches!(err, ConfigError::Parse(_)), "got {err:?}");
+        assert!(format!("{err}").contains("mode") || format!("{err}").contains("unknown"));
+    }
+
+    #[test]
+    fn license_is_server_only() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "legacy"
+
+[license]
+path = "/tmp/license.json"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("server-only") || s.contains("mixes"), "msg: {s}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn license_alone_does_not_make_a_valid_server() {
+        let bad = "[license]\npath = \"/tmp/license.json\"\n";
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("allow_adhoc"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

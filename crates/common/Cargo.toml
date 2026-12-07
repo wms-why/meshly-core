@@ -41,4 +41,6 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Licence tests generate a throwaway minisign key pair and sign payloads.
+minisign = "0.10"
 rand.workspace = true

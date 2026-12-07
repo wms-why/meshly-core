@@ -16,24 +16,60 @@
 //!   [`PolicyEngine::effective_publish_max_conns`] — clamp a locally requested
 //!   number against the policy ceiling.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
 
 use meshly_core_common::config::PublishPolicyConfig;
+use meshly_core_common::license::{
+    LicenseSnapshot, LicenseState, ServerMode, license_ceiling, licensed_only_capabilities,
+};
 use meshly_core_common::parse_endpoint_id;
 use meshly_core_common::policy::{
-    Capability, CapabilitySet, Decision, DenyReason, Policy, clamp_u64,
+    Capability, CapabilitySet, Decision, DenyReason, Policy, PolicySource, QuotaTable, clamp_u64,
 };
 use meshly_core_common::protocol::{
     AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED, AUTH_ERR_QUOTA_EXCEEDED,
     CONTROL_ERR_AUTH_REQUIRED, CONTROL_ERR_CAPABILITY_DENIED, CONTROL_ERR_QUOTA_EXCEEDED,
 };
 
+/// Source of the wall clock, injectable so expiry tests stay deterministic.
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 /// Read-mostly policy holder.
-#[derive(Debug)]
+///
+/// It keeps the **base** policy (local TOML today, remote bundle in P4), the
+/// **licence**, and whether the operator expressed an explicit capability set,
+/// and derives the effective policy from all three on every read.
+///
+/// Expiry is enforced **at read time**: [`PolicyEngine::license_state`]
+/// re-classifies a payload-bearing licence against [`PolicyEngine::clock`], so
+/// an expired licence stops granting capabilities immediately, not up to a
+/// monitor interval later. `refresh_license_at` exists only to keep the stored
+/// state fresh for monitor logging.
 pub struct PolicyEngine {
-    policy: RwLock<Policy>,
+    base: RwLock<Policy>,
+    license: RwLock<LicenseState>,
+    /// `true` when the base capability set is an explicit operator/P4 choice,
+    /// including an explicit set equal to the Free defaults (which must then
+    /// **not** be elevated by a licence).
+    explicit_capabilities: AtomicBool,
+    clock: ClockFn,
+}
+
+impl std::fmt::Debug for PolicyEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyEngine")
+            .field("base", &self.base())
+            .field("license", &self.license_state())
+            .field(
+                "explicit_capabilities",
+                &self.explicit_capabilities.load(Ordering::Relaxed),
+            )
+            .field("clock", &"<fn>")
+            .finish()
+    }
 }
 
 /// The identity a decision is evaluated for.
@@ -79,35 +115,160 @@ impl UsageCheck {
 }
 
 impl PolicyEngine {
-    /// Build an engine around an already-resolved policy document.
+    /// Build an engine around an already-resolved base policy and no licence.
     pub fn from_local(policy: Policy) -> Arc<Self> {
-        Arc::new(Self {
-            policy: RwLock::new(policy),
-        })
+        Self::new(policy, LicenseState::None)
     }
 
-    /// Build an engine with the Free standalone policy.
+    /// Build an engine with the Free standalone policy and no licence.
     #[allow(dead_code)] // tests and embedders; the server builds from config
     pub fn default_free() -> Arc<Self> {
         Self::from_local(Policy::default_free())
     }
 
-    /// The policy currently in force (for `--status` and session snapshots).
-    pub fn current(&self) -> Policy {
-        match self.policy.read() {
+    /// Build an engine from a base policy plus an already-verified licence.
+    ///
+    /// Explicitness is inferred for compatibility with call sites that build a
+    /// narrowed document by hand: a base capability set that differs from
+    /// [`CapabilitySet::free_defaults`] is treated as explicit narrowing. The
+    /// server passes the real flag with
+    /// [`PolicyEngine::new_with_explicit_caps`], because an operator may
+    /// explicitly configure exactly the Free set.
+    pub fn new(base_policy: Policy, license: LicenseState) -> Arc<Self> {
+        let explicit = base_policy.capabilities != CapabilitySet::free_defaults();
+        Self::build(base_policy, license, explicit, default_clock())
+    }
+
+    /// Build an engine with an explicit capability choice.
+    ///
+    /// `explicit = true` means "the base capability set is the operator's
+    /// answer, even if it equals the Free defaults": a licence may then only
+    /// intersect it, never widen it.
+    pub fn new_with_explicit_caps(
+        base_policy: Policy,
+        license: LicenseState,
+        explicit: bool,
+    ) -> Arc<Self> {
+        Self::build(base_policy, license, explicit, default_clock())
+    }
+
+    /// Build an engine with an injected clock (deterministic expiry tests).
+    ///
+    /// Explicitness is inferred as in [`PolicyEngine::new`].
+    #[allow(dead_code)] // tests only; production uses the wall clock
+    pub fn with_clock(base_policy: Policy, license: LicenseState, clock: ClockFn) -> Arc<Self> {
+        let explicit = base_policy.capabilities != CapabilitySet::free_defaults();
+        Self::build(base_policy, license, explicit, clock)
+    }
+
+    fn build(
+        base_policy: Policy,
+        license: LicenseState,
+        explicit: bool,
+        clock: ClockFn,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            base: RwLock::new(base_policy),
+            license: RwLock::new(license),
+            explicit_capabilities: AtomicBool::new(explicit),
+            clock,
+        })
+    }
+
+    /// The base policy, before the licence is applied.
+    pub fn base(&self) -> Policy {
+        match self.base.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    /// Replace the policy document. P3 (licence) and P4 (remote bundle) use
-    /// this; P2 does not.
-    #[allow(dead_code)] // called by the P3/P4 policy sources
+    /// The licence state in force **now**.
+    ///
+    /// A payload-bearing state is re-classified against the engine clock on
+    /// every read, so expiry needs no monitor tick: the first read after
+    /// `expires_at` already reports `Expired` and grants nothing.
+    /// [`LicenseState::None`] and [`LicenseState::Invalid`] carry no payload and
+    /// are returned as stored.
+    pub fn license_state(&self) -> LicenseState {
+        self.stored_license_state().reclassify_at((self.clock)())
+    }
+
+    fn stored_license_state(&self) -> LicenseState {
+        match self.license.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The policy currently in force: base ⊓ licence.
+    pub fn current(&self) -> Policy {
+        effective_policy(
+            &self.base(),
+            &self.license_state(),
+            self.explicit_capabilities.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The server mode determined by the active licence.
+    ///
+    /// `Managed` requires both an active licence and `mode = "managed"` in its
+    /// signed payload. Everything else (none, expired, invalid, standalone) is
+    /// [`ServerMode::Standalone`].
+    pub fn effective_mode(&self) -> ServerMode {
+        let license = self.license_state();
+        match license.payload() {
+            Some(payload) if license.is_active() && payload.mode == ServerMode::Managed => {
+                ServerMode::Managed
+            }
+            _ => ServerMode::Standalone,
+        }
+    }
+
+    /// Structured licence view for `--status` / `license status`.
+    pub fn license_snapshot(&self) -> LicenseSnapshot {
+        self.license_state().snapshot()
+    }
+
+    /// Replace the licence state (startup, `license install`, P4 updates).
+    #[allow(dead_code)] // exercised by tests today; P4 swaps it at runtime
+    pub fn set_license(&self, license: LicenseState) {
+        match self.license.write() {
+            Ok(mut guard) => *guard = license,
+            Err(poisoned) => *poisoned.into_inner() = license,
+        }
+    }
+
+    /// Re-evaluate the loaded licence at `now_secs`.
+    ///
+    /// Returns `true` when the classification changed (`valid` →
+    /// `expiring_soon`, `expiring_soon` → `expired`, ...), which is what the
+    /// server's monitor uses to log the downgrade exactly once. The state is
+    /// refreshed either way so `days_remaining` keeps counting down.
+    pub fn refresh_license_at(&self, now_secs: i64) -> bool {
+        let mut guard = match self.license.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let previous = guard.state_name();
+        let next = guard.reclassify_at(now_secs);
+        let changed = previous != next.state_name();
+        *guard = next;
+        changed
+    }
+
+    /// Replace the **base** policy (P4 remote bundle). The licence is
+    /// untouched, and the effective policy is recomputed from both.
+    ///
+    /// A remote bundle is authoritative, so its capability set becomes
+    /// explicit: the licence can intersect it but never widen it.
+    #[allow(dead_code)] // used by tests now, by the P4 policy source later
     pub fn replace(&self, policy: Policy) {
-        match self.policy.write() {
+        match self.base.write() {
             Ok(mut guard) => *guard = policy,
             Err(poisoned) => *poisoned.into_inner() = policy,
         }
+        self.explicit_capabilities.store(true, Ordering::Relaxed);
     }
 
     /// The capability snapshot a new session should carry.
@@ -131,6 +292,16 @@ impl PolicyEngine {
     /// 4. `Publish` additionally checks `publish_max_endpoints` when the
     ///    caller measured it.
     pub fn decide(&self, ctx: &SessionCtx, cap: Capability, usage: &UsageCheck) -> Decision {
+        // Licensed-only capabilities are gated by the licence ceiling *before*
+        // the local policy: no local document (and no expired licence) can
+        // conjure them, and the distinct reason lets a UI say "upgrade" rather
+        // than "not allowed".
+        if licensed_only_capabilities().contains(&cap)
+            && !license_ceiling(&self.license_state()).contains(cap)
+        {
+            return Decision::Deny(DenyReason::NotLicensed);
+        }
+
         let policy = self.current();
 
         if let (Some(count), Some(limit)) = (usage.active_sessions, policy.quotas.max_sessions)
@@ -249,10 +420,101 @@ pub fn deny_reason_to_auth_code(reason: DenyReason) -> u8 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Effective policy = base ⊓ licence
+// ---------------------------------------------------------------------------
+
+/// The clock a production engine uses.
+fn default_clock() -> ClockFn {
+    Arc::new(meshly_core_common::license::now_secs)
+}
+
+fn effective_capabilities(
+    base: &Policy,
+    license: &LicenseState,
+    explicit_capabilities: bool,
+) -> CapabilitySet {
+    let ceiling = license_ceiling(license);
+    let mut caps = if explicit_capabilities {
+        // Explicit choice, even when it equals the Free defaults: the
+        // intersection, so neither side alone can grant a capability
+        // (`AdminRemote` also needs managed mode, which the ceiling already
+        // enforces).
+        base.capabilities.intersection(&ceiling)
+    } else {
+        // No operator opinion: a valid licence elevates without duplicating
+        // capability names in TOML.
+        ceiling
+    };
+    // `Mesh` is the data plane and is never disableable.
+    caps.insert(Capability::Mesh);
+    caps
+}
+
+fn effective_quotas(base: &Policy, license: &LicenseState) -> QuotaTable {
+    if let Some(payload) = license.payload().filter(|_| license.is_active()) {
+        let license_audit = if payload.quotas.audit_retention_days == 0 {
+            30
+        } else {
+            payload.quotas.audit_retention_days
+        };
+        let ceiling = QuotaTable {
+            max_sessions: payload.quotas.max_sessions,
+            publish_max_endpoints: payload.quotas.publish_max_endpoints,
+            publish_max_conns: payload.quotas.publish_max_conns,
+            relay_bytes_per_sec: payload.quotas.relay_bytes_per_sec,
+            audit_retention_days: license_audit,
+        };
+        let mut quotas = base.quotas.clamp_to(&ceiling);
+        // `0` means "unset" for audit retention, so a local `0` is replaced by
+        // the licence value rather than clamping the licence away.
+        quotas.audit_retention_days = if base.quotas.audit_retention_days == 0 {
+            license_audit
+        } else {
+            base.quotas.audit_retention_days.min(license_audit)
+        };
+        quotas
+    } else {
+        // No active licence: the Free ceiling, clamped with the local policy
+        // so an operator can always be stricter than Free.
+        base.quotas.clamp_to(&QuotaTable::free_ceiling())
+    }
+}
+
+fn effective_policy(base: &Policy, license: &LicenseState, explicit_capabilities: bool) -> Policy {
+    let capabilities = effective_capabilities(base, license, explicit_capabilities);
+    let quotas = effective_quotas(base, license);
+    let elevated = capabilities != base.capabilities || quotas != base.quotas;
+    let source = if base.source == PolicySource::Remote {
+        PolicySource::Remote
+    } else if license.is_active() && elevated {
+        PolicySource::License
+    } else {
+        base.source
+    };
+    Policy {
+        schema_version: base.schema_version,
+        rev: base.rev,
+        source,
+        capabilities,
+        quotas,
+        publish_admission: base.publish_admission,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     use meshly_core_common::policy::{PolicySource, PublishAdmission};
+
+    /// A clock the test moves by hand; the engine reads it on every access.
+    fn clock_at(start: i64) -> (Arc<AtomicI64>, ClockFn) {
+        let now = Arc::new(AtomicI64::new(start));
+        let reader = now.clone();
+        (now, Arc::new(move || reader.load(Ordering::SeqCst)))
+    }
 
     fn id() -> EndpointId {
         iroh::SecretKey::generate().public()
@@ -291,7 +553,7 @@ mod tests {
         ] {
             assert_eq!(
                 engine.decide(&ctx, cap, &UsageCheck::none()),
-                Decision::Deny(DenyReason::PolicyDenied),
+                Decision::Deny(DenyReason::NotLicensed),
                 "{cap}"
             );
         }
@@ -319,17 +581,17 @@ mod tests {
     #[test]
     fn capability_present_in_policy_but_not_in_session_snapshot_is_denied() {
         let engine = PolicyEngine::from_local(policy_with(|p| {
-            p.capabilities.insert(Capability::Metrics);
+            p.capabilities.insert(Capability::Relay);
         }));
         // A stale session snapshot that predates the policy update.
-        let ctx = ctx_with(CapabilitySet::free_defaults());
+        let ctx = ctx_with([Capability::Mesh].into_iter().collect());
         assert_eq!(
-            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            engine.decide(&ctx, Capability::Publish, &UsageCheck::none()),
             Decision::Deny(DenyReason::PolicyDenied)
         );
         let fresh = ctx_with(engine.session_caps());
         assert_eq!(
-            engine.decide(&fresh, Capability::Metrics, &UsageCheck::none()),
+            engine.decide(&fresh, Capability::Publish, &UsageCheck::none()),
             Decision::Allow
         );
     }
@@ -515,16 +777,356 @@ mod tests {
     }
 
     #[test]
-    fn replace_swaps_the_document() {
+    fn replace_swaps_the_base_document() {
         let engine = PolicyEngine::default_free();
-        assert!(!engine.current().capabilities.contains(Capability::Metrics));
+        assert!(engine.current().capabilities.contains(Capability::Publish));
         engine.replace(policy_with(|p| {
-            p.source = PolicySource::License;
+            p.source = PolicySource::Remote;
             p.rev = 3;
-            p.capabilities.insert(Capability::Metrics);
+            p.capabilities.remove(Capability::Publish);
         }));
         let current = engine.current();
         assert_eq!(current.rev, 3);
+        assert_eq!(current.source, PolicySource::Remote);
+        assert!(!current.capabilities.contains(Capability::Publish));
+    }
+
+    // -- P3 licence -------------------------------------------------------
+
+    fn license_payload(
+        mode: ServerMode,
+        capabilities: CapabilitySet,
+        quotas: QuotaTable,
+    ) -> meshly_core_common::license::LicensePayload {
+        meshly_core_common::license::LicensePayload {
+            schema_version: meshly_core_common::license::LICENSE_SCHEMA_VERSION,
+            license_id: "lic-test".into(),
+            subject: "acme".into(),
+            plan: "pro".into(),
+            mode,
+            capabilities,
+            quotas,
+            issued_at: meshly_core_common::license::now_secs() - 60,
+            expires_at: meshly_core_common::license::now_secs() + 365 * 86_400,
+            node_ids: Vec::new(),
+        }
+    }
+
+    fn valid_license(
+        mode: ServerMode,
+        capabilities: CapabilitySet,
+        quotas: QuotaTable,
+    ) -> LicenseState {
+        let payload = license_payload(mode, capabilities, quotas);
+        let remaining_secs = payload.expires_at - meshly_core_common::license::now_secs();
+        LicenseState::Valid {
+            payload,
+            remaining_secs,
+        }
+    }
+
+    fn pro_caps() -> CapabilitySet {
+        [Capability::Metrics, Capability::AuditExport]
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn standalone_license_grants_metrics_and_audit_but_not_remote_admin() {
+        let engine = PolicyEngine::from_local(Policy::default_free());
+        assert_eq!(engine.effective_mode(), ServerMode::Standalone);
+        engine.set_license(valid_license(
+            ServerMode::Standalone,
+            pro_caps(),
+            QuotaTable::default(),
+        ));
+        assert_eq!(engine.effective_mode(), ServerMode::Standalone);
+
+        let current = engine.current();
+        assert_eq!(current.source, PolicySource::License);
         assert!(current.capabilities.contains(Capability::Metrics));
+        assert!(current.capabilities.contains(Capability::AuditExport));
+        assert!(!current.capabilities.contains(Capability::AdminRemote));
+        // A licence with an unset audit retention gets the documented default.
+        assert_eq!(current.quotas.audit_retention_days, 30);
+
+        let ctx = ctx_with(engine.session_caps());
+        for cap in [Capability::Metrics, Capability::AuditExport] {
+            assert_eq!(
+                engine.decide(&ctx, cap, &UsageCheck::none()),
+                Decision::Allow,
+                "{cap}"
+            );
+        }
+        assert_eq!(
+            engine.decide(&ctx, Capability::AdminRemote, &UsageCheck::none()),
+            Decision::Deny(DenyReason::NotLicensed)
+        );
+        let snap = engine.license_snapshot();
+        assert_eq!(snap.state, "valid");
+        assert_eq!(snap.mode, ServerMode::Standalone);
+        assert_eq!(snap.plan, "pro");
+    }
+
+    #[test]
+    fn managed_license_grants_remote_admin() {
+        let engine = PolicyEngine::from_local(Policy::default_free());
+        engine.set_license(valid_license(
+            ServerMode::Managed,
+            [Capability::Metrics, Capability::AdminRemote]
+                .into_iter()
+                .collect(),
+            QuotaTable::default(),
+        ));
+        assert_eq!(engine.effective_mode(), ServerMode::Managed);
+        let ctx = ctx_with(engine.session_caps());
+        assert_eq!(
+            engine.decide(&ctx, Capability::AdminRemote, &UsageCheck::none()),
+            Decision::Allow
+        );
+        assert_eq!(
+            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            Decision::Allow
+        );
+        assert_eq!(engine.license_snapshot().mode, ServerMode::Managed);
+    }
+
+    #[test]
+    fn license_never_locks_core_capabilities() {
+        let engine = PolicyEngine::from_local(Policy::default_free());
+        // A payload that claims nothing still leaves the data plane intact.
+        engine.set_license(valid_license(
+            ServerMode::Managed,
+            CapabilitySet::default(),
+            QuotaTable::default(),
+        ));
+        let current = engine.current();
+        for cap in [
+            Capability::Mesh,
+            Capability::Relay,
+            Capability::Publish,
+            Capability::Admin,
+        ] {
+            assert!(current.capabilities.contains(cap), "{cap}");
+        }
+        let ctx = ctx_with(engine.session_caps());
+        assert_eq!(
+            engine.decide(&ctx, Capability::Mesh, &UsageCheck::none()),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn explicit_local_narrowing_wins_over_an_active_license() {
+        let engine = PolicyEngine::from_local(policy_with(|p| {
+            p.capabilities = [Capability::Mesh, Capability::Relay].into_iter().collect();
+        }));
+        engine.set_license(valid_license(
+            ServerMode::Managed,
+            [
+                Capability::Metrics,
+                Capability::AuditExport,
+                Capability::AdminRemote,
+            ]
+            .into_iter()
+            .collect(),
+            QuotaTable::default(),
+        ));
+        let current = engine.current();
+        assert!(!current.capabilities.contains(Capability::Metrics));
+        assert!(!current.capabilities.contains(Capability::Publish));
+        assert!(current.capabilities.contains(Capability::Mesh));
+
+        // The licence *could* grant metrics, so this is the operator's "no",
+        // not an upgrade prompt.
+        let ctx = ctx_with(engine.session_caps());
+        assert_eq!(
+            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            Decision::Deny(DenyReason::PolicyDenied)
+        );
+        assert_eq!(
+            engine.decide(&ctx, Capability::Publish, &UsageCheck::none()),
+            Decision::Deny(DenyReason::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn license_quotas_clamp_local_limits_both_ways() {
+        let engine = PolicyEngine::from_local(policy_with(|p| {
+            p.quotas.max_sessions = Some(50);
+            p.quotas.publish_max_endpoints = None;
+            p.quotas.relay_bytes_per_sec = Some(10_000);
+        }));
+        let license_quotas = QuotaTable {
+            max_sessions: Some(20),
+            publish_max_endpoints: Some(5),
+            publish_max_conns: Some(4),
+            relay_bytes_per_sec: Some(1_000),
+            audit_retention_days: 7,
+        };
+        engine.set_license(valid_license(
+            ServerMode::Standalone,
+            pro_caps(),
+            license_quotas,
+        ));
+        let current = engine.current();
+        assert_eq!(current.quotas.max_sessions, Some(20));
+        assert_eq!(current.quotas.publish_max_endpoints, Some(5));
+        assert_eq!(current.quotas.publish_max_conns, Some(4));
+        // Both sides are ceilings: the stricter (here the licence) wins.
+        assert_eq!(current.quotas.relay_bytes_per_sec, Some(1_000));
+        assert_eq!(current.quotas.audit_retention_days, 7);
+        assert_eq!(engine.effective_publish_max_conns(8), 4);
+        assert_eq!(engine.effective_relay_bps(Some(50_000)), Some(1_000));
+        assert_eq!(engine.effective_relay_bps(Some(500)), Some(500));
+    }
+
+    #[test]
+    fn expiry_downgrades_effective_policy_but_keeps_the_snapshot_working() {
+        let now = 1_000_000;
+        let mut payload = license_payload(
+            ServerMode::Managed,
+            [Capability::Metrics, Capability::AdminRemote]
+                .into_iter()
+                .collect(),
+            QuotaTable {
+                max_sessions: Some(100),
+                ..QuotaTable::default()
+            },
+        );
+        payload.expires_at = now + 60;
+        let (clock, clock_fn) = clock_at(now);
+        let engine = PolicyEngine::with_clock(
+            Policy::default_free(),
+            LicenseState::Valid {
+                payload,
+                remaining_secs: 60,
+            },
+            clock_fn,
+        );
+        assert_eq!(engine.effective_mode(), ServerMode::Managed);
+        assert!(engine.current().capabilities.contains(Capability::Metrics));
+
+        // Inside the warning window: still active.
+        clock.store(now, Ordering::SeqCst);
+        assert!(engine.refresh_license_at(now));
+        assert_eq!(engine.license_snapshot().state, "expiring_soon");
+        assert_eq!(engine.effective_mode(), ServerMode::Managed);
+        assert!(engine.current().capabilities.contains(Capability::Metrics));
+
+        // Past expiry: the downgrade is reported exactly once, and every read
+        // already respects it.
+        clock.store(now + 120, Ordering::SeqCst);
+        assert!(engine.refresh_license_at(now + 120));
+        assert_eq!(engine.license_snapshot().state, "expired");
+        assert!(!engine.refresh_license_at(now + 180));
+        assert_eq!(engine.effective_mode(), ServerMode::Standalone);
+        let current = engine.current();
+        assert_eq!(current.source, PolicySource::Local);
+        assert!(!current.capabilities.contains(Capability::Metrics));
+        assert_eq!(current.quotas.max_sessions, None);
+        let ctx = ctx_with([Capability::Mesh].into_iter().collect());
+        assert_eq!(
+            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            Decision::Deny(DenyReason::NotLicensed)
+        );
+        assert_eq!(
+            engine.decide(&ctx, Capability::Mesh, &UsageCheck::none()),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn expiry_takes_effect_immediately_without_a_monitor_tick() {
+        let now = 2_000_000;
+        let mut payload = license_payload(
+            ServerMode::Managed,
+            [Capability::Metrics, Capability::AdminRemote]
+                .into_iter()
+                .collect(),
+            QuotaTable::default(),
+        );
+        payload.expires_at = now + 10;
+        let (clock, clock_fn) = clock_at(now);
+        let engine = PolicyEngine::with_clock(
+            Policy::default_free(),
+            LicenseState::Valid {
+                payload,
+                remaining_secs: 10,
+            },
+            clock_fn,
+        );
+        let ctx = ctx_with(engine.session_caps());
+        assert_eq!(engine.effective_mode(), ServerMode::Managed);
+        assert_eq!(
+            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            Decision::Allow
+        );
+
+        // The clock moves past expiry. No `refresh_license_at`, no monitor:
+        // the very next read must already be downgraded.
+        clock.store(now + 11, Ordering::SeqCst);
+        assert_eq!(engine.effective_mode(), ServerMode::Standalone);
+        assert_eq!(engine.license_snapshot().state, "expired");
+        assert!(engine.license_snapshot().days_remaining.is_none());
+        assert_eq!(
+            engine.decide(&ctx, Capability::Metrics, &UsageCheck::none()),
+            Decision::Deny(DenyReason::NotLicensed)
+        );
+        assert_eq!(
+            engine.decide(&ctx, Capability::AdminRemote, &UsageCheck::none()),
+            Decision::Deny(DenyReason::NotLicensed)
+        );
+        // Core capabilities are unaffected, and the stale session snapshot
+        // still holds them.
+        assert_eq!(
+            engine.decide(&ctx, Capability::Mesh, &UsageCheck::none()),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn explicit_free_capability_set_is_not_elevated_by_a_license() {
+        // The operator explicitly configured exactly the Free set to keep
+        // metrics/audit-export off *despite* holding a Pro licence.
+        let engine = PolicyEngine::new_with_explicit_caps(
+            Policy::default_free(),
+            valid_license(
+                ServerMode::Standalone,
+                [Capability::Metrics, Capability::AuditExport]
+                    .into_iter()
+                    .collect(),
+                QuotaTable::default(),
+            ),
+            true,
+        );
+        let current = engine.current();
+        assert!(!current.capabilities.contains(Capability::Metrics));
+        assert!(!current.capabilities.contains(Capability::AuditExport));
+        assert!(current.capabilities.contains(Capability::Publish));
+
+        let ctx = ctx_with(engine.session_caps());
+        for cap in [Capability::Metrics, Capability::AuditExport] {
+            assert_eq!(
+                engine.decide(&ctx, cap, &UsageCheck::none()),
+                Decision::Deny(DenyReason::PolicyDenied),
+                "{cap}"
+            );
+        }
+        // The same document without the explicit flag unlocks them.
+        let implicit = PolicyEngine::new(
+            Policy::default_free(),
+            valid_license(
+                ServerMode::Standalone,
+                [Capability::Metrics].into_iter().collect(),
+                QuotaTable::default(),
+            ),
+        );
+        assert!(
+            implicit
+                .current()
+                .capabilities
+                .contains(Capability::Metrics)
+        );
     }
 }

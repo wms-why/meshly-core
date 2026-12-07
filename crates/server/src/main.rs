@@ -1,15 +1,17 @@
 //! meshly-core-server entry point.
 
 mod audit;
+mod cli;
 mod control;
 mod http;
+mod license;
 mod policy;
 mod ratelimit;
 mod registry;
 mod relay;
 mod self_update;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -19,64 +21,9 @@ use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use cli::{Cli, Command, LicenseAction};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
-
-/// The automatic `--version` flag is disabled because `--version <TAG>` is also
-/// how `--update` selects a release; the manual flag below does both jobs.
-#[derive(Parser, Debug)]
-#[command(
-    name = "meshly-core-server",
-    about = "meshly-core server: control plane + data relay",
-    disable_version_flag = true
-)]
-struct Cli {
-    /// Path to TOML config file.
-    #[arg(short, long, default_value = "server.toml")]
-    config: PathBuf,
-
-    /// Print server status as JSON and exit.
-    #[arg(long)]
-    status: bool,
-
-    /// Print one JSON object describing the available update, then exit.
-    ///
-    /// Exits 0 when up to date, 2 when an update is available, 1 on error, so a
-    /// dashboard or a cron job can read either the JSON or the exit code.
-    #[arg(long)]
-    check_update: bool,
-
-    /// Update this binary from the published `meshly-core` release.
-    ///
-    /// The previous binary is kept as `<binary>.bak`. The running process is
-    /// never restarted.
-    #[arg(long)]
-    update: bool,
-
-    /// Release tag to check/install (with `--check-update` / `--update`).
-    ///
-    /// Without a value it prints this binary's version and exits, which is what
-    /// `meshly-core-server --version` has always done.
-    #[arg(
-        long,
-        short = 'V',
-        value_name = "TAG",
-        num_args = 0..=1,
-        default_missing_value = ""
-    )]
-    version: Option<String>,
-
-    /// Install without asking (required when stdin is not a terminal).
-    #[arg(long)]
-    yes: bool,
-
-    /// Install even when the target is not newer (downgrade / reinstall).
-    #[arg(long)]
-    force: bool,
-
-    /// Download and verify, but change nothing on disk.
-    #[arg(long)]
-    dry_run: bool,
-}
+use meshly_core_common::license::LicenseState;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -127,6 +74,14 @@ async fn real_main() -> Result<ExitCode> {
         } else {
             self_update::run_update(flags).await
         };
+    }
+
+    // Licence commands never need a valid `server.toml`, never generate an
+    // identity key, and must keep stdout pure JSON: dispatch them before the
+    // tracing subscriber (which writes to stdout) is initialized. They also
+    // exit non-zero for `expired`/`invalid` so ops scripts can branch on it.
+    if let Some(Command::License { action }) = &cli.command {
+        return run_license_command(action, &cli.config);
     }
 
     // Load config first so we can configure logging + identity in one place.
@@ -183,7 +138,27 @@ async fn real_main() -> Result<ExitCode> {
         publish_admission = ?policy_doc.publish_admission,
         "policy loaded"
     );
-    let policy = policy::PolicyEngine::from_local(policy_doc);
+    // P3 licence: loaded before the policy engine so the very first decision
+    // already sees the effective (base ⊓ licence) policy. A missing, expired
+    // or invalid licence is never fatal: the server runs Free standalone.
+    let (license_state, license_path) =
+        license::load_at_startup(cfg.license.as_ref(), secret_key.public());
+    info!(
+        path = %license_path.display(),
+        state = license_state.state_name(),
+        "license loaded"
+    );
+    let explicit_caps = cfg
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.capabilities.is_some());
+    let policy =
+        policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
+    info!(
+        mode = ?policy.effective_mode(),
+        capabilities = ?policy.current().capabilities.short_names(),
+        "effective policy resolved"
+    );
     let audit = audit::AuditLog::new();
     if groups_policy.allow_adhoc {
         info!(
@@ -286,6 +261,14 @@ async fn real_main() -> Result<ExitCode> {
 
     // Public HTTP ingress. It lives outside the QUIC Router: visitors are
     // plain TCP (optionally TLS) and the ingress dials providers itself.
+    // Licence expiry monitor: re-classify periodically so the log and
+    // `--status` follow the clock. Decisions already derive the effective
+    // policy from the licence state, so this cannot revive an expired licence.
+    tokio::spawn(license::monitor_license(
+        policy.clone(),
+        Duration::from_secs(license::LICENSE_MONITOR_INTERVAL_SECS),
+    ));
+
     let http_task = match cfg.http.clone() {
         Some(hcfg) => {
             let endpoint = endpoint.clone();
@@ -328,6 +311,87 @@ async fn real_main() -> Result<ExitCode> {
     }
     router.shutdown().await.ok();
     Ok(ExitCode::SUCCESS)
+}
+
+/// Load `server.toml` for a licence command, but never require it.
+///
+/// A default-named `server.toml` that does not exist is simply "no config":
+/// `license status --path ...` must work in a bare directory. An explicitly
+/// passed `-c` path is always loaded and its errors are fatal.
+fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::RootConfig>> {
+    let is_default = path == Path::new("server.toml");
+    if is_default && !path.exists() {
+        return Ok(None);
+    }
+    let cfg = meshly_core_common::config::RootConfig::load(path)
+        .with_context(|| format!("load config {}", path.display()))?;
+    Ok(Some(cfg))
+}
+
+fn run_license_command(action: &LicenseAction, config_path: &Path) -> Result<ExitCode> {
+    let cfg = optional_config(config_path)?;
+    let configured_path = cfg
+        .as_ref()
+        .and_then(|c| c.license.as_ref())
+        .and_then(|l| l.path.clone());
+    let identity_path = cfg.as_ref().and_then(|c| c.common.identity_path.as_deref());
+
+    // Read-only: never create/overwrite an identity key from a licence
+    // command. Without one, node-bound licences are verified structurally and
+    // the binding check runs the next time the server starts.
+    let node = license::load_existing_node_id(identity_path);
+
+    let resolve = |override_path: Option<&PathBuf>| -> Result<PathBuf> {
+        override_path
+            .cloned()
+            .or_else(|| configured_path.clone())
+            .or_else(|| meshly_core_common::default_license_path().ok())
+            .context("no license path: pass --path or set [license].path")
+    };
+
+    match action {
+        LicenseAction::Install {
+            payload,
+            signature,
+            path,
+        } => {
+            let dst = resolve(path.as_ref())?;
+            let state = license::install_from_cli(payload, signature.as_deref(), &dst, node)
+                .with_context(|| format!("install license from {}", payload.display()))?;
+            print_json(&serde_json::json!({
+                "installed": dst,
+                "license": state.snapshot(),
+            }));
+            Ok(ExitCode::SUCCESS)
+        }
+        LicenseAction::Status { path } => {
+            let dst = resolve(path.as_ref())?;
+            let state = license::load_path(&dst, node);
+            let snapshot = state.snapshot();
+            let unhealthy = matches!(
+                state,
+                LicenseState::Expired { .. } | LicenseState::Invalid { .. }
+            );
+            print_json(&serde_json::json!({
+                "path": dst,
+                "license": snapshot,
+            }));
+            Ok(if unhealthy {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+    }
+}
+
+/// Print one JSON document to stdout; stdout carries nothing else on these
+/// paths (no tracing subscriber is installed).
+fn print_json(value: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
+    );
 }
 
 fn print_status(
@@ -396,6 +460,8 @@ fn print_status(
         // migration report. `denials` is a delta-free cumulative snapshot;
         // P4 exposes the event cursor via the admin API.
         "policy": policy.current(),
+        // P3: licence state, effective mode/plan, and why (when) it lapses.
+        "license": policy.license_snapshot(),
         "denials": audit.denials_snapshot(),
         // Published endpoints whose uuid is not in `[[publish]]`. Non-empty
         // only matters once `admission = "allowlist"`, where these are the

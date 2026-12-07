@@ -331,6 +331,81 @@ the top-level `publish` key to the `[[publish]]` array-of-tables, which is why
 admission lives under `[policy.publish]`. There is deliberately no `max_groups`
 and no Free quota ceiling.
 
+## Offline license (P3)
+
+`common::license` owns the format; `server::license` is the server's plumbing.
+A licence is a **detached minisign pair**:
+
+```text
+<config_dir>/meshly-core/license.json          # exact UTF-8 JSON payload
+<config_dir>/meshly-core/license.json.minisig  # minisign -S -m license.json
+```
+
+- **Two independent keys.** Licences use `LICENSE_PUBLIC_KEY` /
+  `MESHLY_LICENSE_PUBKEY`; releases use
+  `update::MINISIGN_PUBLIC_KEY` / `MESHLY_UPDATE_PUBKEY`. Neither key may
+  authorise the other's documents. The embedded licence key is empty until an
+  offline keypair exists — that is expected.
+- **Fail closed.** Unlike `update.rs` (which warns and installs unsigned when
+  no key is set), a licence with **no** public key fails with
+  `LicenseError::NoPublicKey`. Never make a missing key mean "trust anything".
+- **Mode is not a config switch.** `ServerMode` (`standalone` | `managed`) is
+  derived only from a verified, active payload. There is deliberately no
+  `mode` key in `[license]`; `deny_unknown_fields` rejects one.
+- **Payload** (`LicensePayload`, `LICENSE_SCHEMA_VERSION = 1`): `license_id`,
+  `subject`, `plan`, `mode`, `capabilities`, `quotas`, `issued_at`/`expires_at`
+  (Unix seconds), optional `node_ids` (empty = any node; entries accept hex or
+  base32 through `parse_endpoint_id`). `issued_at` may lead `now` by at most
+  `CLOCK_SKEW_SECS` (300).
+- **States** (`LicenseState`): `None`, `Valid`, `ExpiringSoon` (within
+  `EXPIRY_WARNING_SECS` = 30 days), `Expired`, `Invalid { error }`. Nothing
+  about a bad licence stops the server: it runs Free standalone and reports
+  the reason. `days_remaining()` is the single rounding rule — **rounded up**,
+  so any positive remainder reports at least `1` day, and both the log and
+  `--status` call it.
+- **Ceiling.** The four core capabilities (`mesh`, `relay`, `publish`,
+  `admin`) are never locked; `admin-remote`, `metrics`, `audit-export` require
+  an active licence, and `admin-remote` additionally requires `managed` mode.
+  `PolicyEngine` derives `effective = base ⊓ licence` on every read
+  (`license_ceiling`, `effective_policy`). Explicitness is a real flag
+  (`PolicyEngine::new_with_explicit_caps`, set by `main` from
+  `[policy].capabilities.is_some()` and forced `true` by `replace()`), **not**
+  a guess from comparing against the Free defaults: an explicit Free set stays
+  Free under a Pro licence. Explicit narrowing denies with `PolicyDenied`,
+  while a missing/expired licence denies with `NotLicensed`.
+- **Quotas** intersect both ways: `base.quotas.clamp_to(licence ceiling)` with
+  an active licence, `base.quotas.clamp_to(free_ceiling())` without. A licence
+  with `audit_retention_days = 0` gets the 30-day default.
+- **Expiry is enforced at read time.** `PolicyEngine::license_state()`
+  re-classifies a payload-bearing licence against the engine clock on every
+  read, so the first `decide()`/`effective_mode()` after `expires_at` already
+  downgrades — no monitor lag. `refresh_license_at(now)` updates the stored
+  state and reports transitions for logging; `monitor_license` calls it hourly
+  (`LICENSE_MONITOR_INTERVAL_SECS`). Tests inject a clock with
+  `PolicyEngine::with_clock`. **Existing sessions are never dropped** — only
+  new capability grants change.
+- **Install is verify-before-write.** `install_license` verifies payload +
+  signature (and rejects an already-expired licence) before the atomic
+  `0600` write of both files; a bad input leaves the old licence intact.
+
+CLI (flags are unchanged; `license` is an optional subcommand):
+
+```text
+meshly-core-server license install <license.json> [--signature|--sig <file>] [--path|--license-path <dst>]
+meshly-core-server license status [--path|--license-path <file>]
+meshly-core-server --status          # JSON gains "license": LicenseSnapshot
+```
+
+Both subcommands print **pure JSON** on stdout (no tracing subscriber is
+installed, so `| jq` works) and exit `0` for `none`/`valid`/`expiring_soon`,
+`1` for `expired`/`invalid`. Neither requires `server.toml`: a missing default
+`server.toml` means "no config", and only an explicitly passed `-c` must load.
+They are read-only with respect to identity — `identity.key` is used for node
+binding only if it already exists, never generated. Precedence for the licence
+file is `--path` > `[license].path` > `<config_dir>/meshly-core/license.json`. `--status` and `license status` report the snapshot:
+`state`, effective `mode`/`plan`, `days_remaining`, `warning`, licensed
+`capabilities`, `node_bound`, and `error` for `Invalid`.
+
 ## Iroh 1.0 API notes
 
 - `Endpoint::builder(presets::N0).secret_key(k).bind().await?` — the

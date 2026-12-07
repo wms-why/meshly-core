@@ -128,3 +128,12 @@ listen      = "127.0.0.1:8088"
 # max_conns         = 64
 # bytes_per_sec     = 1048576
 # idle_timeout_secs = 120
+
+# Offline licence (server-only). The payload is signed with the *licence* key —
+# never the release key — and installed with:
+#   meshly-core-server license install license.json
+# Omit this table to use <config_dir>/meshly-core/license.json. There is no
+# `mode` key: the server mode comes only from the signed payload.
+#
+# [license]
+# path = "/etc/meshly/license.json"
