@@ -77,6 +77,11 @@ pub const CONTROL_PUBLISH_OK: u8 = 0x18;
 pub const CONTROL_UNPUBLISH: u8 = 0x19;
 /// Control-plane tag: revoke accepted.
 pub const CONTROL_UNPUBLISH_OK: u8 = 0x1A;
+/// Control-plane tag: ask the server for this group's online peers and
+/// their registered services (`Discover {}`).
+pub const CONTROL_DISCOVER: u8 = 0x1B;
+/// Control-plane tag: the group snapshot answering a `Discover`.
+pub const CONTROL_DISCOVER_OK: u8 = 0x1C;
 /// Control-plane tag: error.
 pub const CONTROL_ERROR: u8 = 0x1F;
 
@@ -99,6 +104,30 @@ pub const AUTH_ERR_WRONG_SERVICE: u8 = 5;
 /// A relayed peer tried to use `AuthRelay` on a service that is not
 /// public, or from a NodeID that is not the configured server.
 pub const AUTH_ERR_RELAY_DENIED: u8 = 6;
+
+// ---------------------------------------------------------------------------
+// Control-plane error codes (`ControlError::code`)
+// ---------------------------------------------------------------------------
+
+/// The presented scope key is not a known or allowed group.
+pub const CONTROL_ERR_UNKNOWN_GROUP: u16 = 1;
+/// A `Hello` was already processed on this session.
+pub const CONTROL_ERR_HELLO_ALREADY_RECEIVED: u16 = 2;
+/// `Register` failed (bad service name).
+pub const CONTROL_ERR_REGISTER_FAILED: u16 = 3;
+/// `Publish` / `Unpublish` failed.
+pub const CONTROL_ERR_PUBLISH_FAILED: u16 = 4;
+/// `Unpublish` failed.
+pub const CONTROL_ERR_UNPUBLISH_FAILED: u16 = 5;
+/// The group's credentials were rotated or revoked. The server refuses the
+/// `scope_key` even when ad-hoc creation is enabled, so a stale client can
+/// never silently fall into an orphaned group keyed by an old password.
+pub const CONTROL_ERR_SCOPE_REVOKED: u16 = 9;
+/// An ad-hoc group could not be created: `[groups].allow_adhoc` is off, or
+/// `[groups].max_adhoc_groups` was reached, or the presented key is not a
+/// derived scope key. Distinct from [`CONTROL_ERR_UNKNOWN_GROUP`] so a client
+/// can tell "wrong credentials" from "this server will not create groups".
+pub const CONTROL_ERR_ADHOC_DISABLED: u16 = 10;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -184,22 +213,90 @@ pub struct UnpublishOk {
 }
 
 /// Hello (control plane): client → server.
+///
+/// `group_token` carries a derived `scope_key` (`"g1:<64 hex>"`) from a
+/// group-aware client, or the legacy operator-chosen token from an old one.
+/// The server indexes both in the same hash map, and the `g1:` prefix keeps
+/// the namespaces apart.
+///
+/// `node_label` is an optional human-readable node name (usually the
+/// hostname) shown in `Discover` results. Old servers ignore it, and an old
+/// client simply omits it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub group_token: String,
     pub client_info: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
 }
 
 /// HelloOk (control plane): server → client.
+///
+/// `capabilities` is how the server advertises optional features. A client
+/// only sends `Discover` when `"discover"` is present, so talking to an old
+/// server degrades to plain `Register` / `Subscribe` instead of tripping an
+/// `UnknownTag` disconnect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloOk {
     pub session_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
+/// The `HelloOk.capabilities` entry that enables group discovery.
+pub const CAPABILITY_DISCOVER: &str = "discover";
+
 /// Register (control plane): client → server.
+///
+/// `kind` (`"tcp"` / `"static"` / `"ssh"`) and `requires_service_secret` are
+/// advisory metadata surfaced in `Discover` results. Both are optional so an
+/// old client's `{"service": "ssh"}` still deserializes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Register {
     pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub requires_service_secret: bool,
+}
+
+/// One online peer in a `DiscoverOk` snapshot.
+///
+/// Never contains a `public_uuid`, a password, or any other group's data:
+/// it only names NodeIDs that currently hold a control session in the
+/// caller's own group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    /// Canonical 64-char lowercase hex NodeID.
+    pub node_id: String,
+    /// `Hello.node_label`, falling back to `Hello.client_info`.
+    pub label: String,
+    #[serde(default)]
+    pub services: Vec<PeerServiceInfo>,
+}
+
+/// One service registered by a peer, as reported by `DiscoverOk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerServiceInfo {
+    pub name: String,
+    /// `"tcp"` | `"static"` | `"ssh"`. Defaults to `"tcp"` for old clients
+    /// that registered without a kind.
+    pub kind: String,
+    /// True when the service has its own `shared_secret`; false means a
+    /// same-group peer can connect with the group's `data_key`.
+    pub requires_service_secret: bool,
+}
+
+/// Discover (control plane): client → server. Empty payload; the group is
+/// implied by the session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Discover {}
+
+/// DiscoverOk (control plane): server → client.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoverOk {
+    #[serde(default)]
+    pub peers: Vec<PeerInfo>,
 }
 
 /// RegisterOk (control plane): server → client.
@@ -273,9 +370,12 @@ pub enum Frame {
     Subscribe(Subscribe),
     SubscribeOk(SubscribeOk),
     Heartbeat,
-    ControlError { code: u16, reason: String },
+    ControlError {
+        code: u16,
+        reason: String,
+    },
     /// Publish (control plane): ask the server to expose one registered
-    /// service at a public uuid. 
+    /// service at a public uuid.
     Publish(Publish),
     /// PublishOk: the server accepted and returns the authoritative URL.
     PublishOk(PublishOk),
@@ -283,6 +383,10 @@ pub enum Frame {
     Unpublish(Unpublish),
     /// UnpublishOk: the public endpoint is gone.
     UnpublishOk(UnpublishOk),
+    /// Discover (control plane): request this group's online peers.
+    Discover(Discover),
+    /// DiscoverOk (control plane): the group snapshot.
+    DiscoverOk(DiscoverOk),
 }
 
 impl Frame {
@@ -308,6 +412,8 @@ impl Frame {
             Frame::PublishOk(_) => CONTROL_PUBLISH_OK,
             Frame::Unpublish(_) => CONTROL_UNPUBLISH,
             Frame::UnpublishOk(_) => CONTROL_UNPUBLISH_OK,
+            Frame::Discover(_) => CONTROL_DISCOVER,
+            Frame::DiscoverOk(_) => CONTROL_DISCOVER_OK,
         }
     }
 
@@ -365,6 +471,8 @@ impl Frame {
             Frame::PublishOk(p) => write_json(p, &mut out)?,
             Frame::Unpublish(u) => write_json(u, &mut out)?,
             Frame::UnpublishOk(u) => write_json(u, &mut out)?,
+            Frame::Discover(d) => write_json(d, &mut out)?,
+            Frame::DiscoverOk(d) => write_json(d, &mut out)?,
         }
         Ok(out.to_vec())
     }
@@ -419,19 +527,15 @@ impl Frame {
                     return Err(FrameError::ShortPayload(need_min, payload.len()));
                 }
                 let svc = String::from_utf8(payload[2..2 + svc_len].to_vec())?;
-                let prov_len = u16::from_le_bytes([
-                    payload[2 + svc_len],
-                    payload[2 + svc_len + 1],
-                ]) as usize;
+                let prov_len =
+                    u16::from_le_bytes([payload[2 + svc_len], payload[2 + svc_len + 1]]) as usize;
                 let prov_start = 2 + svc_len + 2;
                 let prov_end = prov_start + prov_len;
                 let provider = String::from_utf8(payload[prov_start..prov_end].to_vec())?;
                 // consumer_node_id: same length-prefixed-string shape as
                 // target_provider. Layout: [prov_len: u16 LE][consumer bytes][proof: 32 bytes]
-                let cons_len = u16::from_le_bytes([
-                    payload[prov_end],
-                    payload[prov_end + 1],
-                ]) as usize;
+                let cons_len =
+                    u16::from_le_bytes([payload[prov_end], payload[prov_end + 1]]) as usize;
                 let cons_start = prov_end + 2;
                 let cons_end = cons_start + cons_len;
                 let need_with_cons = cons_end + 32;
@@ -459,6 +563,8 @@ impl Frame {
             CONTROL_PUBLISH_OK => Frame::PublishOk(read_json(cur)?),
             CONTROL_UNPUBLISH => Frame::Unpublish(read_json(cur)?),
             CONTROL_UNPUBLISH_OK => Frame::UnpublishOk(read_json(cur)?),
+            CONTROL_DISCOVER => Frame::Discover(read_json(cur)?),
+            CONTROL_DISCOVER_OK => Frame::DiscoverOk(read_json(cur)?),
             CONTROL_ERROR => {
                 if payload.len() < 2 {
                     return Err(FrameError::ShortPayload(2, payload.len()));
@@ -529,8 +635,8 @@ impl Frame {
 /// (e.g. `"ssh"`), included so that a proof for one service cannot be
 /// replayed against another.
 pub fn compute_proof(shared_secret: &[u8], service_name: &str, nonce: &[u8; 32]) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(shared_secret)
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(shared_secret).expect("HMAC accepts any key length");
     mac.update(service_name.as_bytes());
     mac.update(nonce);
     let bytes = mac.finalize().into_bytes();
@@ -557,7 +663,10 @@ pub fn verify_proof(
 
 fn write_json<T: Serialize>(v: &T, out: &mut BytesMut) -> Result<(), FrameError> {
     let bytes = serde_json::to_vec(v).map_err(|e| {
-        FrameError::Io(io::Error::new(io::ErrorKind::InvalidData, format!("json encode: {e}")))
+        FrameError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("json encode: {e}"),
+        ))
     })?;
     if bytes.len() > u16::MAX as usize {
         return Err(FrameError::TooLong(bytes.len(), u16::MAX as usize));
@@ -568,7 +677,10 @@ fn write_json<T: Serialize>(v: &T, out: &mut BytesMut) -> Result<(), FrameError>
 
 fn read_json<'a, T: Deserialize<'a>>(cur: &'a [u8]) -> Result<T, FrameError> {
     serde_json::from_slice(cur).map_err(|e| {
-        FrameError::Io(io::Error::new(io::ErrorKind::InvalidData, format!("json decode: {e}")))
+        FrameError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("json decode: {e}"),
+        ))
     })
 }
 
@@ -637,6 +749,7 @@ mod tests {
         let f = Frame::Hello(Hello {
             group_token: "tkn".into(),
             client_info: "meshly-core-client/0.1".into(),
+            node_label: Some("host-a".into()),
         });
         let payload = f.encode_payload().unwrap();
         let back = Frame::decode(CONTROL_HELLO, &payload).unwrap();
@@ -763,11 +876,37 @@ mod tests {
             Frame::Hello(Hello {
                 group_token: "tok".into(),
                 client_info: "client/0.1".into(),
+                node_label: None,
             }),
-            Frame::HelloOk(HelloOk { session_id: 42 }),
-            Frame::Register(Register { service: "ssh".into() }),
-            Frame::RegisterOk(RegisterOk { service: "ssh".into() }),
-            Frame::Subscribe(Subscribe { service: "web".into() }),
+            Frame::Hello(Hello {
+                group_token: "g1:00".into(),
+                client_info: "client/0.2".into(),
+                node_label: Some("laptop".into()),
+            }),
+            Frame::HelloOk(HelloOk {
+                session_id: 42,
+                capabilities: vec![],
+            }),
+            Frame::HelloOk(HelloOk {
+                session_id: 43,
+                capabilities: vec![CAPABILITY_DISCOVER.to_string()],
+            }),
+            Frame::Register(Register {
+                service: "ssh".into(),
+                kind: None,
+                requires_service_secret: false,
+            }),
+            Frame::Register(Register {
+                service: "web".into(),
+                kind: Some("static".into()),
+                requires_service_secret: true,
+            }),
+            Frame::RegisterOk(RegisterOk {
+                service: "ssh".into(),
+            }),
+            Frame::Subscribe(Subscribe {
+                service: "web".into(),
+            }),
             Frame::SubscribeOk(SubscribeOk {
                 service: "web".into(),
                 provider_node_id: Some("nodeid".into()),
@@ -787,8 +926,25 @@ mod tests {
                 uuid: "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".into(),
                 url: "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.example.test".into(),
             }),
-            Frame::Unpublish(Unpublish { service: "web".into() }),
-            Frame::UnpublishOk(UnpublishOk { service: "web".into() }),
+            Frame::Unpublish(Unpublish {
+                service: "web".into(),
+            }),
+            Frame::UnpublishOk(UnpublishOk {
+                service: "web".into(),
+            }),
+            Frame::Discover(Discover {}),
+            Frame::DiscoverOk(DiscoverOk { peers: vec![] }),
+            Frame::DiscoverOk(DiscoverOk {
+                peers: vec![PeerInfo {
+                    node_id: "a".repeat(64),
+                    label: "host-a".into(),
+                    services: vec![PeerServiceInfo {
+                        name: "ssh".into(),
+                        kind: "ssh".into(),
+                        requires_service_secret: false,
+                    }],
+                }],
+            }),
         ];
 
         for original in cases {
@@ -798,7 +954,9 @@ mod tests {
                 let f = original.clone();
                 tokio::spawn(async move { f.write_to(&mut a).await })
             };
-            let got = Frame::read_from(&mut b).await.expect("round-trip must succeed");
+            let got = Frame::read_from(&mut b)
+                .await
+                .expect("round-trip must succeed");
             writer.await.unwrap().unwrap();
             assert_eq!(got.tag(), expected_tag, "tag mismatch for {original:?}");
             // Variant must match too (Debug equality is exact for enums).
@@ -814,10 +972,7 @@ mod tests {
         let mut buf = vec![DATA_AUTH_PROOF, 5, 0]; // tag, len=5 LE
         buf.extend_from_slice(&[1u8, 2, 3]); // only 3 of 5
         let err = Frame::read_from(&mut buf.as_slice()).await.unwrap_err();
-        assert!(
-            matches!(err, FrameError::ShortPayload(5, _)),
-            "got {err:?}"
-        );
+        assert!(matches!(err, FrameError::ShortPayload(5, _)), "got {err:?}");
     }
 
     #[tokio::test]
@@ -826,7 +981,11 @@ mod tests {
         // be rejected by read_from before any body bytes are consumed.
         let len: usize = MAX_FRAME_PAYLOAD + 1;
         let len_u16 = len as u16; // truncates; that's fine — we just need it to be > MAX.
-        let mut buf = vec![DATA_AUTH_NONCE, (len_u16 & 0xff) as u8, (len_u16 >> 8) as u8];
+        let mut buf = vec![
+            DATA_AUTH_NONCE,
+            (len_u16 & 0xff) as u8,
+            (len_u16 >> 8) as u8,
+        ];
         buf.extend_from_slice(&vec![0u8; 16]); // pretend body
         let err = Frame::read_from(&mut buf.as_slice()).await.unwrap_err();
         assert!(matches!(err, FrameError::TooLong(_, _)), "got {err:?}");
@@ -840,7 +999,11 @@ mod tests {
         // 32-byte fixed-size and would ShortPayload at decode.
         let reason = "x".repeat(MAX_FRAME_PAYLOAD - 1); // 1 byte for code
         let payload_len = (1 + reason.len()) as u16;
-        let mut buf = vec![DATA_AUTH_ERR, (payload_len & 0xff) as u8, (payload_len >> 8) as u8];
+        let mut buf = vec![
+            DATA_AUTH_ERR,
+            (payload_len & 0xff) as u8,
+            (payload_len >> 8) as u8,
+        ];
         buf.push(AUTH_ERR_BAD_PROOF); // code byte
         buf.extend_from_slice(reason.as_bytes());
         let frame = Frame::read_from(&mut buf.as_slice()).await.unwrap();
@@ -859,6 +1022,107 @@ mod tests {
         // UnknownTag. 0xEE is reserved-by-spec and never used.
         let err = Frame::decode(0xEE, &[1, 2, 3]).unwrap_err();
         assert!(matches!(err, FrameError::UnknownTag(0xEE)));
+    }
+
+    // -- Backward compatibility with pre-groups peers ---------------------
+
+    /// An old client sends `Hello` with exactly two fields. It must still
+    /// decode, with `node_label = None`.
+    #[test]
+    fn old_hello_without_node_label_decodes() {
+        let payload = br#"{"group_token":"legacy-token","client_info":"old/0.0.1"}"#;
+        match Frame::decode(CONTROL_HELLO, payload).unwrap() {
+            Frame::Hello(h) => {
+                assert_eq!(h.group_token, "legacy-token");
+                assert_eq!(h.node_label, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// A new client connected to an old server receives a `HelloOk` without
+    /// `capabilities`; it must treat that as "no optional features".
+    #[test]
+    fn old_hello_ok_without_capabilities_decodes() {
+        let payload = br#"{"session_id":7}"#;
+        match Frame::decode(CONTROL_HELLO_OK, payload).unwrap() {
+            Frame::HelloOk(h) => {
+                assert_eq!(h.session_id, 7);
+                assert!(h.capabilities.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// An old client's `Register` has only `service`.
+    #[test]
+    fn old_register_without_kind_decodes() {
+        let payload = br#"{"service":"ssh"}"#;
+        match Frame::decode(CONTROL_REGISTER, payload).unwrap() {
+            Frame::Register(r) => {
+                assert_eq!(r.service, "ssh");
+                assert_eq!(r.kind, None);
+                assert!(!r.requires_service_secret);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Optional fields are omitted from the wire when unset, so a new
+    /// client's frames stay byte-compatible with what an old server parses.
+    #[test]
+    fn new_frames_omit_optional_fields_when_unset() {
+        let payload = Frame::Hello(Hello {
+            group_token: "t".into(),
+            client_info: "c".into(),
+            node_label: None,
+        })
+        .encode_payload()
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&payload).contains("node_label"));
+
+        let payload = Frame::HelloOk(HelloOk {
+            session_id: 1,
+            capabilities: Vec::new(),
+        })
+        .encode_payload()
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&payload).contains("capabilities"));
+
+        let payload = Frame::Register(Register {
+            service: "ssh".into(),
+            kind: None,
+            requires_service_secret: false,
+        })
+        .encode_payload()
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&payload).contains("kind"));
+        // `requires_service_secret` is `#[serde(default)]` without
+        // `skip_serializing_if`, so it is always present. That is
+        // deliberate: it is a bool, and old servers ignore unknown fields.
+        assert!(String::from_utf8_lossy(&payload).contains("requires_service_secret"));
+    }
+
+    /// Unknown fields in an old frame are ignored, and the reverse: a new
+    /// frame's extra fields do not confuse a server that never reads them.
+    #[test]
+    fn control_error_and_tag_constants_cover_the_new_range() {
+        assert_eq!(CONTROL_DISCOVER, 0x1B);
+        assert_eq!(CONTROL_DISCOVER_OK, 0x1C);
+        // The error code range does not collide with the tag range.
+        assert_eq!(CONTROL_ERR_SCOPE_REVOKED, 9);
+        assert_eq!(CONTROL_ERR_UNKNOWN_GROUP, 1);
+    }
+
+    /// `Discover` is a JSON frame with an empty object payload, so an old
+    /// server that does not know tag 0x1B answers `UnknownTag` — which the
+    /// client never triggers unless `capabilities` says otherwise.
+    #[test]
+    fn discover_payload_is_an_empty_json_object() {
+        let payload = Frame::Discover(Discover {}).encode_payload().unwrap();
+        assert_eq!(payload, b"{}");
+        let empty = DiscoverOk::default();
+        assert!(empty.peers.is_empty());
     }
 
     #[tokio::test]

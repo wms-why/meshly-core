@@ -21,13 +21,22 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use iroh::SecretKey;
+use iroh::{EndpointId, SecretKey};
+
+/// Canonical string form of a NodeID: 64 lowercase hex characters.
+///
+/// This is the one encoding every component emits (`--status`, `DiscoverOk`,
+/// `SubscribeOk`, pairing payloads). Base32 is accepted on input via
+/// [`crate::parse_endpoint_id`], but never produced.
+pub fn canonical_node_id(id: &EndpointId) -> String {
+    hex::encode(id.as_bytes())
+}
 
 /// Decode a `SecretKey` from the 32-byte on-disk representation.
 fn decode_key(bytes: &[u8]) -> Result<SecretKey> {
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("identity key must be exactly 32 bytes, got {}", bytes.len()))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("identity key must be exactly 32 bytes, got {}", bytes.len())
+    })?;
     Ok(SecretKey::from_bytes(&arr))
 }
 
@@ -130,6 +139,26 @@ fn restrict_file(_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_node_id_is_lowercase_hex() {
+        let arr = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab, 0xcd, 0xef,
+        ];
+        let id = iroh::PublicKey::from_bytes(&arr).unwrap();
+        let s = canonical_node_id(&id);
+        assert_eq!(s, hex::encode(arr));
+        assert_eq!(s.len(), 64);
+        assert!(
+            s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        // iroh 1.x `Display` already agrees with us; this is the invariant
+        // that keeps server and web from exchanging two spellings.
+        assert_eq!(s, id.to_string());
+    }
 
     #[test]
     fn roundtrip_key_at_tmp_path() {
@@ -249,10 +278,7 @@ mod tests {
 
         let meta = std::fs::metadata(&key_file).unwrap();
         let mode = meta.permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "expected mode 0o600, got {mode:o} ({mode})"
-        );
+        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o} ({mode})");
 
         std::fs::remove_dir_all(&tmp).ok();
     }

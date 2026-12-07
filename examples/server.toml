@@ -8,6 +8,24 @@ identity_path = "./keys/server.key"
 [common.logging]
 level = "info"
 
+# A group is identified by `(name, password)` or, for legacy clients, a
+# `group_token`. Just like the client side:
+#
+#   [[group]]
+#   name     = "homelab"
+#   password = "long-random-password-shared-with-clients"
+#
+# The server derives the `scope_key` at startup and never keeps the plaintext
+# password in the request path. `password` and `group_token` are mutually
+# exclusive, and a legacy token must not start with `g1:`.
+#
+# Ad-hoc groups (no pre-registration at all) are opt-in:
+#
+#   [groups]
+#   allow_adhoc       = false   # default; self-hosted safe baseline
+#   max_adhoc_groups  = 0       # 0 = unlimited
+#
+# A server with `allow_adhoc = true` may define zero `[[group]]` rows.
 [[group]]
 name        = "homelab"
 group_token = "long-random-string-shared-with-clients"

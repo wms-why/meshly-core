@@ -14,11 +14,33 @@ identity_path = "/var/lib/meshly/server.key"
 level = "info"
 
 # One [[group]] per set of clients that may see each other's services.
-# `group_token` is a shared secret: treat it like a password and rotate it
-# if it leaks. Clients must present the same token to register or subscribe.
+#
+# Preferred: define the group by `name` + `password`. Clients configured with
+# the same pair derive the same `scope_key`; the password itself never reaches
+# this server. Changing the password creates a different group, so rotate by
+# adding the new row, telling clients to update, then removing the old one.
+#
+#   [[group]]
+#   name     = "homelab"
+#   password = "CHANGE-ME-long-random-password-shared-with-clients"
+#
+# Legacy: a single shared token (mutually exclusive with `password`). Treat it
+# like a password and rotate it if it leaks. Clients must present the same
+# token to register or subscribe. It must not start with `g1:`.
 [[group]]
 name        = "homelab"
 group_token = "CHANGE-ME-long-random-string-shared-with-clients"
+
+# Ad-hoc groups: accept a `Hello` whose scope key was never pre-registered and
+# create the group on the fly. OFF by default (a stranger who knows the URL
+# could otherwise create groups); when on, empty groups are reclaimed as soon
+# as their last session disconnects.
+#
+# `max_adhoc_groups = 0` means unlimited. A non-zero cap bounds memory.
+#
+# [groups]
+# allow_adhoc      = false
+# max_adhoc_groups = 0
 
 # Provider registrations live only as long as the control connection is
 # alive. `timeout_secs >= 600` is deliberate: the heartbeat sweep is

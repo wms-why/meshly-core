@@ -15,13 +15,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::EndpointId;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::protocol::{Frame, Publish, Register, Subscribe, Unpublish};
+use meshly_core_common::protocol::{
+    CAPABILITY_DISCOVER, CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED,
+    CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED, DiscoverOk, Frame, HelloOk, Publish,
+    Register, Subscribe, Unpublish,
+};
 
 use crate::registry::{Group, ServerState};
 
@@ -84,32 +88,54 @@ impl ControlHandler {
             }
         };
 
-        // group_token doubles as group identifier in v1.
-        let group = match self.state.authenticate(&hello.group_token) {
-            Some(g) => g,
-            None => {
-                warn!(remote = %remote.fmt_short(), token = %hello.group_token,
-                    "control hello: unknown group");
+        // `group_token` carries a derived scope key (or a legacy token).
+        // Admission, ad-hoc creation, and revocation are all decided by the
+        // registry under one lock.
+        let node_label = hello
+            .node_label
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| hello.client_info.clone());
+        let group = match self
+            .state
+            .accept_session(&hello.group_token, remote, node_label.clone())
+        {
+            Ok(g) => g,
+            Err(reject) => {
+                warn!(remote = %remote.fmt_short(), code = reject.code, reason = %reject.reason,
+                    "control hello rejected");
                 let _ = Frame::ControlError {
-                    code: 1,
-                    reason: "unknown group".into(),
+                    code: reject.code,
+                    reason: reject.reason,
                 }
                 .write_to(&mut send)
                 .await;
                 let _ = send.shutdown().await;
+                // Wait for the peer to read the rejection and close its side
+                // before this handler (and its `Connection`) goes away; a
+                // dropped connection resets the stream and the client would
+                // see `ConnectionLost` instead of the `ControlError` code.
+                let mut buf = [0u8; 1];
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), recv.read(&mut buf))
+                        .await;
                 return Ok(());
             }
         };
 
-        group.touch_session(remote);
-        info!(remote = %remote.fmt_short(), group = %group.name, info = %hello.client_info,
+        info!(remote = %remote.fmt_short(), group = %group.display_name,
+            info = %hello.client_info, label = %node_label,
             "client hello accepted");
 
-        // 2. Send HelloOk.
+        // 2. Send HelloOk. The capability list is how a new client learns
+        //    that `Discover` is safe to send at all.
         let session_id: u64 = rand::random();
-        Frame::HelloOk(meshly_core_common::protocol::HelloOk { session_id })
-            .write_to(&mut send)
-            .await?;
+        Frame::HelloOk(HelloOk {
+            session_id,
+            capabilities: vec![CAPABILITY_DISCOVER.to_string()],
+        })
+        .write_to(&mut send)
+        .await?;
         let _ = send.shutdown().await;
         drop(recv);
 
@@ -152,12 +178,16 @@ impl ControlHandler {
 
             match frame {
                 Frame::Register(reg) => {
-                    Self::handle_register(&self.state, &group, remote, &reg, &mut s).await?;
+                    Self::handle_register(&self.state, group.as_ref(), remote, &reg, &mut s)
+                        .await?;
+                }
+                Frame::Discover(_) => {
+                    Self::handle_discover(&self.state, group.as_ref(), &mut s).await?;
                 }
                 Frame::Publish(pubreq) => {
                     Self::handle_publish(
                         &self.state,
-                        &group,
+                        &group.scope_key,
                         remote,
                         &pubreq,
                         &self.config,
@@ -166,17 +196,18 @@ impl ControlHandler {
                     .await?;
                 }
                 Frame::Unpublish(unpub) => {
-                    Self::handle_unpublish(&self.state, &group, remote, &unpub, &mut s).await?;
+                    Self::handle_unpublish(&self.state, &group.scope_key, remote, &unpub, &mut s)
+                        .await?;
                 }
                 Frame::Subscribe(sub) => {
-                    Self::handle_subscribe(&self.state, &group, &sub, &mut s).await?;
+                    Self::handle_subscribe(group.as_ref(), &sub, &mut s).await?;
                 }
                 Frame::Heartbeat => {
-                    group.touch_session(remote);
+                    group.record_heartbeat(remote);
                 }
                 Frame::Hello(_) => {
                     let _ = Frame::ControlError {
-                        code: 2,
+                        code: CONTROL_ERR_HELLO_ALREADY_RECEIVED,
                         reason: "Hello already received".into(),
                     }
                     .write_to(&mut s)
@@ -193,19 +224,25 @@ impl ControlHandler {
 
         hb_task.abort();
         self.state.drop_session(&group, remote);
-        info!(remote = %remote.fmt_short(), group = %group.name,
+        info!(remote = %remote.fmt_short(), group = %group.display_name,
             "control session closed");
         Ok(())
     }
 
     async fn handle_register(
         state: &Arc<ServerState>,
-        group: &Arc<Group>,
+        group: &Group,
         remote: EndpointId,
         reg: &Register,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.register_service(group, &reg.service, remote) {
+        match state.register_service(
+            group,
+            &reg.service,
+            remote,
+            reg.kind.as_deref(),
+            reg.requires_service_secret,
+        ) {
             Ok(prev) => {
                 if let Some(prev_id) = prev {
                     warn!(service = %reg.service, prev = %prev_id.fmt_short(),
@@ -213,6 +250,8 @@ impl ControlHandler {
                         "service registration replaced previous provider");
                 }
                 info!(service = %reg.service, provider = %remote.fmt_short(),
+                    kind = reg.kind.as_deref().unwrap_or("tcp"),
+                    requires_service_secret = reg.requires_service_secret,
                     "service registered");
                 Frame::RegisterOk(meshly_core_common::protocol::RegisterOk {
                     service: reg.service.clone(),
@@ -222,7 +261,7 @@ impl ControlHandler {
             }
             Err(e) => {
                 let _ = Frame::ControlError {
-                    code: 3,
+                    code: CONTROL_ERR_REGISTER_FAILED,
                     reason: format!("register failed: {e}"),
                 }
                 .write_to(send)
@@ -240,7 +279,7 @@ impl ControlHandler {
     /// (c) the caller is the provider of `service` in its own group.
     async fn handle_publish(
         state: &Arc<ServerState>,
-        group: &Arc<Group>,
+        group_key: &str,
         remote: EndpointId,
         pubreq: &Publish,
         config: &ControlConfig,
@@ -250,7 +289,7 @@ impl ControlHandler {
             warn!(service = %pubreq.service,
                 "publish rejected: server has no [http] section");
             let _ = Frame::ControlError {
-                code: 4,
+                code: CONTROL_ERR_PUBLISH_FAILED,
                 reason: "public HTTP publishing is not enabled on this server".into(),
             }
             .write_to(send)
@@ -258,7 +297,7 @@ impl ControlHandler {
             return Ok(());
         };
 
-        match state.publish(&group.name, &pubreq.service, remote, &pubreq.uuid) {
+        match state.publish(group_key, &pubreq.service, remote, &pubreq.uuid) {
             Ok(entry) => {
                 let url = format!("{}://{}.{}", config.public_scheme, entry.uuid, domain);
                 info!(
@@ -280,7 +319,7 @@ impl ControlHandler {
                     uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
                     err = %e, "publish rejected");
                 Frame::ControlError {
-                    code: 4,
+                    code: CONTROL_ERR_PUBLISH_FAILED,
                     reason: format!("publish failed: {e}"),
                 }
                 .write_to(send)
@@ -294,12 +333,12 @@ impl ControlHandler {
     /// published it may revoke it; anything else is a `ControlError`.
     async fn handle_unpublish(
         state: &Arc<ServerState>,
-        group: &Arc<Group>,
+        group_key: &str,
         remote: EndpointId,
         unpub: &Unpublish,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.unpublish(&group.name, &unpub.service, remote) {
+        match state.unpublish(group_key, &unpub.service, remote) {
             Ok(()) => {
                 info!(service = %unpub.service, provider = %remote.fmt_short(),
                     "public endpoint revoked");
@@ -312,7 +351,7 @@ impl ControlHandler {
             Err(e) => {
                 warn!(service = %unpub.service, err = %e, "unpublish rejected");
                 Frame::ControlError {
-                    code: 5,
+                    code: CONTROL_ERR_UNPUBLISH_FAILED,
                     reason: format!("unpublish failed: {e}"),
                 }
                 .write_to(send)
@@ -323,14 +362,13 @@ impl ControlHandler {
     }
 
     async fn handle_subscribe(
-        state: &Arc<ServerState>,
-        group: &Arc<Group>,
+        group: &Group,
         sub: &Subscribe,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.lookup_service(&group.name, &sub.service) {
+        match group.lookup_service(&sub.service) {
             Some(provider) => {
-                let provider_str = provider.to_string();
+                let provider_str = meshly_core_common::canonical_node_id(&provider);
                 info!(service = %sub.service, provider = %provider_str,
                     "subscription resolved");
                 Frame::SubscribeOk(meshly_core_common::protocol::SubscribeOk {
@@ -352,6 +390,27 @@ impl ControlHandler {
                 .await?;
             }
         }
+        Ok(())
+    }
+
+    /// `Discover`: answer with this group's online peers and their services.
+    ///
+    /// Only the session's own group is consulted; a peer never learns about
+    /// any other group, public uuid, or password.
+    async fn handle_discover(
+        state: &Arc<ServerState>,
+        group: &Group,
+        send: &mut iroh::endpoint::SendStream,
+    ) -> anyhow::Result<()> {
+        let peers = state.discover(group);
+        debug!(
+            group = %group.display_name,
+            peers = peers.len(),
+            "discover snapshot served"
+        );
+        Frame::DiscoverOk(DiscoverOk { peers })
+            .write_to(send)
+            .await?;
         Ok(())
     }
 }

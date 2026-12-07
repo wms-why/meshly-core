@@ -22,8 +22,11 @@ elsewhere unless describing a self-hosted install.
 - `meshly-core-client uuid` — print a fresh canonical v4 uuid for a public
   endpoint. Writes nothing; paste it into `uuid` on an `[[expose]]` /
   `[[static]]` entry.
-- `meshly-core-client pair` — emit a pairing QR (group token +
+- `meshly-core-client pair` — emit a pairing QR (legacy group token +
   per-service secret) for one published service, or read one back.
+- `meshly-core-client peers -c <toml> [--group NAME]` — run the engine
+  briefly and print each joined group's discovered peers and services.
+  Never prints passwords, `data_key`s, or full scope keys.
 
 ```bash
 cargo build --workspace
@@ -66,13 +69,15 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
   `load_identity` (identical output to `meshly-core-client id` and
   `id --base32`, and it persists a generated key).
-- **`RuntimeSnapshot` grows.** It gained `publishers` for public endpoints;
-  a future field is another source-level break for an embedder building the
-  struct with an exhaustive literal. `RuntimeSnapshot: Default` exists so
-  callers can write `..Default::default()` — use it rather than pinning
-  every field. (e.g. `meshly-desktop` constructed a literal at the time of
-  writing; it pins a `rev`, so it must adopt `..Default::default()` when it
-  bumps.)
+- **`RuntimeSnapshot` grows.** It gained `publishers` and then `groups`
+  (per-group control state + discovered peers). `control` is an aggregate
+  for embedders that predate multi-group support: `Registered` only when
+  every joined group is registered. A future field is another source-level
+  break for an embedder building the struct with an exhaustive literal.
+  `RuntimeSnapshot: Default` exists so callers can write
+  `..Default::default()` — use it rather than pinning every field. (e.g.
+  `meshly-desktop` constructed a literal at the time of writing; it pins a
+  `rev`, so it must adopt `..Default::default()` when it bumps.)
 
 ## Architecture in 60 seconds
 
@@ -91,7 +96,9 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   and only for a service that carries `uuid`. No meshly client, no HMAC
   secret, no group token on the visitor side.
 - **Discovery**: client → server `Hello` + `Subscribe`; server replies
-  with the provider's NodeID.
+  with the provider's NodeID. Group-aware servers also advertise the
+  `"discover"` capability and answer `Discover` (0x1B) with the caller's
+  own-group peer/service snapshot (see "Groups" below).
 
 ## Protocol framing
 
@@ -105,7 +112,8 @@ Tag ranges:
   tunnel; empty payload, replaces AuthHello for that path)
 - `0x10..=0x1F` — control plane (Hello / HelloOk / Register / RegisterOk /
   Subscribe / SubscribeOk / Heartbeat / Error / Publish 0x17 /
-  PublishOk 0x18 / Unpublish 0x19 / UnpublishOk 0x1A)
+  PublishOk 0x18 / Unpublish 0x19 / UnpublishOk 0x1A / Discover 0x1B /
+  DiscoverOk 0x1C)
 
 New tags need a `Frame` variant, an `encode_payload` arm, a `decode` arm,
 and an entry in `frame_round_trip_all_variants`.
@@ -158,10 +166,12 @@ raw byte bridge):
   same name — both would claim the same ALPN, and a `[[consume]]` naming
   a service this client publishes would resolve ambiguously.
   `validate_client` enforces this in one pass.
-- **`kind` is never sent on the wire.** `expose::register_with_server`
-  takes a flat `&[String]`; the control plane has no notion of kind. Kind
-  is local metadata, surfaced in `--status` under
-  `runtime.consumers.<name>.kind`.
+- **`kind` is advisory wire metadata.** `Register` carries
+  `kind: Option<"tcp"|"static"|"ssh">` and `requires_service_secret`, which
+  the server only echoes back in `Discover` results so a UI can render the
+  service type. Routing never depends on it; an old client that omits both
+  decodes as `kind = None` (reported as `"tcp"`). The consumer side is
+  surfaced in `--status` under `runtime.consumers.<name>.kind`.
 - The consumer side is deliberately kind-agnostic: `[[ssh_forward]]` and
   `[[consume]]` build the *same* `ConsumeState`. Don't fork the
   dial/bridge path for SSH — that duplicates the relay fallback and the
@@ -174,6 +184,76 @@ raw byte bridge):
   name: it does not occupy the shared service-name namespace, and an
   entry without it stays group-only. `[[ssh]]` has no `uuid` (v1 does not
   publish SSH).
+
+## Groups
+
+A **node group** is defined by `name` + `password`. From that pair the
+`common::group` module derives two domain-separated keys:
+
+| Key         | HMAC key                     | Seen by | Used for |
+| ----------- | ---------------------------- | ------- | -------- |
+| `scope_key` | `b"meshly/group-scope-v1"`   | client **and server** | `Hello.group_token`; the server's hash key for a group |
+| `data_key`  | `b"meshly/group-data-v1"`    | client only | default HMAC secret on the P2P data plane |
+
+- **Canonical input encoding is length-prefixed**, so `("a:b", "c")` and
+  `("a", "b:c")` derive different keys. Do not "simplify" it to a
+  delimiter-joined string. Pinned test vectors in `common/src/group.rs`
+  are the cross-language contract with `meshly-web`; change both together.
+- `scope_key` is `"g1:" || 64 lowercase hex`. A legacy `group_token` must
+  **not** start with `g1:`, so the two key spaces cannot collide.
+- **Zero knowledge:** the server only ever receives `scope_key`. Never log
+  a password, a `data_key`, or (outside a 10-char prefix) a `scope_key`.
+  `GroupConfig` / `JoinGroupConfig` / every provider table have redacting
+  `Debug` impls — keep them that way when adding fields.
+
+### Config
+
+- Client: `[[join]] name/password`, at most one legacy top-level
+  `group_token`, mutually exclusive with `[[join]]`. Joining `N` groups
+  starts `N` control loops on **one** iroh `Endpoint` (one NodeID), so a
+  failure in one group never touches another.
+- Provider tables (`[[expose]]`, `[[static]]`, `[[ssh]]`) take
+  `groups: Vec<String>`; consumer tables (`[[consume]]`,
+  `[[ssh_forward]]`) take `group: Option<String>`. Single-group configs
+  may omit both. Multi-group configs must specify them: `groups = ["*"]`
+  is "every joined group" and may not be mixed with concrete names.
+- `shared_secret` is now `Option<String>` on all five tables. Absent
+  means "use the group `data_key`" — **except** with a legacy
+  `group_token`, where it stays required (there is no `data_key`). When
+  present it *replaces* the group keys: only that secret is accepted.
+- Server: `[groups] allow_adhoc / max_adhoc_groups` (default `false` /
+  `0` = unlimited). `[[group]]` takes `password` or the legacy
+  `group_token`, never both. A server may have zero `[[group]]` rows when
+  `allow_adhoc = true`. Validation enforces
+  `!groups.is_empty() || allow_adhoc`.
+
+### Runtime
+
+- `registry::ServerState` indexes groups by `scope_key` (O(1) `Hello`).
+  `GroupKind` is `Static` / `Managed` / `Adhoc`; ad-hoc groups are created
+  in `accept_session` and reclaimed in `drop_session`, both under the same
+  group-map write lock — that is what makes create-vs-reclaim race-free.
+  An ad-hoc group's `display_name` is `adhoc:<first 10 chars>`.
+- `revoked_scopes` is checked **before** ad-hoc creation: a rotated
+  scope key is refused with `CONTROL_ERR_SCOPE_REVOKED` (9) even when
+  `allow_adhoc = true`, so a stale client cannot fall into a ghost group.
+  `revoke_scope` does not kick live sessions; drop them explicitly.
+- `Discover` (0x1B) / `DiscoverOk` (0x1C) return only the caller's group:
+  canonical NodeIDs, labels, service names/kinds/`requires_service_secret`.
+  Never `public_uuid`, passwords, or another group.
+- A client sends `Discover` **only** when `HelloOk.capabilities` contains
+  `"discover"`. That is the whole old-server compatibility story: an old
+  server would answer `UnknownTag` and drop the session.
+- Relay authorisation is `ServerState::verify_relay_target(consumer,
+  provider, service)`: allowed only when one group has an active session
+  for the consumer **and** `service` registered by exactly `provider`.
+  Never reintroduce a "first service with this name in any group" lookup.
+
+### NodeID encoding
+
+`common::identity::canonical_node_id` (64-char lowercase hex) is the only
+form emitted: `--status`, `DiscoverOk`, `SubscribeOk`, pairing. Base32
+remains input-compatible through `common::parse_endpoint_id`.
 
 ## Iroh 1.0 API notes
 
@@ -258,11 +338,14 @@ raw byte bridge):
 ## Config gotchas
 
 - The schema is `common::config::RootConfig`. Top-level client fields
-  (`server_node_id`, `group_token`, `[[expose]]`, `[[static]]`,
+  (`server_node_id`, `group_token`, `[[join]]`, `[[expose]]`, `[[static]]`,
   `[[ssh]]`, `[[consume]]`, `[[ssh_forward]]`) sit **outside** `[common]`;
   `[common.identity_path]` and `[common.logging]` are nested. Server-only
-  sections are `[relay]`, `[http]` and `[[publish]]`; `validate_client`
-  rejects all three in a client config.
+  sections are `[groups]`, `[relay]`, `[http]` and `[[publish]]`;
+  `validate_client` rejects all four in a client config.
+- `RootConfig::is_server()` is true when `[[group]]` **or** `[groups]` is
+  present. A `[groups]`-only config (allow_adhoc, no static group) is a
+  valid server and must not be rejected as a client.
 - Public endpoints: `uuid` on `[[expose]]` / `[[static]]` must pass
   `common::uuid::validate_public_uuid` — canonical lowercase v4,
   hyphenated `8-4-4-4-12`, 36 chars. No uppercase, braces, or unhyphenated

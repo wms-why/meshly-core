@@ -95,12 +95,9 @@ async fn pre_cancelled_token_returns_promptly() {
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(20),
-        run(cfg, cancel, tx),
-    )
-    .await
-    .expect("run returned promptly for a pre-cancelled token");
+    let outcome = tokio::time::timeout(Duration::from_secs(20), run(cfg, cancel, tx))
+        .await
+        .expect("run returned promptly for a pre-cancelled token");
     outcome.expect("run returned Ok");
 
     // The initial snapshot is best-effort here: `run` observes an
@@ -115,7 +112,8 @@ async fn server_config_is_rejected() {
     // `[[group]]` presence is what marks a config as server-side.
     cfg.groups.push(meshly_core_common::config::GroupConfig {
         name: "g".to_string(),
-        group_token: "t".to_string(),
+        password: None,
+        group_token: Some("t".to_string()),
     });
 
     let (tx, _rx) = mpsc::channel(4);
@@ -123,6 +121,83 @@ async fn server_config_is_rejected() {
         .await
         .expect_err("a server config must not start as a client");
     assert!(format!("{err:#}").contains("[[group]]"), "got: {err:#}");
+}
+
+/// A client joining two groups describes both in the snapshot, and never
+/// leaks a password or a full scope key.
+#[tokio::test]
+async fn multi_group_config_reports_every_group_without_secrets() {
+    use meshly_core_common::config::{CommonConfig, JoinGroupConfig};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = test_config(&dir);
+    cfg.group_token = None;
+    cfg.join = vec![
+        JoinGroupConfig {
+            name: "home".into(),
+            password: "home-secret-password".into(),
+        },
+        JoinGroupConfig {
+            name: "work".into(),
+            password: "work-secret-password".into(),
+        },
+    ];
+    cfg.common = CommonConfig {
+        identity_path: Some(dir.path().join("identity.key")),
+        ..Default::default()
+    };
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run(cfg, cancel.clone(), tx));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut last = None;
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap)) => {
+                    let both = snap.groups.contains_key("home") && snap.groups.contains_key("work");
+                    last = Some(snap);
+                    if both {
+                        break last.unwrap();
+                    }
+                }
+                None => panic!("engine closed the event channel before a status arrived"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a status describing both groups arrived");
+
+    assert_eq!(snapshot.groups.len(), 2);
+    for name in ["home", "work"] {
+        let group = &snapshot.groups[name];
+        assert_eq!(group.kind, "derived");
+        assert!(group.scope_key_prefix.starts_with("g1:"));
+        assert_eq!(group.scope_key_prefix.len(), 10, "prefix is redacted");
+    }
+
+    let json = serde_json::to_string(&snapshot).expect("snapshot serializes");
+    for secret in ["home-secret-password", "work-secret-password"] {
+        assert!(!json.contains(secret), "snapshot leaked {secret:?}");
+    }
+    // Only the redacted 10-char prefix appears, once per group; the full
+    // 67-char scope key is never in the snapshot.
+    assert_eq!(
+        json.matches("g1:").count(),
+        2,
+        "one redacted prefix per group"
+    );
+    assert!(!json.contains(&"a".repeat(64)));
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+    while rx.try_recv().is_ok() {}
 }
 
 fn assert_status_is_initial(snap: &RuntimeSnapshot) {

@@ -22,8 +22,8 @@
 //!    (provider → consumer) according to
 //!    [`crate::ratelimit::RateLimitHandle`].
 
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use anyhow::Context;
 use iroh::endpoint::Connection;
@@ -148,25 +148,33 @@ impl RelayHandler {
                 continue;
             }
 
-            let provider = self.lookup_service_any_group(&target_service);
-            let provider = match provider {
-                Some(p) if p == target_provider => p,
-                Some(p) => {
+            // Authorise against the *consumer's own* group: the consumer
+            // must have an active session there, and the service must be
+            // registered there by exactly the requested provider. This
+            // replaces the old "first service with this name in any group"
+            // lookup, which could route to another group's provider.
+            match self
+                .state
+                .verify_relay_target(consumer_node_id, target_provider, &target_service)
+            {
+                Some(scope_key) => {
+                    debug!(
+                        remote = %remote_str, service = %target_service,
+                        group_scope = %scope_key_prefix(&scope_key),
+                        "relay: target verified within one group"
+                    );
+                }
+                None => {
                     warn!(
-                        remote = %remote_str, requested = %target_provider.fmt_short(),
-                        actual = %p.fmt_short(), service = %target_service,
-                        "relay: target provider does not match registered provider"
+                        remote = %remote_str, service = %target_service,
+                        requested = %target_provider.fmt_short(),
+                        "relay: rejected; consumer and provider share no group for this service"
                     );
                     let _ = consumer_send.shutdown().await;
                     continue;
                 }
-                None => {
-                    warn!(remote = %remote_str, service = %target_service,
-                        "relay: service not registered");
-                    let _ = consumer_send.shutdown().await;
-                    continue;
-                }
-            };
+            }
+            let provider = target_provider;
 
             // Initial reply rate for this connection: prefer the
             // per-consumer override, fall back to the server default.
@@ -214,15 +222,12 @@ impl RelayHandler {
             });
         }
     }
+}
 
-    fn lookup_service_any_group(&self, service: &str) -> Option<EndpointId> {
-        for entry in self.state.dump_services() {
-            if entry.1 == service {
-                return Some(entry.2);
-            }
-        }
-        None
-    }
+/// Redacted scope-key prefix for log lines. A derived key shows 10 chars; a
+/// legacy token (its own secret) shows nothing.
+fn scope_key_prefix(scope_key: &str) -> String {
+    meshly_core_common::group::redact_scope_key(scope_key)
 }
 
 async fn run_relay(

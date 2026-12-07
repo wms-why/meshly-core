@@ -17,18 +17,18 @@ mod common;
 
 // Re-include the client crate's private modules so the tests can
 // construct a ConsumeState and call dial_direct / dial_relay / dial_stream.
-#[path = "../src/status.rs"]
-mod status;
+#[path = "../src/consume.rs"]
+mod consume;
+#[path = "../src/expose.rs"]
+mod expose;
 #[path = "../src/handshake.rs"]
 mod handshake;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/static_http.rs"]
 mod static_http;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/consume.rs"]
-mod consume;
+#[path = "../src/status.rs"]
+mod status;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,12 +46,12 @@ use tracing::debug;
 
 use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::protocol::Frame;
-use meshly_core_common::tunnel::{bridge, BiStream};
+use meshly_core_common::tunnel::{BiStream, bridge};
 
 use crate::consume::{
-    dial_direct, dial_relay, dial_stream, ConsumeSpec, ConsumeState, ReconnectConfig,
+    ConsumeSpec, ConsumeState, ReconnectConfig, dial_direct, dial_relay, dial_stream,
 };
-use crate::expose::{ExposeHandler, ExposeSpec};
+use crate::expose::{ExposeHandler, ExposeSpec, GroupControl};
 use crate::status::RuntimeStatus;
 
 const TEST_SERVICE: &str = "ssh";
@@ -111,7 +111,7 @@ async fn spawn_expose_provider(
         spec: Arc::new(ExposeSpec {
             name: service.to_string(),
             local_addr: backend_addr,
-            shared_secret: secret.to_vec(),
+            accepted_secrets: vec![secret.to_vec()],
             server_node_id: iroh::SecretKey::generate().public(),
             public: false,
         }),
@@ -168,7 +168,7 @@ async fn make_consume_state(
     let state = Arc::new(ConsumeState {
         spec,
         server_node_id,
-        group_token: TEST_GROUP.to_string(),
+        group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         cached_provider: tokio::sync::Mutex::new(Some(provider_id)),
         reconnect: ReconnectConfig {

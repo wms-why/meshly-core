@@ -13,26 +13,26 @@
 
 mod common;
 
-#[path = "../src/status.rs"]
-mod status;
+#[path = "../src/consume.rs"]
+mod consume;
+#[path = "../src/expose.rs"]
+mod expose;
 #[path = "../src/handshake.rs"]
 mod handshake;
 #[path = "../src/ssh.rs"]
 mod ssh;
 #[path = "../src/static_http.rs"]
 mod static_http;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/consume.rs"]
-mod consume;
+#[path = "../src/status.rs"]
+mod status;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
-use iroh::Endpoint;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -40,6 +40,7 @@ use tokio::net::{TcpListener, TcpStream};
 use meshly_core_common::alpn::alpn_for_service;
 
 use crate::consume::{ConsumeSpec, ConsumeState, ReconnectConfig};
+use crate::expose::GroupControl;
 use crate::ssh::{SshHandler, SshSpec};
 use crate::status::RuntimeStatus;
 
@@ -103,7 +104,7 @@ async fn spawn_ssh_provider(
         spec: Arc::new(SshSpec {
             name: service.to_string(),
             local_addr: backend_addr,
-            shared_secret: secret.to_vec(),
+            accepted_secrets: vec![secret.to_vec()],
             user: Some("ubuntu".into()),
             server_node_id: iroh::SecretKey::generate().public(),
         }),
@@ -142,7 +143,7 @@ fn ssh_forward_state(
             shared_secret: TEST_SECRET.to_vec(),
         },
         server_node_id: provider_id,
-        group_token: TEST_GROUP.to_string(),
+        group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         // Pre-cached so the dial skips `subscribe()`; these tests are
         // about the data plane, and subscribing needs a real server.
@@ -219,7 +220,11 @@ async fn ssh_forward_delivers_banner_and_echoes() {
 
     // The whole point of `[[ssh_forward]]`: the config asked for port 0,
     // and the OS handed back a real one.
-    assert_ne!(local.port(), 0, "ephemeral bind must resolve to a real port");
+    assert_ne!(
+        local.port(),
+        0,
+        "ephemeral bind must resolve to a real port"
+    );
     assert_eq!(local.ip().to_string(), "127.0.0.1");
 
     let mut client = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(local))
@@ -320,7 +325,10 @@ async fn ssh_forward_rejects_wrong_shared_secret() {
     let mut state = ssh_forward_state(consumer.clone(), provider_id, None);
     // Same shape, wrong secret: the handshake must fail and no bytes
     // may ever reach the sshd.
-    Arc::get_mut(&mut state).expect("sole owner").spec.shared_secret = b"WRONG".to_vec();
+    Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .spec
+        .shared_secret = b"WRONG".to_vec();
     let local = start_forwarder(state.clone()).await;
 
     let mut client = TcpStream::connect(local).await.expect("connect failed");
