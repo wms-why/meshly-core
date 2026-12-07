@@ -150,8 +150,10 @@ meshly-core-server --update        # servers have no subcommands
 Before installing, both ask what they resolved and then verify:
 
 1. `checksums.txt` from the release and the sha256 of the archive (integrity);
-2. the minisign signature over `checksums.txt` (authenticity), when a public
-   key is configured — see the caveat below;
+2. the minisign signature over `checksums.txt` (authenticity) against the
+   public key embedded in the binary — the key ships in `crates/common/src/
+   update.rs` as `MINISIGN_PUBLIC_KEY`, so an unsigned or tampered release is
+   refused rather than "installed with a warning";
 3. the archive member named `meshly-core-client` (or `-server`) and nothing
    else — `..` and absolute paths in an archive are refused outright.
 
@@ -196,6 +198,23 @@ Environment overrides are the same as the installer's, deliberately:
 | `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key     |
 
 `MESHLY_BASE_URL` wins over `MESHLY_VERSION`, exactly as in `install.sh`.
+
+### Verifying a release by hand
+
+The project key is
+[`minisign`](https://jedisct1.github.io/minisign/) key `AAD8F832863AE039`
+(ed25519). Every release publishes `checksums.txt.minisig`:
+
+```bash
+curl -fsSLO https://github.com/wms-why/meshly-core/releases/latest/download/checksums.txt
+curl -fsSLO https://github.com/wms-why/meshly-core/releases/latest/download/checksums.txt.minisig
+minisign -V -P RWQ54DqGMvjYqtCom35wUxz7iQ3Kcfiru38C7JFKuQ7kG3lNcpJFibWj \
+  -m checksums.txt -x checksums.txt.minisig
+sha256sum -c checksums.txt --ignore-missing
+```
+
+The one-click installer scripts verify the sha256 only (they cannot assume
+`minisign` is installed); `meshly update` checks both.
 
 ### What gets replaced, and rolling back
 

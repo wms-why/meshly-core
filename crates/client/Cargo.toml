@@ -49,3 +49,7 @@ tempfile = "3"
 flate2.workspace = true
 tar.workspace = true
 sha2.workspace = true
+# The tests now serve signed releases, because the crate embeds the production
+# minisign key: the manifest has to be signed by *something* the test can hold,
+# and that something is a throwaway key generated per test process.
+minisign = "0.10"
