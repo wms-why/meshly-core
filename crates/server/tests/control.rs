@@ -11,8 +11,12 @@ mod common;
 
 // Re-include the server's private modules so we can construct
 // `ControlHandler` and `ServerState` from the test binary.
+#[path = "../src/audit.rs"]
+mod audit;
 #[path = "../src/control.rs"]
 mod control;
+#[path = "../src/policy.rs"]
+mod policy;
 #[path = "../src/registry.rs"]
 mod registry;
 
@@ -61,6 +65,9 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
+        policy: crate::policy::PolicyEngine::default_free(),
+        audit: crate::audit::AuditLog::new(),
+        publish_allowlist: Vec::new(),
     })
 }
 
@@ -800,6 +807,9 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
             // No `[http]` section: public publishing is disabled.
             public_base_domain: None,
         },
+        policy: crate::policy::PolicyEngine::default_free(),
+        audit: crate::audit::AuditLog::new(),
+        publish_allowlist: Vec::new(),
     });
     let (server_ep, router) = common::test_provider(
         dir.path(),

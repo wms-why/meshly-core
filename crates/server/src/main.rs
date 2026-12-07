@@ -1,7 +1,9 @@
 //! meshly-core-server entry point.
 
+mod audit;
 mod control;
 mod http;
+mod policy;
 mod ratelimit;
 mod registry;
 mod relay;
@@ -169,6 +171,20 @@ async fn real_main() -> Result<ExitCode> {
         .unwrap_or_default();
     let groups_policy = cfg.groups_policy.clone().unwrap_or_default();
     let state = registry::ServerState::new(&cfg.groups, &groups_policy, &rate_overrides);
+
+    // P2 policy: local `[policy]` when present, Free standalone otherwise.
+    let policy_doc = match cfg.policy.as_ref() {
+        Some(local) => local.to_policy().context("resolve [policy]")?,
+        None => meshly_core_common::policy::Policy::default_free(),
+    };
+    info!(
+        rev = policy_doc.rev,
+        capabilities = ?policy_doc.capabilities.short_names(),
+        publish_admission = ?policy_doc.publish_admission,
+        "policy loaded"
+    );
+    let policy = policy::PolicyEngine::from_local(policy_doc);
+    let audit = audit::AuditLog::new();
     if groups_policy.allow_adhoc {
         info!(
             max_adhoc_groups = groups_policy.max_adhoc_groups,
@@ -199,7 +215,14 @@ async fn real_main() -> Result<ExitCode> {
     };
 
     if cli.status {
-        print_status(&state, &node_id, cfg.http.as_ref());
+        print_status(
+            &state,
+            &node_id,
+            cfg.http.as_ref(),
+            &policy,
+            &audit,
+            &cfg.publish,
+        );
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -233,6 +256,9 @@ async fn real_main() -> Result<ExitCode> {
             control::ControlHandler {
                 state: state.clone(),
                 config: control_cfg.clone(),
+                policy: policy.clone(),
+                audit: audit.clone(),
+                publish_allowlist: cfg.publish.clone(),
             },
         )
         .accept(
@@ -241,6 +267,8 @@ async fn real_main() -> Result<ExitCode> {
                 endpoint: endpoint.clone(),
                 state: state.clone(),
                 default_reply_bps,
+                policy: policy.clone(),
+                audit: audit.clone(),
             },
         )
         .spawn();
@@ -267,7 +295,8 @@ async fn real_main() -> Result<ExitCode> {
             Some((
                 cancel.clone(),
                 tokio::spawn(async move {
-                    if let Err(e) = http::run(endpoint, state, hcfg, policies, cancel).await {
+                    if let Err(e) = http::run(endpoint, state, hcfg, policies, policy, cancel).await
+                    {
                         tracing::error!(err = %e, "public HTTP ingress stopped with an error");
                     }
                 }),
@@ -305,6 +334,9 @@ fn print_status(
     state: &registry::ServerState,
     node_id: &str,
     http: Option<&meshly_core_common::config::HttpConfig>,
+    policy: &policy::PolicyEngine,
+    audit: &audit::AuditLog,
+    publish_allowlist: &[meshly_core_common::config::PublishPolicyConfig],
 ) {
     let out = serde_json::json!({
         "node_id": node_id,
@@ -358,6 +390,22 @@ fn print_status(
             .map(|(id, bps)| serde_json::json!({
                 "consumer": meshly_core_common::canonical_node_id(&id),
                 "reply_bytes_per_sec": bps,
+            }))
+            .collect::<Vec<_>>(),
+        // P2: the policy in force, denial counters, and the allowlist
+        // migration report. `denials` is a delta-free cumulative snapshot;
+        // P4 exposes the event cursor via the admin API.
+        "policy": policy.current(),
+        "denials": audit.denials_snapshot(),
+        // Published endpoints whose uuid is not in `[[publish]]`. Non-empty
+        // only matters once `admission = "allowlist"`, where these are the
+        // endpoints that will stop resolving; it is the migration aid.
+        "unlisted_published_uuids": state.unlisted_published(publish_allowlist).into_iter()
+            .map(|e| serde_json::json!({
+                "uuid": e.uuid,
+                "service": e.service,
+                "group": e.group,
+                "provider": meshly_core_common::canonical_node_id(&e.provider_id),
             }))
             .collect::<Vec<_>>(),
     });

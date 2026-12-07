@@ -33,9 +33,13 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_for_service;
+use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::parse_endpoint_id;
-use meshly_core_common::protocol::Frame;
+use meshly_core_common::policy::{Capability, Decision};
+use meshly_core_common::protocol::{AuthErr, Frame};
 
+use crate::audit::{AuditLog, DenialEntry};
+use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_auth_code};
 use crate::ratelimit::{self, RateLimitHandle};
 use crate::registry::ServerState;
 
@@ -56,6 +60,10 @@ pub struct RelayHandler {
     /// relay forwards all reply bytes as fast as QUIC allows and the
     /// per-connection rate handle is never allocated.
     pub default_reply_bps: Option<RateLimitHandle>,
+    /// Gate 3: `relay` capability + the reply-bandwidth ceiling.
+    pub policy: Arc<PolicyEngine>,
+    /// Denial counters for `--status` / the P4 admin snapshot.
+    pub audit: Arc<AuditLog>,
 }
 
 impl ProtocolHandler for RelayHandler {
@@ -153,16 +161,18 @@ impl RelayHandler {
             // registered there by exactly the requested provider. This
             // replaces the old "first service with this name in any group"
             // lookup, which could route to another group's provider.
-            match self
-                .state
-                .verify_relay_target(consumer_node_id, target_provider, &target_service)
-            {
+            let scope_key = match self.state.verify_relay_target(
+                consumer_node_id,
+                target_provider,
+                &target_service,
+            ) {
                 Some(scope_key) => {
                     debug!(
                         remote = %remote_str, service = %target_service,
                         group_scope = %scope_key_prefix(&scope_key),
                         "relay: target verified within one group"
                     );
+                    scope_key
                 }
                 None => {
                     warn!(
@@ -173,6 +183,40 @@ impl RelayHandler {
                     let _ = consumer_send.shutdown().await;
                     continue;
                 }
+            };
+
+            // Gate 3: `relay` capability. Denying this must NOT touch the
+            // consumer's control session — only this tunnel is refused.
+            let caps = self
+                .state
+                .session_caps(&scope_key, consumer_node_id)
+                .unwrap_or_default();
+            let ctx = SessionCtx::new(consumer_node_id, scope_key.clone(), caps);
+            if let Decision::Deny(reason) =
+                self.policy
+                    .decide(&ctx, Capability::Relay, &UsageCheck::none())
+            {
+                let node = canonical_node_id(&consumer_node_id);
+                self.audit.record_denial(
+                    DenialEntry::new("relay_denied", reason)
+                        .node(&node)
+                        .scope(&scope_key)
+                        .detail("relay not permitted by server policy"),
+                );
+                warn!(
+                    remote = %remote_str, service = %target_service, %reason,
+                    "relay: denied by policy"
+                );
+                // The connection stays open in this loop, so the frame is
+                // delivered cleanly before the stream shuts down.
+                let _ = Frame::AuthErr(AuthErr {
+                    code: deny_reason_to_auth_code(reason),
+                    reason: "relay not permitted by server policy".into(),
+                })
+                .write_to(&mut consumer_send)
+                .await;
+                let _ = consumer_send.shutdown().await;
+                continue;
             }
             let provider = target_provider;
 
@@ -181,11 +225,15 @@ impl RelayHandler {
             // When the master switch is off (`default_reply_bps ==
             // None`), pass `None` through so `run_relay` skips the
             // rate-handle allocation entirely.
-            let initial_reply_bps = self.default_reply_bps.as_ref().map(|handle| {
+            // The locally requested rate (nothing when the master switch is
+            // off), then the policy ceiling. A local `0` override means
+            // "unlimited" and is clamped by the policy anyway.
+            let local_requested = self.default_reply_bps.as_ref().map(|handle| {
                 self.state
                     .lookup_relay_rate_override(consumer_node_id)
                     .unwrap_or_else(|| handle.load(std::sync::atomic::Ordering::Relaxed))
             });
+            let initial_reply_bps = self.policy.effective_relay_bps(local_requested);
             if let Some(bps) = initial_reply_bps {
                 debug!(
                     consumer = %consumer_node_id.fmt_short(),

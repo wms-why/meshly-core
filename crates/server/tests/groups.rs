@@ -6,8 +6,12 @@
 
 mod common;
 
+#[path = "../src/audit.rs"]
+mod audit;
 #[path = "../src/control.rs"]
 mod control;
+#[path = "../src/policy.rs"]
+mod policy;
 #[path = "../src/registry.rs"]
 mod registry;
 
@@ -22,6 +26,7 @@ use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
 use meshly_core_common::group::derive_scope_key;
+use meshly_core_common::policy::CapabilitySet;
 use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED,
     CONTROL_ERR_UNKNOWN_GROUP, DiscoverOk, Frame, Hello, HelloOk, PeerInfo, Register, RegisterOk,
@@ -61,6 +66,9 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
+        policy: crate::policy::PolicyEngine::default_free(),
+        audit: crate::audit::AuditLog::new(),
+        publish_allowlist: Vec::new(),
     })
 }
 
@@ -505,7 +513,13 @@ async fn relay_is_only_allowed_within_one_shared_group() {
     let home_consumer: EndpointId = SecretKey::generate().public();
     let home_provider: EndpointId = SecretKey::generate().public();
     let home_group = state
-        .accept_session(&home, home_consumer, "home-consumer".into())
+        .accept_session(
+            &home,
+            home_consumer,
+            "home-consumer".into(),
+            CapabilitySet::free_defaults(),
+            &crate::policy::PolicyEngine::default_free(),
+        )
         .expect("home group");
     home_group.touch_session(home_provider, "home-provider".into());
     state
@@ -516,7 +530,13 @@ async fn relay_is_only_allowed_within_one_shared_group() {
     let work_consumer: EndpointId = SecretKey::generate().public();
     let work_provider: EndpointId = SecretKey::generate().public();
     let work_group = state
-        .accept_session(&work, work_consumer, "work-consumer".into())
+        .accept_session(
+            &work,
+            work_consumer,
+            "work-consumer".into(),
+            CapabilitySet::free_defaults(),
+            &crate::policy::PolicyEngine::default_free(),
+        )
         .expect("work group");
     work_group.touch_session(work_provider, "work-provider".into());
     state
@@ -620,10 +640,22 @@ async fn same_named_groups_cannot_interfere_with_publish() {
     let provider_a: EndpointId = SecretKey::generate().public();
     let provider_b: EndpointId = SecretKey::generate().public();
     let group_a = state
-        .accept_session(&first, provider_a, "a".into())
+        .accept_session(
+            &first,
+            provider_a,
+            "a".into(),
+            CapabilitySet::free_defaults(),
+            &crate::policy::PolicyEngine::default_free(),
+        )
         .expect("first home");
     let group_b = state
-        .accept_session(&second, provider_b, "b".into())
+        .accept_session(
+            &second,
+            provider_b,
+            "b".into(),
+            CapabilitySet::free_defaults(),
+            &crate::policy::PolicyEngine::default_free(),
+        )
         .expect("second home");
     state
         .register_service(&group_a, "web", provider_a, Some("tcp"), false)
