@@ -49,6 +49,12 @@ enum Command {
     /// Runs the engine briefly (like `--status`), so it needs the same
     /// reachable control plane. Passwords and `data_key`s are never printed.
     Peers(PeersArgs),
+    /// Sign in to the managed control plane (browser handoff by default).
+    Login(LoginArgs),
+    /// Remove the stored credential (`auth.json`).
+    Logout(LogoutArgs),
+    /// Inspect the stored sign-in state.
+    Auth(AuthArgs),
     /// Update this binary from the published `meshly-core` release.
     ///
     /// Replaces the running executable in place and keeps the previous one as
@@ -160,6 +166,57 @@ struct RunArgs {
 }
 
 #[derive(clap::Args, Debug)]
+struct LoginArgs {
+    /// Use this token instead of the browser handoff.
+    #[arg(long)]
+    token: Option<String>,
+    /// Web control plane base URL.
+    #[arg(long, default_value = meshly_core_client::auth::DEFAULT_WEB_URL)]
+    web_url: String,
+    /// Identity key file; defaults to `<config_dir>/meshly-core/identity.key`.
+    #[arg(long)]
+    identity: Option<PathBuf>,
+    /// Credential destination; defaults to `<config_dir>/meshly-core/auth.json`.
+    #[arg(long)]
+    auth_file: Option<PathBuf>,
+    /// Print the URL but do not try to open a browser.
+    #[arg(long)]
+    no_browser: bool,
+    /// Browser handoff timeout.
+    #[arg(long, default_value_t = 300)]
+    timeout_secs: u64,
+}
+
+#[derive(clap::Args, Debug)]
+struct LogoutArgs {
+    #[arg(long)]
+    auth_file: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthArgs {
+    #[command(subcommand)]
+    action: AuthAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthAction {
+    /// Print sign-in state (never the raw token).
+    Status(AuthStatusArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct AuthStatusArgs {
+    #[arg(long)]
+    identity: Option<PathBuf>,
+    #[arg(long)]
+    auth_file: Option<PathBuf>,
+    /// Machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
 struct IdArgs {
     /// Path to identity key file. If omitted, uses `<config_dir>/meshly-core/identity.key`.
     #[arg(short, long)]
@@ -208,6 +265,15 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Command::Uuid => {
             println!("{}", meshly_core_common::new_public_uuid());
+        }
+        Command::Login(args) => {
+            run_login(args).await?;
+        }
+        Command::Logout(args) => {
+            run_logout(args)?;
+        }
+        Command::Auth(args) => {
+            run_auth_status(args).await?;
         }
         Command::Update(args) => {
             return self_update::run_update(args).await;
@@ -402,9 +468,27 @@ async fn run_client(cli: RunArgs) -> Result<()> {
     // generated key, so both reads see the same identity.
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
 
+    // P6: env token wins, else the saved file. Missing auth is never fatal:
+    // direct P2P mesh keeps working; only managed relay/publish are gated.
+    let auth = match std::env::var(meshly_core_client::auth::AUTH_TOKEN_ENV) {
+        Ok(token) if !token.trim().is_empty() => meshly_core_client::AuthCredential::Bearer(token),
+        _ => meshly_core_client::AuthCredential::File(meshly_core_client::default_auth_path()?),
+    };
+    if auth.resolve().is_none() {
+        eprintln!(
+            "not signed in: direct P2P mesh works; managed relay and public HTTP publish \
+             require 'meshly-core-client login'"
+        );
+    }
+
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = meshly_core_client::CancellationToken::new();
-    let mut engine = tokio::spawn(meshly_core_client::run(cfg.clone(), cancel.clone(), tx));
+    let mut engine = tokio::spawn(meshly_core_client::run_with_auth(
+        cfg.clone(),
+        auth,
+        cancel.clone(),
+        tx,
+    ));
 
     eprintln!("meshly-core-client node id: {}", node_id);
     eprintln!("meshly-core-client: ctrl-c to stop");
@@ -437,6 +521,188 @@ async fn run_client(cli: RunArgs) -> Result<()> {
     join_engine(engine.await)
 }
 
+async fn run_login(args: LoginArgs) -> Result<()> {
+    let auth_path = match args.auth_file {
+        Some(path) => path,
+        None => meshly_core_client::default_auth_path()?,
+    };
+    let node_id = meshly_core_client::node_id(args.identity.as_deref())?;
+
+    let stored = if let Some(token) = args.token {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        meshly_core_client::auth::login_with_token(
+            &token,
+            &args.web_url,
+            &node_id,
+            &auth_path,
+            now,
+        )?
+    } else {
+        meshly_core_client::auth::login_via_browser(
+            &args.web_url,
+            &node_id,
+            &auth_path,
+            !args.no_browser,
+            std::time::Duration::from_secs(args.timeout_secs.max(1)),
+        )
+        .await?
+    };
+    eprintln!(
+        "signed in as {} ({}) · plan {} · token saved to {}",
+        stored.email.as_deref().unwrap_or("<unknown>"),
+        stored.user_id.as_deref().unwrap_or("<unknown>"),
+        stored.plan.as_deref().unwrap_or("free"),
+        auth_path.display()
+    );
+    Ok(())
+}
+
+fn run_logout(args: LogoutArgs) -> Result<()> {
+    let path = match args.auth_file {
+        Some(path) => path,
+        None => meshly_core_client::default_auth_path()?,
+    };
+    let removed = meshly_core_client::auth::remove_auth_file(&path)?;
+    if removed {
+        eprintln!("signed out; removed {}", path.display());
+    } else {
+        eprintln!("not signed in ({} does not exist)", path.display());
+    }
+    Ok(())
+}
+
+async fn run_auth_status(args: AuthArgs) -> Result<()> {
+    match args.action {
+        AuthAction::Status(args) => {
+            let path = match args.auth_file {
+                Some(path) => path,
+                None => meshly_core_client::default_auth_path()?,
+            };
+            // Read-only: never generate an identity key from `auth status`.
+            let local_node = meshly_core_client::existing_node_id(args.identity.as_deref());
+            let env_token = std::env::var(meshly_core_client::auth::AUTH_TOKEN_ENV)
+                .ok()
+                .filter(|t| !t.trim().is_empty());
+            let stored = if env_token.is_some() {
+                None
+            } else {
+                meshly_core_client::auth::load_auth_file(&path)?
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            let mut source: Option<&str> = None;
+            let mut credential_node_id = None;
+            let mut user_id = None;
+            let mut email = None;
+            let mut name = None;
+            let mut plan = None;
+            let mut scopes = Vec::new();
+            let mut expires_at = None;
+            let mut expired = false;
+            let mut warning: Option<String> = None;
+
+            if let Some(token) = env_token {
+                source = Some("env");
+                match meshly_core_common::auth::decode_unverified_claims(&token) {
+                    Ok(claims) => {
+                        credential_node_id = Some(claims.node.clone());
+                        user_id = Some(claims.sub.clone());
+                        plan = Some(claims.plan.clone());
+                        scopes = claims.scopes.clone();
+                        expires_at = Some(claims.exp);
+                        expired = claims.exp <= now;
+                    }
+                    Err(e) => {
+                        warning = Some(format!(
+                            "{} is not a decodable token: {e}",
+                            meshly_core_client::auth::AUTH_TOKEN_ENV
+                        ));
+                    }
+                }
+            } else if let Some(s) = &stored {
+                source = Some("file");
+                credential_node_id = Some(s.node_id.clone());
+                user_id = s.user_id.clone();
+                email = s.email.clone();
+                name = s.name.clone();
+                plan = s.plan.clone();
+                scopes = s.scopes.clone();
+                expires_at = s.expires_at;
+                if let Ok(claims) = meshly_core_common::auth::decode_unverified_claims(&s.token) {
+                    credential_node_id = Some(claims.node.clone());
+                    user_id = Some(claims.sub.clone());
+                    plan = Some(claims.plan.clone());
+                    scopes = claims.scopes.clone();
+                    expires_at = Some(claims.exp);
+                }
+                expired = expires_at.is_some_and(|exp| exp <= now);
+            }
+
+            let signed_in = source.is_some();
+            if let (Some(local), Some(cred)) = (&local_node, &credential_node_id)
+                && local != cred
+            {
+                warning = Some("stored credential is bound to a different node".into());
+            }
+            if expired {
+                warning = Some("stored token has expired; run 'meshly-core-client login'".into());
+            }
+
+            if args.json {
+                let out = serde_json::json!({
+                    "signed_in": signed_in,
+                    "source": source,
+                    "node_id": local_node,
+                    "credential_node_id": credential_node_id,
+                    "user_id": user_id,
+                    "email": email,
+                    "name": name,
+                    "plan": plan,
+                    "scopes": scopes,
+                    "expires_at": expires_at,
+                    "expired": expired,
+                    "warning": warning,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let state = if expired { "yes (expired)" } else { "yes" };
+                println!("signed in: {}", if signed_in { state } else { "no" });
+                if let Some(source) = source {
+                    println!("source: {source}");
+                }
+                if let Some(user) = &user_id {
+                    println!(
+                        "user: {}{}",
+                        user,
+                        email
+                            .as_deref()
+                            .map(|e| format!(" <{e}>"))
+                            .unwrap_or_default()
+                    );
+                }
+                if let Some(plan) = &plan {
+                    println!("plan: {plan}");
+                }
+                if !scopes.is_empty() {
+                    println!("scopes: {}", scopes.join(", "));
+                }
+                if let Some(node) = &credential_node_id {
+                    println!("node: {node}");
+                }
+                if let Some(w) = warning {
+                    println!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
 /// Collapse a `JoinHandle` result into the CLI's `Result`.
 fn join_engine(joined: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
     match joined {

@@ -82,6 +82,14 @@ pub fn build(
         // the cursor.
         "policy": policy.current(),
         "license": policy.license_snapshot(),
+        "auth": {
+            "mode": match policy.auth_config().mode {
+                meshly_core_common::config::AuthMode::Off => "off",
+                meshly_core_common::config::AuthMode::Required => "required",
+            },
+            "issuer": policy.auth_config().issuer,
+            "configured": policy.auth_config().verifying_key.is_some(),
+        },
         "denials": audit.denials_snapshot(),
         "revoked_scopes": state.revoked_scopes_snapshot().into_iter()
             .map(|(prefix, reason)| json!({ "scope_key_prefix": prefix, "reason": reason }))

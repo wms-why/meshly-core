@@ -177,6 +177,7 @@ async fn hello(
         group_token: token.to_string(),
         client_info: "policy-test/0.1".into(),
         node_label: node_label.map(str::to_string),
+        auth_token: None,
     })
     .write_to(&mut send)
     .await

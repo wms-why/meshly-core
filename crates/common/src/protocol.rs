@@ -236,12 +236,33 @@ pub struct UnpublishOk {
 /// `node_label` is an optional human-readable node name (usually the
 /// hostname) shown in `Discover` results. Old servers ignore it, and an old
 /// client simply omits it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub group_token: String,
     pub client_info: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_label: Option<String>,
+    /// Optional P6 entitlement token. Never logged: `Debug` is manual below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+}
+
+/// Manual `Debug` so an entitlement token can never leak into a log line.
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field(
+                "group_token",
+                &crate::group::redact_scope_key(&self.group_token),
+            )
+            .field("client_info", &self.client_info)
+            .field("node_label", &self.node_label)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// HelloOk (control plane): server → client.
@@ -255,6 +276,10 @@ pub struct HelloOk {
     pub session_id: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// P6: whether the server accepted the optional entitlement token. `None`
+    /// means an older server that never evaluated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated: Option<bool>,
 }
 
 /// The `HelloOk.capabilities` entry that enables group discovery.
@@ -759,11 +784,26 @@ mod tests {
     }
 
     #[test]
+    fn hello_debug_redacts_both_secrets() {
+        let hello = Hello {
+            group_token: "legacy-group-secret-that-must-not-leak".into(),
+            client_info: "meshly-core-client/0.1".into(),
+            node_label: Some("host-a".into()),
+            auth_token: Some("entitlement-token-that-must-not-leak".into()),
+        };
+        let debug = format!("{hello:?}");
+        assert!(!debug.contains("legacy-group-secret-that-must-not-leak"));
+        assert!(!debug.contains("entitlement-token-that-must-not-leak"));
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
     fn json_payload_roundtrips() {
         let f = Frame::Hello(Hello {
             group_token: "tkn".into(),
             client_info: "meshly-core-client/0.1".into(),
             node_label: Some("host-a".into()),
+            auth_token: None,
         });
         let payload = f.encode_payload().unwrap();
         let back = Frame::decode(CONTROL_HELLO, &payload).unwrap();
@@ -891,19 +931,23 @@ mod tests {
                 group_token: "tok".into(),
                 client_info: "client/0.1".into(),
                 node_label: None,
+                auth_token: None,
             }),
             Frame::Hello(Hello {
                 group_token: "g1:00".into(),
                 client_info: "client/0.2".into(),
                 node_label: Some("laptop".into()),
+                auth_token: None,
             }),
             Frame::HelloOk(HelloOk {
                 session_id: 42,
                 capabilities: vec![],
+                authenticated: None,
             }),
             Frame::HelloOk(HelloOk {
                 session_id: 43,
                 capabilities: vec![CAPABILITY_DISCOVER.to_string()],
+                authenticated: None,
             }),
             Frame::Register(Register {
                 service: "ssh".into(),
@@ -1090,6 +1134,7 @@ mod tests {
             group_token: "t".into(),
             client_info: "c".into(),
             node_label: None,
+            auth_token: None,
         })
         .encode_payload()
         .unwrap();
@@ -1098,6 +1143,7 @@ mod tests {
         let payload = Frame::HelloOk(HelloOk {
             session_id: 1,
             capabilities: Vec::new(),
+            authenticated: None,
         })
         .encode_payload()
         .unwrap();

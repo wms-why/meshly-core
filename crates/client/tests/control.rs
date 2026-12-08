@@ -79,6 +79,7 @@ async fn subscribe(
         group_token: group_token.to_string(),
         client_info: "meshly-core-client/test".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut send)
     .await?;
@@ -177,11 +178,13 @@ impl ProtocolHandler for FakeControlHandler {
                 Some(FakeStep::ExpectHelloThenHelloOk) => Some(Frame::HelloOk(HelloOk {
                     session_id: 42,
                     capabilities: vec![],
+                    authenticated: None,
                 })),
                 Some(FakeStep::ExpectHelloThenHelloOkWithCapabilities(capabilities)) => {
                     Some(Frame::HelloOk(HelloOk {
                         session_id: 43,
                         capabilities,
+                        authenticated: None,
                     }))
                 }
                 Some(FakeStep::ExpectHelloThenError { code, reason }) => {
@@ -414,7 +417,7 @@ async fn register_with_server_registers_multiple_services_in_order() {
     // Pick arbitrary names; the values don't matter because the fake
     // server never dials back. Registration carries names only — the
     // service kind (expose / static / ssh) is local metadata.
-    let _conn = register_with_server(&client_ep, server_id, &registration(&["ssh", "web"]))
+    let _conn = register_with_server(&client_ep, server_id, &registration(&["ssh", "web"]), None)
         .await
         .expect("register_with_server should succeed");
 
@@ -464,7 +467,7 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
     let (client_ep, _key) = make_client(lookup).await;
 
     // "BAD!" is rejected by the fake server.
-    let err = register_with_server(&client_ep, server_id, &registration(&["ssh", "BAD!"]))
+    let err = register_with_server(&client_ep, server_id, &registration(&["ssh", "BAD!"]), None)
         .await
         .expect_err("register_with_server should fail when one service is rejected");
     let msg = format!("{err:#}");
@@ -501,7 +504,7 @@ async fn an_old_server_does_not_advertise_discovery() {
     let server_id = server_ep.secret_key().public();
     let (client_ep, _key) = make_client(lookup).await;
 
-    let session = register_with_server(&client_ep, server_id, &registration(&["web"]))
+    let session = register_with_server(&client_ep, server_id, &registration(&["web"]), None)
         .await
         .expect("register should succeed against an old server");
     assert!(
@@ -533,7 +536,7 @@ async fn a_group_aware_server_advertises_discovery() {
     let server_id = server_ep.secret_key().public();
     let (client_ep, _key) = make_client(lookup).await;
 
-    let session = register_with_server(&client_ep, server_id, &registration(&["web"]))
+    let session = register_with_server(&client_ep, server_id, &registration(&["web"]), None)
         .await
         .expect("register should succeed");
     assert!(session.supports(CAPABILITY_DISCOVER));

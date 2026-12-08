@@ -191,7 +191,12 @@ impl RelayHandler {
                 .state
                 .session_caps(&scope_key, consumer_node_id)
                 .unwrap_or_default();
-            let ctx = SessionCtx::new(consumer_node_id, scope_key.clone(), caps);
+            let auth = self.state.session_auth(&scope_key, consumer_node_id);
+            let token_revoked = auth
+                .as_ref()
+                .is_some_and(|a| self.state.is_token_revoked(&a.jti));
+            let ctx = SessionCtx::new(consumer_node_id, scope_key.clone(), caps)
+                .with_auth(auth, token_revoked);
             if let Decision::Deny(reason) =
                 self.policy
                     .decide(&ctx, Capability::Relay, &UsageCheck::none())
@@ -209,9 +214,16 @@ impl RelayHandler {
                 );
                 // The connection stays open in this loop, so the frame is
                 // delivered cleanly before the stream shuts down.
+                let reason_text = match reason {
+                    meshly_core_common::policy::DenyReason::NotAuthenticated => "sign-in required",
+                    meshly_core_common::policy::DenyReason::NotEntitled => {
+                        "account plan does not entitle this capability"
+                    }
+                    _ => "relay not permitted by server policy",
+                };
                 let _ = Frame::AuthErr(AuthErr {
                     code: deny_reason_to_auth_code(reason),
-                    reason: "relay not permitted by server policy".into(),
+                    reason: reason_text.into(),
                 })
                 .write_to(&mut consumer_send)
                 .await;

@@ -176,6 +176,8 @@ pub struct Registration {
 #[derive(Debug)]
 pub struct ControlSession {
     pub conn: Connection,
+    /// `HelloOk.authenticated` (None for an older server).
+    pub authenticated: Option<bool>,
     /// `HelloOk.capabilities`. Empty means the server is older than groups
     /// and must not be sent `Discover`.
     pub capabilities: Vec<String>,
@@ -204,6 +206,7 @@ pub async fn register_with_server(
     endpoint: &Endpoint,
     server_node_id: iroh::EndpointId,
     registration: &Registration,
+    auth_token: Option<&str>,
 ) -> Result<ControlSession> {
     let conn = endpoint
         .connect(EndpointAddr::new(server_node_id), b"meshly-core/control")
@@ -216,21 +219,23 @@ pub async fn register_with_server(
         group_token: registration.scope_key.clone(),
         client_info: registration.client_info.clone(),
         node_label: registration.node_label.clone(),
+        auth_token: auth_token.map(str::to_string),
     })
     .write_to(&mut send)
     .await?;
     let hello_ok = Frame::read_from(&mut recv).await?;
-    let capabilities = match hello_ok {
+    let (capabilities, authenticated) = match hello_ok {
         Frame::HelloOk(HelloOk {
             session_id,
             capabilities,
+            authenticated,
         }) => {
             info!(
                 session_id,
                 capabilities = ?capabilities,
                 "server hello-ok received"
             );
-            capabilities
+            (capabilities, authenticated)
         }
         Frame::ControlError { code, reason } => {
             anyhow::bail!("server rejected hello: code={code} reason={reason}");
@@ -278,6 +283,7 @@ pub async fn register_with_server(
             url: None,
             error: None,
             refused: false,
+            code: None,
         };
         match publish_one(&conn, req).await {
             Ok(url) => outcome.url = Some(url),
@@ -288,6 +294,7 @@ pub async fn register_with_server(
                 // transport failure might, so the caller retries it a few
                 // times before giving up.
                 outcome.refused = e.refused;
+                outcome.code = e.code;
             }
         }
         outcomes.push(outcome);
@@ -295,6 +302,7 @@ pub async fn register_with_server(
 
     Ok(ControlSession {
         conn,
+        authenticated,
         capabilities,
         outcomes,
     })
@@ -451,17 +459,22 @@ pub struct PublishOutcome {
     /// connection dying. Such a failure is permanent for this config and
     /// must not be retried on every reconnect.
     pub refused: bool,
+    /// `ControlError.code` when the server refused (e.g. 6 sign-in required).
+    pub code: Option<u16>,
 }
 
 /// A failed `Publish`, split into "the server said no" and "the wire broke".
 struct PublishError {
     message: String,
     refused: bool,
+    code: Option<u16>,
 }
 
+#[allow(dead_code)]
 impl PublishError {
     fn refused(message: String) -> Self {
         Self {
+            code: None,
             message,
             refused: true,
         }
@@ -471,6 +484,7 @@ impl PublishError {
         Self {
             message: format!("{error}"),
             refused: false,
+            code: None,
         }
     }
 }
@@ -497,10 +511,25 @@ async fn publish_one(
             info!(service = %ok.service, url = %ok.url, "public endpoint published");
             Ok(ok.url)
         }
-        Frame::ControlError { code, reason } => Err(PublishError::refused(format!(
-            "server rejected publish({}): code={code} reason={reason}",
-            req.service
-        ))),
+        Frame::ControlError { code, reason } => {
+            // 6 = CONTROL_ERR_AUTH_REQUIRED. Give the user the one action
+            // that fixes it, and keep the group mesh untouched.
+            let message = if code == meshly_core_common::protocol::CONTROL_ERR_AUTH_REQUIRED {
+                "sign-in required (run 'meshly-core-client login')".to_string()
+            } else if code == meshly_core_common::protocol::CONTROL_ERR_CAPABILITY_DENIED {
+                "account plan does not entitle public publishing".to_string()
+            } else {
+                format!(
+                    "server rejected publish({}): code={code} reason={reason}",
+                    req.service
+                )
+            };
+            Err(PublishError {
+                message,
+                refused: true,
+                code: Some(code),
+            })
+        }
         other => Err(PublishError::transport(anyhow::anyhow!(
             "unexpected frame after publish: {other:?}"
         ))),

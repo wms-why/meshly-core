@@ -136,6 +136,24 @@ pub struct ConsumerStatus {
     pub forwarded_streams: u64,
 }
 
+/// P6 sign-in status. Never contains the raw token.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct AuthStatus {
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 pub struct RuntimeStatus {
     /// Aggregate control state, preserved for embedders that only look at
     /// the top-level field. With several groups it reports `Registered` only
@@ -144,6 +162,7 @@ pub struct RuntimeStatus {
     groups: RwLock<BTreeMap<String, GroupStatus>>,
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
     publishers: RwLock<BTreeMap<String, PublisherStatus>>,
+    auth: RwLock<AuthStatus>,
     /// Signalled (coalesced, one permit) after every actual state change.
     ///
     /// The embeddable engine awaits [`RuntimeStatus::changed`] to push a
@@ -166,6 +185,7 @@ impl RuntimeStatus {
             groups: RwLock::new(BTreeMap::new()),
             consumers: RwLock::new(consumers),
             publishers: RwLock::new(BTreeMap::new()),
+            auth: RwLock::new(AuthStatus::default()),
             changed: Notify::new(),
         })
     }
@@ -186,7 +206,27 @@ impl RuntimeStatus {
             groups: self.groups.read().await.clone(),
             consumers: self.consumers.read().await.clone(),
             publishers: self.publishers.read().await.clone(),
+            auth: self.auth.read().await.clone(),
         }
+    }
+
+    /// Replace the P6 sign-in status (never a raw token).
+    pub async fn set_auth(&self, auth: AuthStatus) {
+        *self.auth.write().await = auth;
+        self.touch();
+    }
+
+    /// Attach/replace only the sign-in warning, preserving the decoded
+    /// credential metadata written by the control loop.
+    pub async fn set_auth_warning(&self, warning: Option<String>) {
+        {
+            let mut auth = self.auth.write().await;
+            if auth.warning == warning {
+                return;
+            }
+            auth.warning = warning;
+        }
+        self.touch();
     }
 
     /// Pre-populate one joined group so `--status` lists it before the first
@@ -379,6 +419,8 @@ pub struct RuntimeSnapshot {
     /// Public (`uuid`) endpoints requested by this client, keyed by service
     /// name. Empty for a client that never set `uuid`.
     pub publishers: BTreeMap<String, PublisherStatus>,
+    /// P6 sign-in / entitlement status; default `signed_in: false`.
+    pub auth: AuthStatus,
 }
 
 /// Fold per-group states into the embedder-facing aggregate.

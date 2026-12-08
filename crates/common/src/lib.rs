@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod alpn;
+pub mod auth;
 pub mod config;
 pub mod endpoint;
 pub mod group;
