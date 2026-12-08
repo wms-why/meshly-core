@@ -79,6 +79,13 @@ pub struct RootConfig {
     /// `mode` key**: the server mode comes only from a verified licence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<LicenseConfig>,
+    /// Server-only: the admin control plane (`[admin]`).
+    ///
+    /// Absent means "local admin under the default state directory, no remote
+    /// listener". `[admin]` in a client config is rejected by
+    /// `validate_client`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<AdminConfig>,
 
     // ---- client-only fields ----
     /// Client-only: server's Iroh NodeID (hex).
@@ -132,6 +139,7 @@ impl std::fmt::Debug for RootConfig {
             .field("publish", &self.publish)
             .field("policy", &self.policy)
             .field("license", &self.license)
+            .field("admin", &self.admin)
             .field("server_node_id", &self.server_node_id)
             .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
             .field("join", &self.join)
@@ -288,6 +296,77 @@ pub struct PolicyConfig {
     pub quotas: QuotaConfig,
     #[serde(default)]
     pub publish: PublishPolicySection,
+}
+
+/// Server-side: `[admin]` — the local and managed-remote control plane.
+///
+/// The local binding (Unix socket and/or loopback TCP) is always available
+/// under the Free `admin` capability. The public `listen` binding is
+/// **managed-only**: a standalone server must refuse to start with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    /// Directory for the persisted `policy.json` and the default
+    /// `admin.sock`. Defaults to `<config_dir>/meshly-core/state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    /// Start the local admin listener. Default `true`; only an explicit
+    /// `false` turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_enabled: Option<bool>,
+    /// Unix-domain socket path. Defaults to `<state_dir>/admin.sock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_socket: Option<PathBuf>,
+    /// Optional loopback TCP binding for local admin (Windows compatibility,
+    /// and `ctl --url http://127.0.0.1:PORT`). Must be a loopback address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_listen: Option<SocketAddr>,
+    /// Public HTTPS admin binding. **Managed-only**; requires TLS and a web
+    /// request-signing public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+    /// PEM certificate chain for the remote listener. Requires `tls_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for the remote listener. Requires `tls_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Source networks whose `X-Forwarded-For`/`CF-Connecting-IP` is believed.
+    /// Empty (the default) means never trust proxy headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_cidrs: Vec<String>,
+    /// 64-hex Ed25519 public key the web control plane signs requests with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+impl AdminConfig {
+    /// Whether the local admin listener should start.
+    pub fn local_enabled(&self) -> bool {
+        self.local_enabled.unwrap_or(true)
+    }
+
+    /// Parsed `trusted_cidrs`; typos are rejected by `validate_server`.
+    pub fn trusted_proxies(&self) -> Vec<crate::net::IpCidr> {
+        self.trusted_cidrs
+            .iter()
+            .filter_map(|s| crate::net::IpCidr::parse(s).ok())
+            .collect()
+    }
+
+    /// Resolve the state directory.
+    pub fn state_dir(&self) -> Option<PathBuf> {
+        self.state_dir
+            .clone()
+            .or_else(|| dirs::config_dir().map(|base| base.join("meshly-core").join("state")))
+    }
+
+    /// Resolve the local Unix socket path (`None` on platforms without one).
+    pub fn local_socket(&self) -> Option<PathBuf> {
+        self.local_socket
+            .clone()
+            .or_else(|| self.state_dir().map(|d| d.join("admin.sock")))
+    }
 }
 
 /// Server-side: `[license]`.
@@ -652,7 +731,7 @@ impl HttpConfig {
 /// v1 does not use these rows as an allow-list — any group member may publish
 /// its own service. They exist so an operator can clamp a specific endpoint
 /// once its uuid is known.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishPolicyConfig {
     /// Public uuid (canonical lowercase v4, 36 chars).
@@ -979,7 +1058,8 @@ impl RootConfig {
         let has_server_fields = !self.groups.is_empty()
             || self.groups_policy.is_some()
             || self.policy.is_some()
-            || self.license.is_some();
+            || self.license.is_some()
+            || self.admin.is_some();
         let has_client_fields = self.server_node_id.is_some()
             || self.group_token.is_some()
             || !self.join.is_empty()
@@ -991,14 +1071,14 @@ impl RootConfig {
 
         if has_server_fields && has_client_fields {
             return Err(v(
-                "config mixes server ([[group]] / [groups] / [policy] / [license]) and client \
+                "config mixes server ([[group]] / [groups] / [policy] / [license] / [admin]) and client \
                  ([[expose]] / [[consume]] / [[join]]) fields"
                     .into(),
             ));
         }
         if !has_server_fields && !has_client_fields {
             return Err(v(
-                "config defines no [[group]], [groups], [policy], [license], [[join]], \
+                "config defines no [[group]], [groups], [policy], [license], [admin], [[join]], \
                  [[expose]], or [[consume]] sections"
                     .into(),
             ));
@@ -1118,6 +1198,60 @@ impl RootConfig {
             policy
                 .to_policy()
                 .map_err(|err| v(format!("policy: {err}")))?;
+        }
+
+        // `[admin]`: a loopback-only local listener, and a remote listener
+        // that is TLS + signature mandatory. Refusing a plaintext public admin
+        // port here is the whole point of the section.
+        if let Some(admin) = &self.admin {
+            if let Some(addr) = admin.local_listen
+                && !addr.ip().is_loopback()
+            {
+                return Err(v(format!(
+                    "[admin].local_listen {addr} must be a loopback address                      (use [admin].listen for the managed remote binding)"
+                )));
+            }
+            match (&admin.tls_cert, &admin.tls_key) {
+                (Some(_), None) => {
+                    return Err(v("[admin].tls_cert requires [admin].tls_key".into()));
+                }
+                (None, Some(_)) => {
+                    return Err(v("[admin].tls_key requires [admin].tls_cert".into()));
+                }
+                _ => {}
+            }
+            if admin.listen.is_some() {
+                if admin.tls_cert.is_none() || admin.tls_key.is_none() {
+                    return Err(v(
+                        "[admin].listen requires [admin].tls_cert and [admin].tls_key; \
+                         plaintext remote admin is refused"
+                            .into(),
+                    ));
+                }
+                if admin.public_key.is_none() {
+                    return Err(v(
+                        "[admin].listen requires [admin].public_key; remote requests must \
+                         carry a verifiable signature"
+                            .into(),
+                    ));
+                }
+            }
+            if let Some(public_key) = &admin.public_key {
+                crate::admin::parse_verifying_key_hex(public_key)
+                    .map_err(|err| v(format!("[admin].public_key {public_key:?}: {err}")))?;
+            }
+            for entry in &admin.trusted_cidrs {
+                crate::net::IpCidr::parse(entry)
+                    .map_err(|err| v(format!("[admin].trusted_cidrs {entry:?}: {err}")))?;
+            }
+            if admin.local_enabled() && admin.local_listen.is_none() && admin.state_dir().is_none()
+            {
+                return Err(v(
+                    "[admin] local admin is enabled but has neither a socket path nor a \
+                     loopback TCP address"
+                        .into(),
+                ));
+            }
         }
 
         // Each [[relay.rate_override]] entry must reference a valid
@@ -1256,6 +1390,13 @@ impl RootConfig {
             return Err(v(
                 "[license] is server-only and must not appear in client configs; \
                  only a server has an offline licence"
+                    .into(),
+            ));
+        }
+        if self.admin.is_some() {
+            return Err(v(
+                "[admin] is server-only and must not appear in client configs; \
+                 the control plane is administered on the server host"
                     .into(),
             ));
         }
@@ -1465,6 +1606,7 @@ impl RootConfig {
             || self.groups_policy.is_some()
             || self.policy.is_some()
             || self.license.is_some()
+            || self.admin.is_some()
     }
 
     /// Names of the groups this client joins, in config order.
@@ -3884,6 +4026,121 @@ shared_secret = "s"
         let err = RootConfig::load_from_str(bad).unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("allow_adhoc"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // -- P4 admin ---------------------------------------------------------
+
+    fn server_with_admin(admin: &str) -> String {
+        format!("[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[admin]\n{admin}\n")
+    }
+
+    #[test]
+    fn admin_parses_defaults_and_resolves_state_dir() {
+        let cfg = RootConfig::load_from_str(&server_with_admin("")).unwrap();
+        let admin = cfg.admin.as_ref().unwrap();
+        assert!(admin.local_enabled());
+        assert!(admin.state_dir().unwrap().ends_with("meshly-core/state"));
+        assert!(admin.local_socket().unwrap().ends_with("admin.sock"));
+        assert!(admin.trusted_proxies().is_empty());
+    }
+
+    #[test]
+    fn admin_defaults_apply_without_an_admin_section() {
+        let cfg =
+            RootConfig::load_from_str("[[group]]\nname = \"home\"\ngroup_token = \"t\"\n").unwrap();
+        assert!(cfg.admin.is_none());
+        let default = AdminConfig::default();
+        assert!(default.local_enabled());
+        // The server resolves `AdminConfig::default()` so local admin and
+        // `<state_dir>/policy.json` are on even without `[admin]`.
+        assert!(default.local_socket().is_some());
+        assert!(default.state_dir().unwrap().ends_with("meshly-core/state"));
+    }
+
+    #[test]
+    fn admin_is_server_only() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "legacy"
+
+[admin]
+local_listen = "127.0.0.1:9000"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#;
+        let err = RootConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("server-only") || s.contains("mixes"), "msg: {s}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn admin_local_listen_must_be_loopback() {
+        let err = RootConfig::load_from_str(&server_with_admin("local_listen = \"0.0.0.0:9000\""))
+            .unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("loopback"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        RootConfig::load_from_str(&server_with_admin("local_listen = \"127.0.0.1:9000\""))
+            .expect("loopback local_listen is fine");
+        RootConfig::load_from_str(&server_with_admin("local_listen = \"[::1]:9000\""))
+            .expect("IPv6 loopback is fine");
+    }
+
+    #[test]
+    fn admin_remote_listen_requires_tls_and_public_key() {
+        let cases = [
+            ("listen = \"0.0.0.0:9443\"", "tls_cert"),
+            (
+                "listen = \"0.0.0.0:9443\"\ntls_cert = \"/tmp/c\"\ntls_key = \"/tmp/k\"",
+                "public_key",
+            ),
+        ];
+        for (body, needle) in cases {
+            let err = RootConfig::load_from_str(&server_with_admin(body)).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => assert!(s.contains(needle), "{needle}: {s}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // Half-set TLS is refused even without `listen`.
+        let err =
+            RootConfig::load_from_str(&server_with_admin("tls_cert = \"/tmp/c\"")).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Validate(ref s) if s.contains("tls_key")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn admin_public_key_must_parse() {
+        let err = RootConfig::load_from_str(&server_with_admin("public_key = \"not-a-key\""))
+            .unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("public_key"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let key = "11".repeat(32);
+        RootConfig::load_from_str(&server_with_admin(&format!("public_key = \"{key}\"")))
+            .expect("64-hex key parses");
+    }
+
+    #[test]
+    fn admin_trusted_cidrs_are_validated() {
+        let err = RootConfig::load_from_str(&server_with_admin("trusted_cidrs = [\"not-a-cidr\"]"))
+            .unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("trusted_cidrs"), "msg: {s}"),
             other => panic!("unexpected {other:?}"),
         }
     }

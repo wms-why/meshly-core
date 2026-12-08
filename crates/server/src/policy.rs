@@ -51,6 +51,10 @@ pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub struct PolicyEngine {
     base: RwLock<Policy>,
     license: RwLock<LicenseState>,
+    /// The live `[[publish]]` rows. Under `admission = "open"` they are
+    /// limits; under `"allowlist"` they are the admission key. Shared so a
+    /// remote policy bundle and `--status` see the same rows.
+    publish_allowlist: RwLock<Vec<PublishPolicyConfig>>,
     /// `true` when the base capability set is an explicit operator/P4 choice,
     /// including an explicit set equal to the Free defaults (which must then
     /// **not** be elevated by a licence).
@@ -170,6 +174,7 @@ impl PolicyEngine {
         Arc::new(Self {
             base: RwLock::new(base_policy),
             license: RwLock::new(license),
+            publish_allowlist: RwLock::new(Vec::new()),
             explicit_capabilities: AtomicBool::new(explicit),
             clock,
         })
@@ -198,6 +203,23 @@ impl PolicyEngine {
         match self.license.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The live `[[publish]]` rows.
+    pub fn publish_allowlist(&self) -> Vec<PublishPolicyConfig> {
+        match self.publish_allowlist.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replace the live `[[publish]]` rows (local config at startup, remote
+    /// bundle from the admin API).
+    pub fn set_publish_allowlist(&self, rows: Vec<PublishPolicyConfig>) {
+        match self.publish_allowlist.write() {
+            Ok(mut guard) => *guard = rows,
+            Err(poisoned) => *poisoned.into_inner() = rows,
         }
     }
 

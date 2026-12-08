@@ -1,0 +1,928 @@
+//! The v1 admin control plane: local Unix socket / loopback TCP and the
+//! managed-only public HTTPS binding.
+//!
+//! One router serves six endpoints (`docs/control-protocol.md`). The local
+//! binding is Free (`capability admin`) and unauthenticated because it is a
+//! `0600` socket or a loopback port. The remote binding is managed-only and
+//! requires an Ed25519 signature on every request, a ±300 s timestamp, and a
+//! nonce that has not been seen before.
+//!
+//! Nothing here logs or echoes a full `scope_key`, a signing key, or a stack
+//! trace: error responses are fixed JSON objects.
+#![allow(clippy::result_large_err)]
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use dashmap::DashMap;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use iroh::EndpointId;
+use meshly_core_common::admin::{
+    ADMIN_REPLAY_WINDOW_SECS, AdminCommandRequest, AdminPolicyBundle, RevocationKind,
+    RevocationRequest, UpsertGroupRequest, verify_request_signature,
+};
+use meshly_core_common::canonical_node_id;
+use meshly_core_common::config::HttpConfig;
+use meshly_core_common::policy::{Capability, Decision};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::audit::AuditLog;
+use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
+use crate::registry::ServerState;
+use crate::store::{self, PolicyStore};
+
+/// Hard cap on an admin request body (the web sends small JSON documents).
+pub const MAX_ADMIN_BODY_BYTES: usize = 1024 * 1024;
+
+/// Per-IP token bucket for the remote binding.
+const BUCKET_BURST: f64 = 60.0;
+const BUCKET_REFILL_PER_SEC: f64 = 10.0;
+/// Hard cap on tracked source IPs (`http.rs` uses the same lesson: never let a
+/// flood turn a rate-limit table into an OOM).
+const MAX_ADMIN_IPS: usize = 65_536;
+/// Hard cap on cached nonces; above this the cache is pruned, and if it is
+/// still full the request fails closed.
+const MAX_REPLAY_ENTRIES: usize = 100_000;
+/// Idle age after which a per-IP bucket is swept.
+const BUCKET_IDLE_SECS: u64 = 600;
+
+/// Resolved `[admin]` listener settings.
+#[derive(Debug, Clone)]
+pub struct AdminListeners {
+    pub state_dir: PathBuf,
+    pub local_enabled: bool,
+    pub local_socket: Option<PathBuf>,
+    pub local_listen: Option<SocketAddr>,
+    pub remote: Option<SocketAddr>,
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+    pub public_key: Option<ed25519_dalek::VerifyingKey>,
+}
+
+impl AdminListeners {
+    /// Resolve from the config, loading the remote TLS material.
+    pub fn resolve(cfg: &meshly_core_common::config::AdminConfig) -> Result<Self> {
+        let state_dir = cfg
+            .state_dir()
+            .context("could not resolve [admin].state_dir")?;
+        let tls = match (&cfg.listen, &cfg.tls_cert, &cfg.tls_key) {
+            (Some(_), Some(cert), Some(key)) => {
+                Some(crate::tls::load_tls(cert, key).context("load admin TLS")?)
+            }
+            _ => None,
+        };
+        let public_key = match &cfg.public_key {
+            Some(hex) => Some(
+                meshly_core_common::admin::parse_verifying_key_hex(hex)
+                    .context("[admin].public_key")?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            state_dir,
+            local_enabled: cfg.local_enabled(),
+            local_socket: cfg.local_socket(),
+            local_listen: cfg.local_listen,
+            remote: cfg.listen,
+            tls,
+            trusted_proxies: cfg.trusted_proxies(),
+            public_key,
+        })
+    }
+}
+
+/// Shared router state.
+pub struct AdminServer {
+    pub node_id: EndpointId,
+    pub state: Arc<ServerState>,
+    pub policy: Arc<PolicyEngine>,
+    pub audit: Arc<AuditLog>,
+    pub store: Arc<PolicyStore>,
+    pub http: Option<HttpConfig>,
+    pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+    /// Verifying key for the managed remote binding, when configured.
+    pub remote_key: Option<ed25519_dalek::VerifyingKey>,
+    pub replay: DashMap<String, i64>,
+    buckets: DashMap<IpAddr, Bucket>,
+    /// Serialises check-`rev` → validate → persist → apply. Never held across
+    /// an `.await`: `apply_policy` is a synchronous function.
+    policy_write_lock: std::sync::Mutex<()>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl AdminServer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        node_id: EndpointId,
+        state: Arc<ServerState>,
+        policy: Arc<PolicyEngine>,
+        audit: Arc<AuditLog>,
+        store: Arc<PolicyStore>,
+        http: Option<HttpConfig>,
+        trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+        remote_key: Option<ed25519_dalek::VerifyingKey>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node_id,
+            state,
+            policy,
+            audit,
+            store,
+            http,
+            trusted_proxies,
+            remote_key,
+            replay: DashMap::new(),
+            buckets: DashMap::new(),
+            policy_write_lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    fn node_id_hex(&self) -> String {
+        canonical_node_id(&self.node_id)
+    }
+
+    // -------------------------------------------------------------------
+    // Listeners
+    // -------------------------------------------------------------------
+
+    /// Bind the Unix socket (Unix only), set `0600`, and serve.
+    #[cfg(unix)]
+    pub async fn spawn_local_socket(
+        self: Arc<Self>,
+        path: PathBuf,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create admin socket dir {}", parent.display()))?;
+        }
+        // A stale socket from a crashed process is not a bind error.
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = tokio::net::UnixListener::bind(&path)
+            .with_context(|| format!("bind admin socket {}", path.display()))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod admin socket {}", path.display()))?;
+        info!(socket = %path.display(), "admin: local unix socket listening");
+        self.serve_unix(listener, cancel, path).await;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub async fn spawn_local_socket(
+        self: Arc<Self>,
+        path: PathBuf,
+        _cancel: CancellationToken,
+    ) -> Result<()> {
+        warn!(socket = %path.display(), "admin: unix sockets are not supported on this platform");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn serve_unix(
+        self: Arc<Self>,
+        listener: tokio::net::UnixListener,
+        cancel: CancellationToken,
+        path: PathBuf,
+    ) {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    warn!(err = %e, "admin socket accept failed");
+                    continue;
+                }
+            };
+            let server = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve_io(stream).await {
+                    debug!(err = %e, "admin socket connection ended");
+                }
+            });
+        }
+        let _ = std::fs::remove_file(&path);
+        info!("admin: local unix socket stopped");
+    }
+
+    /// Serve plain HTTP on a loopback TCP address.
+    pub async fn serve_loopback(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind admin local TCP {addr}"))?;
+        info!(listen = %addr, "admin: local TCP listening");
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let (stream, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!(err = %e, "admin local accept failed");
+                    continue;
+                }
+            };
+            let server = self.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                if let Err(e) = server.serve_http(io, peer, false).await {
+                    debug!(err = %e, "admin local connection ended");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Serve the managed remote binding (TLS is mandatory, enforced by the
+    /// config validator and again here).
+    pub async fn serve_remote(
+        self: Arc<Self>,
+        addr: SocketAddr,
+        tls: Arc<rustls::ServerConfig>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind admin remote {addr}"))?;
+        info!(listen = %addr, "admin: managed remote HTTPS listening");
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let (stream, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!(err = %e, "admin remote accept failed");
+                    continue;
+                }
+            };
+            let server = self.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let stream =
+                    match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            debug!(err = %e, "admin TLS handshake failed");
+                            return;
+                        }
+                        Err(_) => {
+                            debug!("admin TLS handshake timed out");
+                            return;
+                        }
+                    };
+                let io = TokioIo::new(stream);
+                if let Err(e) = server.serve_http(io, peer, true).await {
+                    debug!(err = %e, "admin remote connection ended");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn serve_io(self: Arc<Self>, stream: tokio::net::UnixStream) -> Result<()> {
+        let peer = loopback_peer();
+        self.serve_http(TokioIo::new(stream), peer, false).await
+    }
+
+    // -------------------------------------------------------------------
+    // HTTP
+    // -------------------------------------------------------------------
+
+    async fn serve_http<I>(
+        self: Arc<Self>,
+        io: TokioIo<I>,
+        peer: SocketAddr,
+        remote: bool,
+    ) -> Result<()>
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let server = self.clone();
+        let service = service_fn(move |req: Request<Incoming>| {
+            let server = server.clone();
+            async move { Ok::<_, Infallible>(server.handle(req, peer, remote).await) }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .serve_connection(io, service)
+            .await
+            .context("admin HTTP connection")
+    }
+
+    async fn handle(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        remote: bool,
+    ) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| path.clone());
+        debug!(method = %method, path = %path, remote, "admin request");
+
+        // Capability gates run before parsing/auth so an expired managed
+        // licence answers 403 immediately, even to a signed request.
+        if remote {
+            if !(self.policy.effective_mode() == meshly_core_common::license::ServerMode::Managed
+                && self.policy.current().allows(Capability::AdminRemote))
+            {
+                return err(StatusCode::FORBIDDEN, "not_licensed");
+            }
+            let client_ip = self.client_ip(&req, peer);
+            if !self.allow_bucket(client_ip) {
+                return err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            }
+        } else if !self.policy.current().allows(Capability::Admin) {
+            return err(StatusCode::FORBIDDEN, "policy_denied");
+        }
+
+        let (parts, body) = req.into_parts();
+        let body = match Limited::new(body, MAX_ADMIN_BODY_BYTES).collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(e) => {
+                return if e
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    err(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
+                } else {
+                    // Truncated or aborted stream: a client error, not 413.
+                    err(StatusCode::BAD_REQUEST, "bad_request")
+                };
+            }
+        };
+        if remote && let Err(resp) = self.verify_remote(&parts, &body, &path_and_query) {
+            return resp;
+        }
+
+        let result = match (&method, path.as_str()) {
+            (&Method::POST, "/admin/v1/policy") => self.apply_policy(&body),
+            (&Method::GET, "/admin/v1/snapshot") => Ok(json_response(
+                StatusCode::OK,
+                crate::status::admin_snapshot(
+                    &self.state,
+                    &self.node_id_hex(),
+                    self.http.as_ref(),
+                    &self.policy,
+                    &self.audit,
+                ),
+            )),
+            (&Method::GET, "/admin/v1/audit") => self.audit_events(parts.uri.query()),
+            (&Method::POST, "/admin/v1/command") => self.run_command(&body),
+            (&Method::POST, "/admin/v1/groups") => self.upsert_group(&body),
+            (&Method::DELETE, p) if p.starts_with("/admin/v1/groups/") => {
+                let scope = p.trim_start_matches("/admin/v1/groups/");
+                self.delete_group(scope, parts.uri.query())
+            }
+            (&Method::POST, "/admin/v1/revocations") => self.revoke(&body),
+            _ => Err(ApiError::not_found("unknown endpoint")),
+        };
+
+        match result {
+            Ok(resp) => resp,
+            Err(e) => {
+                let status = e.status;
+                if status.is_client_error() {
+                    debug!(status = status.as_u16(), error = %e.code, "admin request rejected");
+                } else {
+                    warn!(status = status.as_u16(), error = %e.code, "admin request failed");
+                }
+                let mut body = json!({ "error": e.code });
+                if let Some(extra) = e.extra {
+                    body = extra;
+                }
+                json_response(status, body)
+            }
+        }
+    }
+
+    /// Verify the Ed25519 signature over the canonical message for `parts`
+    /// and `body`, then reject a replayed nonce.
+    fn verify_remote(
+        &self,
+        parts: &hyper::http::request::Parts,
+        body: &[u8],
+        path_and_query: &str,
+    ) -> Result<(), Response<Full<Bytes>>> {
+        let Some(key) = self.remote_key.as_ref() else {
+            return Err(err(StatusCode::FORBIDDEN, "not_licensed"));
+        };
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let missing = |code: &str| err(StatusCode::UNAUTHORIZED, code);
+        let Some(ts) =
+            header(meshly_core_common::admin::HEADER_TIMESTAMP).and_then(|s| s.parse::<i64>().ok())
+        else {
+            return Err(missing("missing_timestamp"));
+        };
+        let Some(nonce) = header(meshly_core_common::admin::HEADER_NONCE) else {
+            return Err(missing("missing_nonce"));
+        };
+        let Some(sig) = header(meshly_core_common::admin::HEADER_SIGNATURE) else {
+            return Err(missing("missing_signature"));
+        };
+        let method = parts.method.as_str();
+        if verify_request_signature(
+            key,
+            method,
+            path_and_query,
+            ts,
+            &nonce,
+            body,
+            &self.node_id_hex(),
+            &sig,
+            meshly_core_common::admin::now_secs(),
+        )
+        .is_err()
+        {
+            return Err(err(StatusCode::UNAUTHORIZED, "bad_signature"));
+        }
+        // Replay cache: the same nonce inside twice the window is refused.
+        // `entry` makes the check-and-insert atomic, so two concurrent copies
+        // of one signed request cannot both pass a separate `get`.
+        let now = meshly_core_common::admin::now_secs();
+        if self.replay.len() >= MAX_REPLAY_ENTRIES {
+            let cutoff = now - ADMIN_REPLAY_WINDOW_SECS * 2;
+            self.replay.retain(|_, ts| *ts > cutoff);
+            if self.replay.len() >= MAX_REPLAY_ENTRIES {
+                // Fail closed rather than grow without bound.
+                return Err(err(StatusCode::SERVICE_UNAVAILABLE, "replay_cache_full"));
+            }
+        }
+        match self.replay.entry(nonce) {
+            dashmap::mapref::entry::Entry::Occupied(mut known) => {
+                if (now - *known.get()).abs() <= ADMIN_REPLAY_WINDOW_SECS * 2 {
+                    return Err(err(StatusCode::UNAUTHORIZED, "replayed_nonce"));
+                }
+                known.insert(now);
+            }
+            dashmap::mapref::entry::Entry::Vacant(free) => {
+                free.insert(now);
+            }
+        }
+        Ok(())
+    }
+
+    fn client_ip(&self, req: &Request<Incoming>, peer: SocketAddr) -> IpAddr {
+        let trusted = self
+            .trusted_proxies
+            .iter()
+            .any(|cidr| cidr.contains(peer.ip()));
+        if trusted {
+            // Prefer the header the trusted edge sets itself.
+            if let Some(cf) = req
+                .headers()
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return cf;
+            }
+            // Fallback: the **last** X-Forwarded-For element was appended by
+            // the trusted proxy. The leftmost one is attacker-supplied and
+            // rotating it would defeat the per-IP bucket.
+            if let Some(forwarded) = req
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next_back())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return forwarded;
+            }
+        }
+        peer.ip()
+    }
+
+    fn allow_bucket(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        if !self.buckets.contains_key(&ip) && self.buckets.len() >= MAX_ADMIN_IPS {
+            let cutoff = now.checked_sub(Duration::from_secs(BUCKET_IDLE_SECS));
+            if let Some(cutoff) = cutoff {
+                self.buckets.retain(|_, b| b.last >= cutoff);
+            }
+            if self.buckets.len() >= MAX_ADMIN_IPS {
+                // Fail closed: a new source IP is refused until space frees up.
+                return false;
+            }
+        }
+        let mut entry = self.buckets.entry(ip).or_insert(Bucket {
+            tokens: BUCKET_BURST,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(entry.last).as_secs_f64();
+        entry.tokens = (entry.tokens + elapsed * BUCKET_REFILL_PER_SEC).min(BUCKET_BURST);
+        entry.last = now;
+        if entry.tokens < 1.0 {
+            return false;
+        }
+        entry.tokens -= 1.0;
+        true
+    }
+
+    // -------------------------------------------------------------------
+    // Endpoint handlers
+    // -------------------------------------------------------------------
+
+    fn apply_policy(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+        let bundle: AdminPolicyBundle = serde_json::from_slice(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
+
+        // One writer at a time: check-rev → validate-all → persist → apply.
+        // The lock is a `std::sync::Mutex` and nothing here awaits, so it is
+        // never held across a suspension point.
+        let _guard = match self.policy_write_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        // Validate everything (policy, allowlist rows, managed groups) before
+        // touching the engine or the disk, so a bad bundle is a pure 400.
+        store::validate_bundle(&self.state, &bundle).map_err(ApiError::bad_request)?;
+
+        let current_rev = self.policy.current().rev;
+        if bundle.policy.rev <= current_rev {
+            return Err(ApiError {
+                status: StatusCode::CONFLICT,
+                code: "stale_rev".into(),
+                extra: Some(json!({
+                    "error": "stale_rev",
+                    "current_rev": current_rev,
+                    "received_rev": bundle.policy.rev,
+                })),
+            });
+        }
+        let rev = bundle.policy.rev;
+
+        // Persist first: if the disk write fails, live state is untouched and
+        // memory cannot diverge from the file that survives a restart.
+        if let Err(e) = self.store.save(&bundle) {
+            warn!(err = %e, "admin: policy bundle persistence failed; live state unchanged");
+            return Err(ApiError::internal("persist_failed"));
+        }
+        if let Err(e) = store::apply_bundle(&self.state, &self.policy, &bundle) {
+            // Validation passed and the file is written, so this is a bug or
+            // a lock failure; make it loud but do not pretend it applied.
+            warn!(err = %e, "admin: validated bundle failed to apply");
+            return Err(ApiError::internal("apply_failed"));
+        }
+        info!(rev, "admin: policy bundle persisted and applied");
+        Ok(json_response(
+            StatusCode::OK,
+            json!({"ok": true, "rev": rev}),
+        ))
+    }
+
+    fn audit_events(&self, query: Option<&str>) -> Result<Response<Full<Bytes>>, ApiError> {
+        // §2: `audit-export` is a Pro capability. On Free this answers
+        // `403 not_licensed`; Pro and Managed both succeed.
+        let ctx = SessionCtx::new(self.node_id, String::new(), self.policy.session_caps());
+        if let Decision::Deny(reason) =
+            self.policy
+                .decide(&ctx, Capability::AuditExport, &UsageCheck::none())
+        {
+            let code = match reason {
+                meshly_core_common::policy::DenyReason::NotLicensed => "not_licensed",
+                _ => "policy_denied",
+            };
+            return Err(ApiError::forbidden(code));
+        }
+        let since = query
+            .and_then(|q| query_param(q, "since"))
+            .map(|v| v.parse::<u64>())
+            .transpose()
+            .map_err(|_| ApiError::bad_request("invalid since cursor"))?
+            .unwrap_or(0);
+        let events = self.audit.events_since(since);
+        Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "events": events,
+                "latest_seq": self.audit.latest_seq(),
+                "retained": self.audit.retained(),
+            }),
+        ))
+    }
+
+    fn run_command(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+        let cmd: AdminCommandRequest = serde_json::from_slice(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
+        match cmd {
+            AdminCommandRequest::Kick { node_id, scope_key } => {
+                let node = meshly_core_common::parse_endpoint_id(&node_id)
+                    .ok_or_else(|| ApiError::bad_request("invalid node_id"))?;
+                if let Some(scope) = &scope_key
+                    && self.state.group_by_scope_key(scope).is_none()
+                {
+                    return Err(ApiError::not_found("unknown scope_key"));
+                }
+                let kicked = self.state.kick_node(node, scope_key.as_deref());
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "kicked": kicked}),
+                ))
+            }
+            AdminCommandRequest::Unpublish { uuid } => {
+                let removed = self.state.unpublish_by_uuid(&uuid);
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "removed": removed}),
+                ))
+            }
+            AdminCommandRequest::RotateGroupToken {
+                old_scope_key,
+                new_scope_key,
+                display_name,
+                reason,
+            } => {
+                let group = self
+                    .state
+                    .rotate_group_scope(
+                        &old_scope_key,
+                        &new_scope_key,
+                        display_name.as_deref(),
+                        reason.as_deref(),
+                    )
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "name": group.display_name(),
+                        "new_scope_key_prefix": meshly_core_common::redact_scope_key(&new_scope_key),
+                    }),
+                ))
+            }
+            AdminCommandRequest::SetRelayRate {
+                stream_id,
+                node_id,
+                bytes_per_sec,
+            } => {
+                if stream_id.is_none() && node_id.is_none() {
+                    return Err(ApiError::bad_request("stream_id or node_id is required"));
+                }
+                let node = match node_id.as_deref() {
+                    Some(id) => Some(
+                        meshly_core_common::parse_endpoint_id(id)
+                            .ok_or_else(|| ApiError::bad_request("invalid node_id"))?,
+                    ),
+                    None => None,
+                };
+                let applied = self.state.set_relay_rate(stream_id, node, bytes_per_sec);
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "applied": applied}),
+                ))
+            }
+        }
+    }
+
+    fn upsert_group(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+        let req: UpsertGroupRequest = serde_json::from_slice(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
+        let group = self
+            .state
+            .upsert_managed_group(&req.scope_key, &req.display_name)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "name": group.display_name(),
+                "scope_key_prefix": meshly_core_common::redact_scope_key(&req.scope_key),
+            }),
+        ))
+    }
+
+    fn delete_group(
+        &self,
+        scope: &str,
+        query: Option<&str>,
+    ) -> Result<Response<Full<Bytes>>, ApiError> {
+        // Path segments may arrive percent-encoded; `g1:<hex>` has no reserved
+        // characters, but `%3A` is common from URL builders.
+        let scope = percent_decode(scope);
+        let revoke = query
+            .and_then(|q| query_param(q, "revoke"))
+            .is_some_and(|v| v == "true" || v == "1");
+        let reason = query
+            .and_then(|q| query_param(q, "reason"))
+            .map(|raw| percent_decode(&raw))
+            .unwrap_or_default();
+        let removed = self.state.delete_managed_group(&scope, revoke, &reason);
+        if !removed {
+            return Err(ApiError::not_found("managed group not found"));
+        }
+        Ok(json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "deleted": true,
+                "revoked": revoke,
+                "scope_key_prefix": meshly_core_common::redact_scope_key(&scope),
+            }),
+        ))
+    }
+
+    fn revoke(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+        let req: RevocationRequest = serde_json::from_slice(body)
+            .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
+        let reason = req.reason.as_deref().unwrap_or("revoked by admin");
+        match req.kind {
+            RevocationKind::Scope => {
+                self.state.revoke_scope(&req.target, reason);
+                let kicked = self.state.kick_scope(&req.target);
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "kicked": kicked}),
+                ))
+            }
+            RevocationKind::Token => {
+                self.state.revoke_token(&req.target, reason, req.expires_at);
+                let kicked = self.state.kick_scope(&req.target);
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "kicked": kicked}),
+                ))
+            }
+            RevocationKind::Node => {
+                let node = meshly_core_common::parse_endpoint_id(&req.target)
+                    .ok_or_else(|| ApiError::bad_request("invalid node_id"))?;
+                self.state.revoke_node(node, reason, req.expires_at);
+                let kicked = self.state.kick_node(node, None);
+                Ok(json_response(
+                    StatusCode::OK,
+                    json!({"ok": true, "kicked": kicked}),
+                ))
+            }
+        }
+    }
+}
+
+fn loopback_peer() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()),
+        )))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}"))))
+}
+
+fn err(status: StatusCode, code: &str) -> Response<Full<Bytes>> {
+    json_response(status, json!({ "error": code }))
+}
+
+/// An endpoint failure. `code` is a fixed, non-sensitive string.
+struct ApiError {
+    status: StatusCode,
+    code: String,
+    extra: Option<Value>,
+}
+
+impl ApiError {
+    fn bad_request(code: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: code.into(),
+            extra: None,
+        }
+    }
+    fn forbidden(code: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: code.into(),
+            extra: None,
+        }
+    }
+    fn not_found(code: &str) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: code.into(),
+            extra: None,
+        }
+    }
+    fn internal(code: &str) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: code.into(),
+            extra: None,
+        }
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bind and serve every configured local/remote binding.
+///
+/// Returns the join handles so `main` can cancel and await them on shutdown.
+pub fn spawn_all(
+    server: Arc<AdminServer>,
+    listeners: &AdminListeners,
+    cancel: CancellationToken,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    if listeners.local_enabled {
+        #[cfg(unix)]
+        if let Some(socket) = listeners.local_socket.clone() {
+            let server = server.clone();
+            let cancel = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = server.spawn_local_socket(socket, cancel).await {
+                    tracing::error!(err = %e, "admin local socket stopped with an error");
+                }
+            }));
+        }
+        if let Some(addr) = listeners.local_listen {
+            let server = server.clone();
+            let cancel = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = server.serve_loopback(addr, cancel).await {
+                    tracing::error!(err = %e, "admin local TCP stopped with an error");
+                }
+            }));
+        }
+    }
+    if let (Some(addr), Some(tls)) = (listeners.remote, listeners.tls.clone()) {
+        let server = server.clone();
+        let cancel = cancel.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = server.serve_remote(addr, tls, cancel).await {
+                tracing::error!(err = %e, "admin remote listener stopped with an error");
+            }
+        }));
+    }
+    tasks
+}

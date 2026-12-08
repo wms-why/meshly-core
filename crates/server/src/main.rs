@@ -1,8 +1,10 @@
 //! meshly-core-server entry point.
 
+mod admin;
 mod audit;
 mod cli;
 mod control;
+mod ctl;
 mod http;
 mod license;
 mod policy;
@@ -10,20 +12,25 @@ mod ratelimit;
 mod registry;
 mod relay;
 mod self_update;
+mod status;
+mod store;
+mod tls;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use iroh::{Endpoint, endpoint::presets, protocol::Router};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use cli::{Cli, Command, LicenseAction};
+use cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::license::LicenseState;
+use meshly_core_common::license::{LicenseState, ServerMode};
+use meshly_core_common::policy::Capability;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -83,6 +90,11 @@ async fn real_main() -> Result<ExitCode> {
     if let Some(Command::License { action }) = &cli.command {
         return run_license_command(action, &cli.config);
     }
+    // `ctl` is likewise pure JSON on stdout and must not require a server
+    // config or a tracing subscriber.
+    if let Some(Command::Ctl(args)) = &cli.command {
+        return run_ctl(args, &cli.config).await;
+    }
 
     // Load config first so we can configure logging + identity in one place.
     let cfg = meshly_core_common::config::RootConfig::load(&cli.config)
@@ -104,6 +116,8 @@ async fn real_main() -> Result<ExitCode> {
 
     // Identity.
     let (secret_key, node_id) = registry::load_identity(cfg.common.identity_path.as_deref())?;
+    // Kept separately: `secret_key` moves into the endpoint builder below.
+    let server_endpoint_id = secret_key.public();
 
     // Server state.
     // Parse [[relay.rate_override]] rows into (EndpointId, u64) so the
@@ -154,6 +168,55 @@ async fn real_main() -> Result<ExitCode> {
         .is_some_and(|p| p.capabilities.is_some());
     let policy =
         policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
+    policy.set_publish_allowlist(cfg.publish.clone());
+
+    // P4: restore the last managed bundle before anything can connect. No TTL
+    // and no expiry: the file is authoritative until a newer `rev` arrives.
+    // Local admin and the persisted bundle are on by default (Free capability
+    // `admin`), even without an `[admin]` section. An explicit section must
+    // resolve cleanly; a default one may not (containers without `$HOME`), in
+    // which case we log and run without local admin rather than refusing to
+    // start.
+    let admin_listeners = if let Some(admin_cfg) = cfg.admin.as_ref() {
+        let listeners = admin::AdminListeners::resolve(admin_cfg).context("resolve [admin]")?;
+        if listeners.remote.is_some()
+            && !(policy.effective_mode() == ServerMode::Managed
+                && policy.current().allows(Capability::AdminRemote))
+        {
+            anyhow::bail!(
+                "[admin].listen is managed-only: the active license must be \
+                 mode = \"managed\" and grant meshly.core.admin-remote"
+            );
+        }
+        Some(listeners)
+    } else {
+        match admin::AdminListeners::resolve(&meshly_core_common::config::AdminConfig::default()) {
+            Ok(listeners) => Some(listeners),
+            Err(e) => {
+                warn!(err = %e, "no default admin state directory; local admin disabled");
+                None
+            }
+        }
+    };
+    let policy_store = admin_listeners
+        .as_ref()
+        .map(|l| Arc::new(store::PolicyStore::new(&l.state_dir)));
+    if let Some(store) = &policy_store {
+        match store.load() {
+            Ok(Some(bundle)) => {
+                store::apply_bundle(&state, &policy, &bundle)
+                    .map_err(anyhow::Error::msg)
+                    .context("apply persisted policy bundle")?;
+                info!(
+                    rev = bundle.policy.rev,
+                    path = %store.path().display(),
+                    "managed policy bundle restored from disk"
+                );
+            }
+            Ok(None) => info!(path = %store.path().display(), "no persisted policy bundle"),
+            Err(e) => warn!(err = %e, "could not load persisted policy bundle"),
+        }
+    }
     info!(
         mode = ?policy.effective_mode(),
         capabilities = ?policy.current().capabilities.short_names(),
@@ -190,13 +253,10 @@ async fn real_main() -> Result<ExitCode> {
     };
 
     if cli.status {
-        print_status(
-            &state,
-            &node_id,
-            cfg.http.as_ref(),
-            &policy,
-            &audit,
-            &cfg.publish,
+        let out = status::build(&state, &node_id, cfg.http.as_ref(), &policy, &audit);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -233,7 +293,6 @@ async fn real_main() -> Result<ExitCode> {
                 config: control_cfg.clone(),
                 policy: policy.clone(),
                 audit: audit.clone(),
-                publish_allowlist: cfg.publish.clone(),
             },
         )
         .accept(
@@ -268,6 +327,25 @@ async fn real_main() -> Result<ExitCode> {
         policy.clone(),
         Duration::from_secs(license::LICENSE_MONITOR_INTERVAL_SECS),
     ));
+
+    // P4 admin control plane (local socket / loopback + managed remote).
+    let admin_cancel = tokio_util::sync::CancellationToken::new();
+    let admin_tasks = match (&admin_listeners, &policy_store) {
+        (Some(listeners), Some(store)) => {
+            let server = admin::AdminServer::new(
+                server_endpoint_id,
+                state.clone(),
+                policy.clone(),
+                audit.clone(),
+                store.clone(),
+                cfg.http.clone(),
+                listeners.trusted_proxies.clone(),
+                listeners.public_key,
+            );
+            admin::spawn_all(server, listeners, admin_cancel.clone())
+        }
+        _ => Vec::new(),
+    };
 
     let http_task = match cfg.http.clone() {
         Some(hcfg) => {
@@ -305,6 +383,10 @@ async fn real_main() -> Result<ExitCode> {
 
     tokio::signal::ctrl_c().await.ok();
     info!("ctrl-c received; shutting down router");
+    admin_cancel.cancel();
+    for task in admin_tasks {
+        let _ = task.await;
+    }
     if let Some((cancel, task)) = http_task {
         cancel.cancel();
         let _ = task.await;
@@ -318,6 +400,141 @@ async fn real_main() -> Result<ExitCode> {
 /// A default-named `server.toml` that does not exist is simply "no config":
 /// `license status --path ...` must work in a bare directory. An explicitly
 /// passed `-c` path is always loaded and its errors are fatal.
+async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
+    let cfg = optional_config(config_path)?;
+    let admin = cfg.as_ref().and_then(|c| c.admin.clone());
+    let socket = args
+        .socket
+        .clone()
+        .or_else(|| admin.as_ref().and_then(|a| a.local_socket()))
+        // No config at all: the default local socket still exists when the
+        // server runs with default admin settings.
+        .or_else(|| meshly_core_common::config::AdminConfig::default().local_socket());
+    let target = ctl::CtlTarget {
+        socket,
+        url: args.url.clone(),
+        signing_key: args.signing_key.clone(),
+        server_id: args.server_id.clone(),
+        ca_cert: args.ca_cert.clone(),
+    };
+
+    let (method, path, body): (&str, String, Option<Vec<u8>>) = match &args.action {
+        CtlAction::Snapshot => ("GET", "/admin/v1/snapshot".into(), None),
+        CtlAction::Audit { since } => (
+            "GET",
+            format!("/admin/v1/audit?since={}", since.unwrap_or(0)),
+            None,
+        ),
+        CtlAction::Policy {
+            action: PolicyAction::Apply { file },
+        } => (
+            "POST",
+            "/admin/v1/policy".into(),
+            Some(ctl::policy_body(file)?),
+        ),
+        CtlAction::Group {
+            action: GroupAction::Add { scope_key, name },
+        } => (
+            "POST",
+            "/admin/v1/groups".into(),
+            Some(ctl::group_body(scope_key, name)),
+        ),
+        CtlAction::Group {
+            action:
+                GroupAction::Delete {
+                    scope_key,
+                    revoke,
+                    reason,
+                },
+        } => {
+            let mut query = Vec::new();
+            if *revoke {
+                query.push("revoke=true".to_string());
+            }
+            if let Some(reason) = reason {
+                query.push(format!("reason={}", ctl::encode_segment(reason)));
+            }
+            let segment = ctl::encode_segment(scope_key);
+            let path = if query.is_empty() {
+                format!("/admin/v1/groups/{segment}")
+            } else {
+                format!("/admin/v1/groups/{segment}?{}", query.join("&"))
+            };
+            ("DELETE", path, None)
+        }
+        CtlAction::Kick { node_id, scope_key } => (
+            "POST",
+            "/admin/v1/command".into(),
+            Some(ctl::command_body(
+                &meshly_core_common::admin::AdminCommandRequest::Kick {
+                    node_id: node_id.clone(),
+                    scope_key: scope_key.clone(),
+                },
+            )),
+        ),
+        CtlAction::Unpublish { uuid } => (
+            "POST",
+            "/admin/v1/command".into(),
+            Some(ctl::command_body(
+                &meshly_core_common::admin::AdminCommandRequest::Unpublish { uuid: uuid.clone() },
+            )),
+        ),
+        CtlAction::RotateGroup {
+            old_scope_key,
+            new_scope_key,
+            display_name,
+            reason,
+        } => (
+            "POST",
+            "/admin/v1/command".into(),
+            Some(ctl::command_body(
+                &meshly_core_common::admin::AdminCommandRequest::RotateGroupToken {
+                    old_scope_key: old_scope_key.clone(),
+                    new_scope_key: new_scope_key.clone(),
+                    display_name: display_name.clone(),
+                    reason: reason.clone(),
+                },
+            )),
+        ),
+        CtlAction::SetRelayRate {
+            stream_id,
+            node_id,
+            bytes_per_sec,
+        } => (
+            "POST",
+            "/admin/v1/command".into(),
+            Some(ctl::command_body(
+                &meshly_core_common::admin::AdminCommandRequest::SetRelayRate {
+                    stream_id: *stream_id,
+                    node_id: node_id.clone(),
+                    bytes_per_sec: *bytes_per_sec,
+                },
+            )),
+        ),
+        CtlAction::Revoke {
+            kind,
+            target,
+            reason,
+        } => (
+            "POST",
+            "/admin/v1/revocations".into(),
+            Some(ctl::revocation_body(
+                kind.to_wire(),
+                target,
+                reason.as_deref(),
+            )),
+        ),
+    };
+
+    let response = ctl::request(&target, method, &path, body.as_deref()).await?;
+    println!("{}", response.body);
+    Ok(if response.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::RootConfig>> {
     let is_default = path == Path::new("server.toml");
     if is_default && !path.exists() {
@@ -392,89 +609,4 @@ fn print_json(value: &serde_json::Value) {
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
     );
-}
-
-fn print_status(
-    state: &registry::ServerState,
-    node_id: &str,
-    http: Option<&meshly_core_common::config::HttpConfig>,
-    policy: &policy::PolicyEngine,
-    audit: &audit::AuditLog,
-    publish_allowlist: &[meshly_core_common::config::PublishPolicyConfig],
-) {
-    let out = serde_json::json!({
-        "node_id": node_id,
-        "session_count": state.session_count(),
-        "adhoc_groups": state.adhoc_group_count(),
-        "groups": state.groups_snapshot().into_iter()
-            .map(|g| serde_json::json!({
-                "name": g.display_name,
-                "scope_key_prefix": g.scope_key_prefix,
-                "kind": g.kind,
-                "sessions": g.sessions,
-                "services": g.services.into_iter()
-                    .map(|(name, provider, kind)| serde_json::json!({
-                        "service": name,
-                        "provider": meshly_core_common::canonical_node_id(&provider),
-                        "kind": kind,
-                    }))
-                    .collect::<Vec<_>>(),
-            }))
-            .collect::<Vec<_>>(),
-        "services": state.dump_services().into_iter()
-            .map(|(g, s, p)| serde_json::json!({
-                "group": g,
-                "service": s,
-                "provider": meshly_core_common::canonical_node_id(&p),
-            }))
-            .collect::<Vec<_>>(),
-        // Public endpoints. `uuid_prefix` is the full uuid here: `--status`
-        // is an operator command on the server host, unlike the audit log.
-        "published": state.published_snapshot().into_iter()
-            .map(|e| serde_json::json!({
-                "uuid": e.uuid,
-                "service": e.service,
-                "group": e.group,
-                "provider": meshly_core_common::canonical_node_id(&e.provider_id),
-                "url": http.map(|h| format!("{}://{}.{}", h.public_url_scheme(), e.uuid, h.base_domain)),
-            }))
-            .collect::<Vec<_>>(),
-        "public_http": http.map(|h| serde_json::json!({
-            "listen": h.listen.to_string(),
-            "base_domain": h.base_domain,
-            "tls": h.tls_enabled(),
-        })),
-        "relay_streams": state.relay_rates_snapshot().into_iter()
-            .map(|(id, bps)| serde_json::json!({
-                "stream_id": id,
-                "reply_bytes_per_sec": bps,
-            }))
-            .collect::<Vec<_>>(),
-        "relay_rate_overrides": state.relay_rate_overrides_snapshot().into_iter()
-            .map(|(id, bps)| serde_json::json!({
-                "consumer": meshly_core_common::canonical_node_id(&id),
-                "reply_bytes_per_sec": bps,
-            }))
-            .collect::<Vec<_>>(),
-        // P2: the policy in force, denial counters, and the allowlist
-        // migration report. `denials` is a delta-free cumulative snapshot;
-        // P4 exposes the event cursor via the admin API.
-        "policy": policy.current(),
-        // P3: licence state, effective mode/plan, and why (when) it lapses.
-        "license": policy.license_snapshot(),
-        "denials": audit.denials_snapshot(),
-        // Published endpoints whose uuid is not in `[[publish]]`. Non-empty
-        // only matters once `admission = "allowlist"`, where these are the
-        // endpoints that will stop resolving; it is the migration aid.
-        "unlisted_published_uuids": state.unlisted_published(publish_allowlist).into_iter()
-            .map(|e| serde_json::json!({
-                "uuid": e.uuid,
-                "service": e.service,
-                "group": e.group,
-                "provider": meshly_core_common::canonical_node_id(&e.provider_id),
-            }))
-            .collect::<Vec<_>>(),
-    });
-    let s = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into());
-    println!("{s}");
 }

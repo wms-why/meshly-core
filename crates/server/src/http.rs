@@ -60,7 +60,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -336,7 +335,9 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<()> {
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
-        (Some(cert), Some(key)) => Some(load_tls(cert, key).context("load public ingress TLS")?),
+        (Some(cert), Some(key)) => {
+            Some(crate::tls::load_tls(cert, key).context("load public ingress TLS")?)
+        }
         (None, None) => None,
         // `validate_server` already rejects half-configured TLS; keep a
         // runtime guard so a hand-built config cannot silently fall back to
@@ -1174,48 +1175,6 @@ fn simple(status: StatusCode, text: &'static str) -> Response<RespBody> {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     resp
-}
-
-// ---------------------------------------------------------------------------
-// TLS
-// ---------------------------------------------------------------------------
-
-fn load_tls(
-    cert_path: &std::path::Path,
-    key_path: &std::path::Path,
-) -> Result<Arc<rustls::ServerConfig>> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let cert_bytes = std::fs::read(cert_path)
-        .with_context(|| format!("read TLS cert {}", cert_path.display()))?;
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_bytes.as_slice()))
-            .collect::<std::result::Result<_, _>>()
-            .context("parse TLS certificate chain (PEM)")?;
-    if certs.is_empty() {
-        anyhow::bail!("TLS cert {} contains no certificates", cert_path.display());
-    }
-
-    let key_bytes =
-        std::fs::read(key_path).with_context(|| format!("read TLS key {}", key_path.display()))?;
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()))
-            .context("parse TLS private key (PEM)")?
-            .ok_or_else(|| anyhow::anyhow!("TLS key {} contains no key", key_path.display()))?;
-
-    // Pin the `ring` provider explicitly instead of relying on a process-wide
-    // default: the workspace forbids pulling a second TLS stack (`aws-lc-rs`)
-    // into the release matrix, and iroh already builds `ring`.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("rustls protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("build rustls server config")?;
-    // We only speak HTTP/1.1 to visitors (the tunnel is HTTP/1.1 too).
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(cfg))
 }
 
 // ---------------------------------------------------------------------------

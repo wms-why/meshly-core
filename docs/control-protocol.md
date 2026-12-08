@@ -1,0 +1,289 @@
+# meshly-core admin control protocol (v1)
+
+Status: implemented in P4 (`crates/common/src/admin.rs`,
+`crates/server/src/admin.rs`, `crates/server/src/ctl.rs`). This file is the
+normative wire contract for the web control plane (`meshly-web`, TypeScript)
+and any custom client.
+
+The admin plane is **inbound HTTPS from the control plane to the server**
+(decision 7). The web never sits on the data path: if it disappears, groups,
+relay and publishing keep running under the last applied policy.
+
+## 1. Two bindings, one protocol
+
+| Binding | Listen | Who uses it | When it starts |
+| --- | --- | --- | --- |
+| **local** | Unix socket `0600` (default `<state_dir>/admin.sock`, a.k.a. `<config_dir>/meshly-core/state/admin.sock`) and/or loopback TCP (`[admin].local_listen`) | `meshly-core-server ctl`, a self-hosted Pro console sidecar | whenever capability `meshly.core.admin` is enabled (the Free default) |
+| **remote** | public HTTPS (`[admin].listen` + mandatory `tls_cert`/`tls_key`) | official web control plane | **managed only** |
+
+Rules the implementation enforces:
+
+- `[admin].local_listen` must be a loopback address (`127.0.0.0/8`, `::1`);
+  a non-loopback value fails config validation.
+- `[admin].listen` requires `tls_cert`, `tls_key` **and** `public_key`; a
+  plaintext remote admin port is refused at config load.
+- Startup refuses `[admin].listen` unless the active licence is
+  `mode = "managed"` **and** grants `meshly.core.admin-remote`. The remote
+  binding re-checks that on **every request**, so a managed licence that
+  expires at runtime immediately answers `403 not_licensed`.
+- The local binding is unauthenticated by design: it is a `0600` Unix socket
+  or a loopback port. It is gated by capability `meshly.core.admin` only.
+- No response or log line contains a full `scope_key`, a signing key, a
+  password, or a stack trace.
+
+## 2. Request signing (managed remote only)
+
+Every remote request must carry three headers:
+
+| Header | Value |
+| --- | --- |
+| `X-Meshly-Timestamp` | UTC Unix seconds, decimal `i64`, e.g. `1700000000` |
+| `X-Meshly-Nonce` | 1–64 bytes of printable ASCII (`0x21..=0x7e`), no whitespace |
+| `X-Meshly-Signature` | 128-char lowercase hex Ed25519 signature |
+
+The signed bytes are exactly:
+
+```text
+{METHOD}\n{PATH_AND_QUERY}\n{TIMESTAMP}\n{NONCE}\n{BODY_SHA256_LOWER_HEX}\n{SERVER_NODE_ID_64_HEX}
+```
+
+- `METHOD` — uppercase ASCII (`GET`, `POST`, `DELETE`, …).
+- `PATH_AND_QUERY` — starts with `/` and includes the query string exactly as
+  sent (`/admin/v1/audit?since=5`).
+- `TIMESTAMP` — same value as the header, no padding/sign.
+- `NONCE` — same value as the header.
+- `BODY_SHA256_LOWER_HEX` — 64-char lowercase hex SHA-256 of the raw request
+  body; an empty body is the SHA-256 of `b""`
+  (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- `SERVER_NODE_ID_64_HEX` — the server's canonical 64-char lowercase hex
+  NodeID, so a request signed for one server cannot be replayed at another.
+
+Server checks, in order: method/path/nonce/server-id shape, signature
+(`verify_strict`), then `|now - timestamp| <= 300 s`, then the nonce cache
+(a nonce seen within twice the window is a replay). Any failure is `401`.
+
+### Pinned cross-language test vector
+
+`meshly-web` (`@noble/ed25519`) must reproduce these bytes and this signature.
+The signing seed is RFC 8032 test key #1 (never used in production).
+
+```text
+seed (hex)  9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+
+METHOD       POST
+PATH_AND_QUERY /admin/v1/policy?dry=0
+TIMESTAMP    1700000000
+NONCE        pinned-vector-1
+BODY         {"policy":{"schema_version":1},"rev":1}
+BODY_SHA256  fdc73e461dd475932fb01d8b0ce3daef9db5441b47971237b484c3fac66dfb63
+SERVER_ID    0000000000000000000000000000000000000000000000000000000000000000
+
+canonical    POST\n/admin/v1/policy?dry=0\n1700000000\npinned-vector-1\n{bodyhash}\n{server_id}
+
+signature    d2e567c78af7ffb207f089a91ebd57eda41e79780335204fb2d5f778bfc6524e
+             a2ec8438431e9f6649f1c8974c088b42314ef76bb2087d811cc81b599047f401
+```
+
+The Rust test `common::admin::tests::pinned_cross_language_vector` asserts the
+body hash format and this exact signature.
+
+## 3. Endpoints
+
+Chosen by `method + path`; unknown pairs are `404`.
+
+| Method & path | Capability | Purpose |
+| --- | --- | --- |
+| `POST /admin/v1/policy` | `admin` (local) / `admin-remote` (remote) | Apply a policy bundle |
+| `GET /admin/v1/snapshot` | same | Status document + `rev`, `mode`, supported capabilities |
+| `GET /admin/v1/audit?since=<seq>` | **`audit-export`** | Pull audit events (Pro/Managed only) |
+| `POST /admin/v1/command` | `admin` / `admin-remote` | kick / unpublish / rotate / set-relay-rate |
+| `POST /admin/v1/groups` | `admin` / `admin-remote` | Upsert a managed group |
+| `DELETE /admin/v1/groups/<scope_key>?revoke=true&reason=...` | `admin` / `admin-remote` | Delete a managed group with full cleanup |
+| `POST /admin/v1/revocations` | `admin` / `admin-remote` | Revoke a scope / token / node |
+
+### Capability table (why audit is gated)
+
+Per the feature-gating spec §2, `audit-export` is Free ❌ / Pro ✅ /
+Managed ✅. `GET /admin/v1/audit` is therefore **gated on
+`meshly.core.audit-export`**:
+
+- Free standalone: `403 {"error":"not_licensed"}` (the local in-memory ring
+  buffer still exists for `--status`; it just is not exported).
+- Pro standalone and managed: `200`.
+
+Local admin itself (`admin`) is Free, and remote admin (`admin-remote`) is
+managed-only — those are separate capabilities from export.
+
+### `POST /admin/v1/policy`
+
+Request body is the bundle (also the on-disk `policy.json` shape):
+
+```json
+{
+  "policy": {
+    "schema_version": 1,
+    "rev": 7,
+    "source": "remote",
+    "capabilities": ["mesh", "relay", "publish", "admin", "admin-remote"],
+    "quotas": { "max_sessions": 100 },
+    "publish_admission": "allowlist"
+  },
+  "publish_allowlist": [
+    { "uuid": "...", "max_conns": 64, "bytes_per_sec": 0, "idle_timeout_secs": 120 }
+  ],
+  "groups": [
+    { "scope_key": "g1:<64 hex>", "display_name": "home" }
+  ],
+  "revoked_scopes": [
+    { "scope_key": "g1:<64 hex>", "reason": "password rotated" }
+  ]
+}
+```
+
+- `policy.schema_version` must be `1`; `policy.validate()` runs **before**
+  anything is applied or written.
+- `bundle.policy.rev` must be **strictly greater** than the current `rev`.
+  Equal or lower → `409`:
+
+  ```json
+  {"error":"stale_rev","current_rev":3,"received_rev":3}
+  ```
+
+- On success the engine's base policy is replaced with `source = "remote"`,
+  the allowlist is swapped, managed groups are upserted in place (a static
+  `[[group]]` collision is a `400`), and revoked scopes are recorded **last**
+  and their live sessions kicked. Then `<state_dir>/policy.json` is written
+  atomically (`0600`, temp file + fsync + rename).
+- Response: `200 {"ok":true,"rev":7}`.
+
+### `GET /admin/v1/snapshot`
+
+The `--status` document plus:
+
+```json
+{
+  "rev": 7,
+  "mode": "managed",
+  "supported_capabilities": ["meshly.core.mesh", "..."],
+  "audit_latest_seq": 42,
+  "audit_retained": 42
+}
+```
+
+### `GET /admin/v1/audit?since=<seq>`
+
+`since` defaults to `0`. Response:
+
+```json
+{"events": [{"seq": 1, "timestamp_ms": 0, "kind": "publish_denied", "reason": "policy_denied", "node_id": "...", "scope_key_prefix": "g1:abcdef12", "uuid_prefix": "3f2a1c9e", "detail": null}],
+ "latest_seq": 1,
+ "retained": 1}
+```
+
+Events are denied actions only and are redacted on write (10-char scope
+prefix, 8-char uuid prefix).
+
+### `POST /admin/v1/command`
+
+```json
+{"action":"kick","node_id":"<64 hex>","scope_key":"g1:<64 hex>"}
+{"action":"unpublish","uuid":"..."}
+{"action":"rotate_group_token","old_scope_key":"g1:...","new_scope_key":"g1:...","display_name":"home","reason":"rotated"}
+{"action":"set_relay_rate","stream_id":3,"node_id":"<64 hex>","bytes_per_sec":4096}
+```
+
+- `kick` closes the live QUIC control connection(s) (cancellation token), so
+  services and published entries are cleaned up immediately.
+- `unpublish` removes the uuid and clears the owning service record's
+  `public_uuid`, using `PublishedEndpoint.scope_key`.
+- `rotate_group_token` atomically revokes the old scope, tears down its
+  sessions/services/public endpoints, and creates the new managed group.
+- `set_relay_rate` needs at least one of `stream_id` / `node_id`; both are
+  updated when both are present.
+- Response: `200 {"ok":true,...}`; `400` for an unknown/absent target.
+
+### `POST /admin/v1/groups` and `DELETE /admin/v1/groups/<scope_key>`
+
+Upsert:
+
+```json
+{"scope_key":"g1:<64 hex>","display_name":"home"}
+```
+
+Delete query params: `revoke=true|1`, `reason=<text>`. Deleting removes the
+group (managed only; static is `404`), cancels every session, clears services
+and **all** `published` entries for the scope, and optionally writes
+`revoked_scopes` so reconnecting with the old key gets
+`CONTROL_ERR_SCOPE_REVOKED (9)`.
+
+### `POST /admin/v1/revocations`
+
+```json
+{"kind":"scope"|"token"|"node","target":"...","reason":"...","expires_at":1700000000}
+```
+
+- `scope`: record in `revoked_scopes`, kick live sessions.
+- `token`: record in `revoked_tokens` (checked at `Hello`), kick live sessions.
+- `node`: record in `revoked_nodes`, kick the node everywhere, and refuse both
+  `Hello` and relay dialing while active. An `expires_at` in the past lifts the
+  revocation on the next check (local clock).
+
+## 4. Error codes
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| `400` | free-form short code / validation text | malformed JSON, invalid policy, bad NodeID, no group |
+| `401` | `missing_timestamp`, `missing_nonce`, `missing_signature`, `bad_signature`, `replayed_nonce` | remote auth failed |
+| `403` | `not_licensed`, `policy_denied` | capability/mode gate |
+| `404` | `unknown endpoint`, `managed group not found`, `unknown scope_key` | not found |
+| `409` | `stale_rev` (+ `current_rev`, `received_rev`) | bundle `rev` not newer |
+| `413` | `body_too_large` | body above 1 MiB |
+| `429` | `rate_limited` | remote per-IP bucket (60 burst, 10/s refill) |
+| `503` | `replay_cache_full` | replay cache at its hard cap; retry after the window |
+
+## 5. Persistence and disconnect semantics (decision 6)
+
+- The last applied bundle is written to `<state_dir>/policy.json` with
+  `0600`. On startup it is loaded and applied **before** any session can be
+  admitted.
+- **No TTL, no expiry, no fail-open/closed.** If the web disappears, the
+  server keeps enforcing the last bundle indefinitely. `rev` is monotonic;
+  repeats are rejected with `409 stale_rev`.
+- The only thing evaluated against the local clock is a revocation's
+  `expires_at`, so a revoked node/token cannot become valid forever just
+  because the control plane is unreachable.
+- Reconnection is a normal `POST /admin/v1/policy` with the current bundle;
+  it is idempotent only in the sense that the same `rev` is rejected as stale
+  — the web must send `rev + 1` for any change.
+
+## 6. `ctl` reference client
+
+```text
+meshly-core-server ctl --socket /run/meshly/admin.sock snapshot
+meshly-core-server ctl --url http://127.0.0.1:9444 audit --since 12
+meshly-core-server ctl --socket ... policy apply policy.json
+meshly-core-server ctl --socket ... group add --scope-key g1:... --name home
+meshly-core-server ctl --socket ... group delete g1:... --revoke --reason rotated
+meshly-core-server ctl --socket ... kick <node hex> [--scope-key g1:...]
+meshly-core-server ctl --socket ... unpublish <uuid>
+meshly-core-server ctl --socket ... rotate-group --old g1:... --new g1:... --name home
+meshly-core-server ctl --socket ... set-relay-rate --stream-id 3 --bytes-per-sec 4096
+meshly-core-server ctl --socket ... revoke --kind node --target <hex>
+```
+
+Remote:
+
+```text
+meshly-core-server ctl \
+  --url https://admin.example.com \
+  --signing-key ./web-signing-key.hex \
+  --server-id <server 64-hex NodeID> \
+  --ca-cert ./admin-ca.pem \
+  snapshot
+```
+
+`--socket` defaults to `[admin].local_socket` (or
+`<state_dir>/admin.sock`). `--signing-key` accepts the 64-hex seed itself or a
+file containing it. `ctl` prints the response body verbatim (pure JSON on
+stdout), exits `0` on `2xx` and `1` otherwise, and never requires a
+`server.toml` when `--socket`/`--url` is given.

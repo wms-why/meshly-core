@@ -34,11 +34,16 @@ http-body-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pemfile.workspace = true
+# Atomic `policy.json` persistence and admin socket tests.
+tempfile = "3"
+# Admin request signature verification.
+ed25519-dalek.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 # Licence tests generate a throwaway minisign key pair and sign payloads.
 minisign = "0.10"
 # client/src/handshake.rs is re-included by tests/auth.rs, and it uses
 # constant-time comparison for the accepted-secrets list.
 subtle.workspace = true
+# Self-signed TLS for the managed remote admin tests.
+rcgen = "0.13"

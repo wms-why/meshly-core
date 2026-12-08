@@ -67,7 +67,6 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
         },
         policy: crate::policy::PolicyEngine::default_free(),
         audit: crate::audit::AuditLog::new(),
-        publish_allowlist: Vec::new(),
     })
 }
 
@@ -809,7 +808,6 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
         },
         policy: crate::policy::PolicyEngine::default_free(),
         audit: crate::audit::AuditLog::new(),
-        publish_allowlist: Vec::new(),
     });
     let (server_ep, router) = common::test_provider(
         dir.path(),

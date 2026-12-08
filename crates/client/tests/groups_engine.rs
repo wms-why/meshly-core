@@ -69,7 +69,6 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
         },
         policy: crate::policy::PolicyEngine::default_free(),
         audit: crate::audit::AuditLog::new(),
-        publish_allowlist: Vec::new(),
     })
 }
 
