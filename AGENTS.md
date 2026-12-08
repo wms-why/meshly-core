@@ -406,6 +406,85 @@ file is `--path` > `[license].path` > `<config_dir>/meshly-core/license.json`. `
 `state`, effective `mode`/`plan`, `days_remaining`, `warning`, licensed
 `capabilities`, `node_bound`, and `error` for `Invalid`.
 
+## Admin control plane (P4)
+
+`common::admin` owns the wire contract; `server::admin` serves it;
+`server::ctl` is the reference client; `docs/control-protocol.md` is normative.
+
+### Two bindings, one router
+
+- **Local** (Free, capability `admin`): Unix socket (`0600`, default
+  `<state_dir>/admin.sock`) and/or loopback TCP (`[admin].local_listen`, must
+  be loopback). Unauthenticated by design. It is on **by default even when
+  `[admin]` is omitted**, and so is restoring `<state_dir>/policy.json`; only
+  `local_enabled = false` turns it off.
+- **Remote** (managed-only): `[admin].listen` + mandatory `tls_cert`/
+  `tls_key` + `public_key`. Startup refuses it unless the licence is
+  `mode = "managed"` and grants `admin-remote`; every request re-checks, so an
+  expired managed licence answers `403 not_licensed` immediately.
+- `[admin]` is server-only; client configs reject it.
+
+### Ed25519 request signing
+
+Headers `X-Meshly-Timestamp`, `X-Meshly-Nonce`, `X-Meshly-Signature`; the
+signed message is
+`{METHOD}\n{PATH_AND_QUERY}\n{TS}\n{NONCE}\n{SHA256(body) hex}\n{SERVER_NODE_ID_HEX}`.
+±300 s window, nonce replay cache (2× window), `verify_strict`. The key is the
+web's public key (`[admin].public_key`); the server stores no shared secret.
+`common::admin::tests::pinned_cross_language_vector` pins a signature that
+`meshly-web` (`@noble/ed25519`) must reproduce.
+
+### v1 endpoints and gating
+
+| Endpoint | Gate |
+| --- | --- |
+| `POST /admin/v1/policy` | admin / admin-remote |
+| `GET /admin/v1/snapshot` | admin / admin-remote |
+| `GET /admin/v1/audit?since=` | **`audit-export`** (Free `403 not_licensed`, Pro/Managed `200`) |
+| `POST /admin/v1/command` | admin / admin-remote |
+| `POST /admin/v1/groups`, `DELETE .../<scope>` | admin / admin-remote |
+| `POST /admin/v1/revocations` | admin / admin-remote |
+
+Errors: `400`, `401`, `403`, `404`, `409 stale_rev`, `413` (1 MiB), `429`.
+Never echo a full scope key, key material, or a stack trace.
+
+### Policy bundle and persistence
+
+`POST /admin/v1/policy` takes `AdminPolicyBundle` (`policy`, optional
+`publish_allowlist`, `groups`, `revoked_scopes`). `policy.validate()` runs
+first; `rev` must be **strictly** greater than current (else `409` with
+`current_rev`/`received_rev`). Applying replaces the engine base with
+`PolicySource::Remote`, swaps the live allowlist (`PolicyEngine::
+publish_allowlist`, no restart), upserts managed groups, records revocations
+last and kicks their sessions, then atomically writes
+`<state_dir>/policy.json` (`0600`, temp + fsync + rename). Startup loads that
+file before serving. **No TTL, no expiry** on the bundle (decision 6); only a
+revocation's `expires_at` is clock-checked.
+
+### Dynamic registry
+
+- `upsert_managed_group` refuses to overwrite a `Static` group.
+- `delete_managed_group` only deletes `Managed`, cancels sessions, clears
+  services **and** every `published` entry for the scope (no dangling uuid),
+  and optionally revokes the scope.
+- `rotate_group_scope` revokes the old key, tears down its sessions/services/
+  published entries, and creates the new managed group atomically.
+- `unpublish_by_uuid` resolves the owner via `PublishedEndpoint.scope_key`,
+  never the display name.
+- `revoked_nodes` / `revoked_tokens` are checked in `accept_session` (node
+  first) and in `verify_relay_target`; revoking a node also kicks it.
+- Every `Session` carries a `CancellationToken`; `kick_node`/`kick_scope`/
+  deletion cancel it and the control loop's `select!` closes the connection.
+- `relay_rate_overrides` is a `DashMap`; `set_relay_rate` updates a live
+  `stream_id` handle and future per-consumer overrides.
+
+### `ctl`
+
+`meshly-core-server ctl [--socket|--url|--signing-key|--server-id|--ca-cert]
+<snapshot|audit|policy apply|group add|group delete|kick|unpublish|
+rotate-group|set-relay-rate|revoke>` prints the response body verbatim and
+exits 0 on 2xx / 1 otherwise. Dispatched before tracing init, like `license`.
+
 ## Iroh 1.0 API notes
 
 - `Endpoint::builder(presets::N0).secret_key(k).bind().await?` — the

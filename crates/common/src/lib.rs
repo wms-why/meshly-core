@@ -4,6 +4,7 @@
 //! depend on this library to avoid duplication of protocol definitions,
 //! frame encoding, tunnel bridging logic, and configuration schema.
 
+pub mod admin;
 pub mod alpn;
 pub mod config;
 pub mod endpoint;

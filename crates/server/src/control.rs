@@ -21,7 +21,6 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::config::PublishPolicyConfig;
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use meshly_core_common::protocol::{
@@ -59,9 +58,6 @@ pub struct ControlHandler {
     pub policy: Arc<PolicyEngine>,
     /// Denial counters for `--status` / the P4 admin snapshot.
     pub audit: Arc<AuditLog>,
-    /// The `[[publish]]` rows. Limits under `admission = "open"`; the
-    /// admission key under `"allowlist"`.
-    pub publish_allowlist: Vec<PublishPolicyConfig>,
 }
 
 impl ProtocolHandler for ControlHandler {
@@ -154,7 +150,9 @@ impl ControlHandler {
             }
         };
 
-        info!(remote = %remote.fmt_short(), group = %group.display_name,
+        let cancel = group.session_cancel(remote).unwrap_or_default();
+
+        info!(remote = %remote.fmt_short(), group = %group.display_name(),
             info = %hello.client_info, label = %node_label,
             "client hello accepted");
 
@@ -189,13 +187,21 @@ impl ControlHandler {
 
         // 4. Main loop: accept new bi-streams for each command.
         loop {
-            let (mut s, mut r) = match conn.accept_bi().await {
-                Ok(p) => p,
-                Err(e) => {
-                    debug!(remote = %remote.fmt_short(), err = %e,
-                        "control accept_bi ended");
+            let (mut s, mut r) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    info!(remote = %remote.fmt_short(), group = %group.display_name(),
+                        "control session cancelled by admin");
                     break;
                 }
+                accepted = conn.accept_bi() => match accepted {
+                    Ok(p) => p,
+                    Err(e) => {
+                        debug!(remote = %remote.fmt_short(), err = %e,
+                            "control accept_bi ended");
+                        break;
+                    }
+                },
             };
 
             let frame = match Frame::read_from(&mut r).await {
@@ -248,7 +254,7 @@ impl ControlHandler {
 
         hb_task.abort();
         self.state.drop_session(&group, remote);
-        info!(remote = %remote.fmt_short(), group = %group.display_name,
+        info!(remote = %remote.fmt_short(), group = %group.display_name(),
             "control session closed");
         Ok(())
     }
@@ -327,10 +333,11 @@ impl ControlHandler {
         // decision runs under the registry's publish lock (see
         // `publish_checked`), so concurrent frames cannot overshoot
         // `publish_max_endpoints`.
-        if let Decision::Deny(reason) =
-            self.policy
-                .check_publish_admission(&pubreq.uuid, remote, &self.publish_allowlist)
-        {
+        if let Decision::Deny(reason) = self.policy.check_publish_admission(
+            &pubreq.uuid,
+            remote,
+            &self.policy.publish_allowlist(),
+        ) {
             self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
             warn!(
                 service = %pubreq.service,
@@ -516,7 +523,7 @@ impl ControlHandler {
     ) -> anyhow::Result<()> {
         let peers = state.discover(group);
         debug!(
-            group = %group.display_name,
+            group = %group.display_name(),
             peers = peers.len(),
             "discover snapshot served"
         );

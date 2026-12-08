@@ -160,3 +160,20 @@ listen      = "0.0.0.0:443"
 #
 # [license]
 # path = "/etc/meshly/license.json"
+
+# Admin control plane. The local binding (Unix socket, loopback only) is
+# always available under the Free `admin` capability. `listen` is the managed
+# remote HTTPS binding: it requires a managed license (`admin-remote`), TLS,
+# and the web request-signing public key. A standalone server with `listen`
+# refuses to start.
+#
+# [admin]
+# state_dir     = "/var/lib/meshly/state"     # default <config_dir>/meshly-core/state
+# local_enabled = true                        # default true
+# local_socket  = "/run/meshly/admin.sock"    # default <state_dir>/admin.sock
+# local_listen  = "127.0.0.1:9444"            # optional loopback TCP
+# listen        = "0.0.0.0:8443"              # managed-only
+# tls_cert      = "/etc/meshly/admin.crt"
+# tls_key       = "/etc/meshly/admin.key"
+# trusted_cidrs = []                          # default empty = trust no proxy headers
+# public_key    = "64-hex-ed25519-web-signing-key"

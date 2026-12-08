@@ -195,12 +195,29 @@ impl AuditLog {
         }
     }
 
+    /// The highest sequence number emitted so far (`0` when none).
+    pub fn latest_seq(&self) -> u64 {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.next_seq.saturating_sub(1)
+    }
+
+    /// Number of events currently retained (bounded by capacity).
+    pub fn retained(&self) -> usize {
+        let inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inner.events.len()
+    }
+
     /// Every retained event with `seq > cursor`, oldest first.
     ///
     /// This is the P4 `GET /admin/v1/audit?since=<cursor>` primitive. An
     /// unknown/stale cursor simply yields the whole buffer, which is a
     /// superset — safe for a puller that replays by `seq`.
-    #[allow(dead_code)] // consumed by the P4 admin API / integration tests
     pub fn events_since(&self, cursor: u64) -> Vec<AuditEvent> {
         let inner = match self.inner.lock() {
             Ok(guard) => guard,

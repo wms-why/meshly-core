@@ -68,7 +68,6 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
         },
         policy: crate::policy::PolicyEngine::default_free(),
         audit: crate::audit::AuditLog::new(),
-        publish_allowlist: Vec::new(),
     })
 }
 
@@ -384,10 +383,10 @@ async fn allow_adhoc_creates_a_group_and_gcs_it_on_last_disconnect() {
 
     assert_eq!(state.adhoc_group_count(), 1);
     let group = state.group(&scope).expect("ad-hoc group exists");
-    assert_eq!(group.kind, GroupKind::Adhoc);
+    assert_eq!(group.kind(), GroupKind::Adhoc);
     // The display name is a redacted prefix, never the whole key.
-    assert!(group.display_name.starts_with("adhoc:"));
-    assert!(!group.display_name.contains(&scope));
+    assert!(group.display_name().starts_with("adhoc:"));
+    assert!(!group.display_name().contains(&scope));
 
     drop(conn);
     client.close().await;

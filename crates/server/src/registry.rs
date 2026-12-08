@@ -44,6 +44,7 @@ use meshly_core_common::protocol::{
     PeerServiceInfo,
 };
 use meshly_core_common::uuid::validate_public_uuid;
+use tokio_util::sync::CancellationToken;
 
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_control_code};
 
@@ -62,8 +63,9 @@ pub struct ServerState {
     /// Active relay streams, keyed by `stream_id`. The value is the
     /// `Arc<AtomicU64>` rate handle the writer reads each refill.
     relay_rates: DashMap<u64, Arc<AtomicU64>>,
-    /// Per-consumer reply-rate overrides from the server config.
-    relay_rate_overrides: HashMap<EndpointId, u64>,
+    /// Per-consumer reply-rate overrides. Starts from `[[relay.rate_override]]`
+    /// and is updated live by the P4 admin `set_relay_rate` command.
+    relay_rate_overrides: DashMap<EndpointId, u64>,
     /// Public HTTP endpoints, keyed by uuid. **Global**, not per group:
     /// a uuid is a DNS label on one base domain, so two groups must not
     /// be able to claim the same one.
@@ -76,6 +78,11 @@ pub struct ServerState {
     /// `allow_adhoc = true`, so a rotated password cannot silently re-create
     /// an orphaned group for clients still holding the old one.
     revoked_scopes: DashMap<String, RevocationEntry>,
+    /// Revoked nodes (P4 admin). Checked before admitting a session and before
+    /// relaying, and enforced until `expires_at` (if any).
+    revoked_nodes: DashMap<EndpointId, RevocationRecord>,
+    /// Revoked legacy tokens by `scope_key` (P4 admin).
+    revoked_tokens: DashMap<String, RevocationRecord>,
     /// Serialises the "count published endpoints, decide, then insert" step.
     ///
     /// Without it, two concurrent `Publish` frames can both observe
@@ -92,6 +99,29 @@ pub struct RevocationEntry {
     /// report rotation history.
     #[allow(dead_code)]
     pub revoked_at: Instant,
+}
+
+/// A node/token revocation, optionally time-limited.
+#[derive(Debug, Clone)]
+pub struct RevocationRecord {
+    pub reason: String,
+    /// UTC Unix seconds, or `None` for "until explicitly lifted".
+    pub expires_at: Option<i64>,
+    #[allow(dead_code)] // kept for operator tooling / future history output
+    pub revoked_at: Instant,
+}
+
+impl RevocationRecord {
+    fn active(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|exp| now < exp)
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// One published public endpoint. `provider_id` is redundant with the
@@ -174,7 +204,7 @@ impl std::fmt::Debug for ServerStateInner {
                 &self
                     .groups
                     .values()
-                    .map(|g| g.display_name.as_str())
+                    .map(|g| g.display_name())
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -187,11 +217,54 @@ pub struct Group {
     /// The identifier clients present in `Hello.group_token`. Unique.
     pub scope_key: String,
     /// Human-readable name for logs and `--status`. For ad-hoc groups this is
-    /// a redacted prefix, never the full key.
-    pub display_name: String,
-    pub kind: GroupKind,
+    /// a redacted prefix, never the full key. Interior-mutable so the P4 admin
+    /// can promote an ad-hoc group to managed and rename it in place.
+    display_name: RwLock<String>,
+    /// Lifecycle kind. Interior-mutable for the same reason.
+    kind: RwLock<GroupKind>,
     pub sessions: DashMap<EndpointId, Session>,
     pub services: DashMap<String, ServiceRecord>,
+}
+
+impl Group {
+    fn new(scope_key: String, display_name: String, kind: GroupKind) -> Arc<Self> {
+        Arc::new(Self {
+            scope_key,
+            display_name: RwLock::new(display_name),
+            kind: RwLock::new(kind),
+            sessions: DashMap::new(),
+            services: DashMap::new(),
+        })
+    }
+
+    /// Display name for logs and `--status`.
+    pub fn display_name(&self) -> String {
+        match self.display_name.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    pub fn kind(&self) -> GroupKind {
+        match self.kind.read() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
+        }
+    }
+
+    fn set_display_name(&self, name: String) {
+        match self.display_name.write() {
+            Ok(mut g) => *g = name,
+            Err(p) => *p.into_inner() = name,
+        }
+    }
+
+    fn set_kind(&self, kind: GroupKind) {
+        match self.kind.write() {
+            Ok(mut g) => *g = kind,
+            Err(p) => *p.into_inner() = kind,
+        }
+    }
 }
 
 /// One live control session.
@@ -207,6 +280,9 @@ pub struct Session {
     /// policy update cannot retroactively grant a stale session more than it
     /// was told at `Hello`.
     pub caps: CapabilitySet,
+    /// Cancelled by the admin plane (kick / rotation / delete / revocation) to
+    /// close this QUIC control connection immediately.
+    pub cancel: CancellationToken,
 }
 
 impl Session {
@@ -215,6 +291,7 @@ impl Session {
             last_heartbeat: Instant::now(),
             node_label,
             caps,
+            cancel: CancellationToken::new(),
         }
     }
 }
@@ -269,16 +346,10 @@ impl ServerState {
             };
             map.insert(
                 scope_key.clone(),
-                Arc::new(Group {
-                    scope_key,
-                    display_name: g.name.clone(),
-                    kind: GroupKind::Static,
-                    sessions: DashMap::new(),
-                    services: DashMap::new(),
-                }),
+                Group::new(scope_key, g.name.clone(), GroupKind::Static),
             );
         }
-        let mut overrides = HashMap::with_capacity(rate_overrides.len());
+        let overrides = DashMap::with_capacity(rate_overrides.len());
         for (id, bps) in rate_overrides {
             overrides.insert(*id, *bps);
         }
@@ -291,6 +362,8 @@ impl ServerState {
             allow_adhoc: policy.allow_adhoc,
             max_adhoc_groups: policy.max_adhoc_groups,
             revoked_scopes: DashMap::new(),
+            revoked_nodes: DashMap::new(),
+            revoked_tokens: DashMap::new(),
             publish_lock: std::sync::Mutex::new(()),
         })
     }
@@ -307,7 +380,7 @@ impl ServerState {
         inner
             .groups
             .values()
-            .find(|g| g.display_name == key)
+            .find(|g| g.display_name() == key)
             .cloned()
     }
 
@@ -359,10 +432,27 @@ impl ServerState {
             deny_reason: None,
         })?;
 
+        // A revoked node is refused outright — before the ad-hoc path, so it
+        // cannot re-enter by presenting a derived key for a group it used to
+        // belong to.
+        if self.is_node_revoked_at(node, unix_now()) {
+            return Err(SessionReject {
+                code: CONTROL_ERR_SCOPE_REVOKED,
+                reason: "node revoked".into(),
+                deny_reason: None,
+            });
+        }
         if let Some(entry) = self.revoked_scopes.get(scope_key) {
             return Err(SessionReject {
                 code: CONTROL_ERR_SCOPE_REVOKED,
                 reason: format!("group credentials rotated or revoked: {}", entry.reason),
+                deny_reason: None,
+            });
+        }
+        if let Some(reason) = self.revoked_token_reason(scope_key) {
+            return Err(SessionReject {
+                code: CONTROL_ERR_SCOPE_REVOKED,
+                reason: format!("token revoked: {reason}"),
                 deny_reason: None,
             });
         }
@@ -399,7 +489,7 @@ impl ServerState {
             let live_adhoc = inner
                 .groups
                 .values()
-                .filter(|g| g.kind == GroupKind::Adhoc)
+                .filter(|g| g.kind() == GroupKind::Adhoc)
                 .count();
             if live_adhoc >= self.max_adhoc_groups {
                 return Err(SessionReject {
@@ -411,17 +501,15 @@ impl ServerState {
         }
 
         decide_new_session(policy, &inner, scope_key, node, &caps)?;
-        let group = Arc::new(Group {
-            scope_key: scope_key.to_string(),
-            display_name: adhoc_display_name(scope_key),
-            kind: GroupKind::Adhoc,
-            sessions: DashMap::new(),
-            services: DashMap::new(),
-        });
+        let group = Group::new(
+            scope_key.to_string(),
+            adhoc_display_name(scope_key),
+            GroupKind::Adhoc,
+        );
         group.touch_session_with_caps(node, node_label, caps);
         inner.groups.insert(scope_key.to_string(), group.clone());
         tracing::info!(
-            group = %group.display_name,
+            group = %group.display_name(),
             "ad-hoc group created on first hello"
         );
         Ok(group)
@@ -461,7 +549,7 @@ impl ServerState {
             .map(|i| {
                 i.groups
                     .values()
-                    .filter(|g| g.kind == GroupKind::Adhoc)
+                    .filter(|g| g.kind() == GroupKind::Adhoc)
                     .count()
             })
             .unwrap_or(0)
@@ -493,6 +581,10 @@ impl ServerState {
         provider: EndpointId,
         service: &str,
     ) -> Option<String> {
+        // A revoked endpoint must not relay in either direction.
+        if self.is_node_revoked(consumer) || self.is_node_revoked(provider) {
+            return None;
+        }
         let inner = self.inner.read().ok()?;
         for (scope_key, group) in inner.groups.iter() {
             if !group.sessions.contains_key(&consumer) {
@@ -507,6 +599,327 @@ impl ServerState {
             }
         }
         None
+    }
+
+    // -------------------------------------------------------------------
+    // P4 Admin: dynamic groups, revocations, and imperative commands
+    // -------------------------------------------------------------------
+
+    /// Insert or update a managed group.
+    ///
+    /// Static groups are never overwritten: a managed row colliding with a
+    /// `[[group]]` scope is a configuration error the operator must resolve.
+    /// An existing ad-hoc group is promoted in place (sessions and services
+    /// keep working).
+    pub fn upsert_managed_group(
+        &self,
+        scope_key: &str,
+        display_name: &str,
+    ) -> Result<Arc<Group>, GroupAdminError> {
+        if !is_derived_scope_key(scope_key) {
+            return Err(GroupAdminError::InvalidScopeKey);
+        }
+        if display_name.trim().is_empty() {
+            return Err(GroupAdminError::InvalidDisplayName);
+        }
+        let mut inner = self.inner.write().map_err(|_| GroupAdminError::Poisoned)?;
+        if let Some(existing) = inner.groups.get(scope_key) {
+            match existing.kind() {
+                GroupKind::Static => return Err(GroupAdminError::StaticConflict),
+                GroupKind::Managed => {
+                    existing.set_display_name(display_name.to_string());
+                    return Ok(existing.clone());
+                }
+                GroupKind::Adhoc => {
+                    existing.set_kind(GroupKind::Managed);
+                    existing.set_display_name(display_name.to_string());
+                    tracing::info!(
+                        group = %display_name,
+                        scope_key_prefix = %scope_key_prefix(scope_key),
+                        "ad-hoc group promoted to managed"
+                    );
+                    return Ok(existing.clone());
+                }
+            }
+        }
+        let group = Group::new(
+            scope_key.to_string(),
+            display_name.to_string(),
+            GroupKind::Managed,
+        );
+        inner.groups.insert(scope_key.to_string(), group.clone());
+        tracing::info!(
+            group = %display_name,
+            scope_key_prefix = %scope_key_prefix(scope_key),
+            "managed group upserted"
+        );
+        Ok(group)
+    }
+
+    /// Delete a **managed** group with full cleanup.
+    ///
+    /// Static groups are refused (they come from TOML). The group's live
+    /// sessions are cancelled, its services are gone with the group, and every
+    /// `published` entry for its scope is removed — no dangling public
+    /// endpoint may survive the delete. With `revoke`, the scope is recorded
+    /// so even an ad-hoc-enabled server refuses to recreate it.
+    pub fn delete_managed_group(&self, scope_key: &str, revoke: bool, reason: &str) -> bool {
+        let removed = self.take_group(scope_key, true);
+        if let Some(group) = &removed {
+            self.teardown_group(group);
+        }
+        if revoke {
+            self.revoke_scope(
+                scope_key,
+                if reason.is_empty() {
+                    "deleted by admin"
+                } else {
+                    reason
+                },
+            );
+        }
+        removed.is_some()
+    }
+
+    /// Revoke `old_scope_key` and replace it with a fresh managed group.
+    ///
+    /// This is the password-rotation path: the old key goes into
+    /// `revoked_scopes`, all its sessions/services/public endpoints are torn
+    /// down, and `new_scope_key` becomes a managed group in one step. A static
+    /// old group keeps its row (TOML owns it) but loses every session.
+    pub fn rotate_group_scope(
+        &self,
+        old_scope_key: &str,
+        new_scope_key: &str,
+        display_name: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Arc<Group>, GroupAdminError> {
+        if !is_derived_scope_key(new_scope_key) {
+            return Err(GroupAdminError::InvalidScopeKey);
+        }
+        if old_scope_key == new_scope_key {
+            return Err(GroupAdminError::SameScopeKey);
+        }
+        self.revoke_scope(
+            old_scope_key,
+            reason
+                .filter(|r| !r.is_empty())
+                .unwrap_or("group token rotated"),
+        );
+        if let Some(old) = self.take_group(old_scope_key, true) {
+            self.teardown_group(&old);
+        } else if let Some(old) = self.group_by_scope_key(old_scope_key) {
+            // Static: TOML keeps the row, but the live sessions must go.
+            self.kick_group(&old);
+        }
+        let name = display_name
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| adhoc_display_name(new_scope_key));
+        self.upsert_managed_group(new_scope_key, &name)
+    }
+
+    /// Close every session for `node` (optionally only in one group).
+    ///
+    /// Cancelling the token is what actually closes the QUIC control
+    /// connection: the session loop selects on it and drops the connection,
+    /// which in turn cleans the group's services and `published` entries.
+    pub fn kick_node(&self, node: EndpointId, scope_key: Option<&str>) -> usize {
+        let groups: Vec<Arc<Group>> = match scope_key {
+            Some(scope) => self.group_by_scope_key(scope).into_iter().collect(),
+            None => self.groups_snapshot_arcs(),
+        };
+        let mut kicked = 0;
+        for group in groups {
+            if let Some(session) = group.sessions.get(&node) {
+                session.cancel.cancel();
+                drop(session);
+                self.drop_session(&group, node);
+                kicked += 1;
+            }
+        }
+        if kicked > 0 {
+            tracing::warn!(
+                node = %canonical_node_id(&node),
+                kicked,
+                scope = scope_key.map(scope_key_prefix).unwrap_or_default().as_str(),
+                "admin kicked node"
+            );
+        }
+        kicked
+    }
+
+    /// Cancel every live session in one scope (used by revocations).
+    pub fn kick_scope(&self, scope_key: &str) -> usize {
+        let Some(group) = self.group_by_scope_key(scope_key) else {
+            return 0;
+        };
+        let nodes: Vec<EndpointId> = group.sessions.iter().map(|e| *e.key()).collect();
+        let count = nodes.len();
+        self.kick_group(&group);
+        count
+    }
+
+    /// Remove the published uuid regardless of which node owns it.
+    ///
+    /// Returns `false` for an unknown uuid. The owning group is found through
+    /// [`PublishedEndpoint::scope_key`], never the display name.
+    pub fn unpublish_by_uuid(&self, uuid: &str) -> bool {
+        let Some((_, entry)) = self.published.remove(uuid) else {
+            return false;
+        };
+        if let Some(group) = self.group_by_scope_key(&entry.scope_key)
+            && let Some(mut record) = group.services.get_mut(&entry.service)
+            && record.public_uuid.as_deref() == Some(uuid)
+        {
+            record.public_uuid = None;
+        }
+        tracing::info!(
+            uuid_prefix = %&uuid[..8.min(uuid.len())],
+            scope_key_prefix = %scope_key_prefix(&entry.scope_key),
+            "admin unpublished uuid"
+        );
+        true
+    }
+
+    /// Update a live relay stream and/or the per-consumer override.
+    ///
+    /// `stream_id` targets one active connection; `node_id` changes the value
+    /// future relay connections for that consumer receive. At least one must
+    /// be present (the admin handler rejects an empty command).
+    pub fn set_relay_rate(
+        &self,
+        stream_id: Option<u64>,
+        node_id: Option<EndpointId>,
+        bytes_per_sec: u64,
+    ) -> bool {
+        let mut applied = false;
+        if let Some(stream_id) = stream_id {
+            applied |= self.update_relay_rate(stream_id, bytes_per_sec);
+        }
+        if let Some(node_id) = node_id {
+            self.relay_rate_overrides.insert(node_id, bytes_per_sec);
+            applied = true;
+        }
+        applied
+    }
+
+    /// Revoke a node until `expires_at` (or indefinitely).
+    pub fn revoke_node(&self, node: EndpointId, reason: &str, expires_at: Option<i64>) {
+        self.revoked_nodes.insert(
+            node,
+            RevocationRecord {
+                reason: reason.to_string(),
+                expires_at,
+                revoked_at: Instant::now(),
+            },
+        );
+        tracing::warn!(node = %canonical_node_id(&node), reason, "node revoked");
+    }
+
+    /// Revoke a legacy token / scope key used as one.
+    pub fn revoke_token(&self, token: &str, reason: &str, expires_at: Option<i64>) {
+        self.revoked_tokens.insert(
+            token.to_string(),
+            RevocationRecord {
+                reason: reason.to_string(),
+                expires_at,
+                revoked_at: Instant::now(),
+            },
+        );
+        tracing::warn!(
+            scope_key_prefix = %scope_key_prefix(token),
+            reason,
+            "token revoked"
+        );
+    }
+
+    /// Whether `token_id` is currently revoked (expired entries are swept).
+    ///
+    /// P6 entitlement-token verification can query this directly without
+    /// reaching into the revocation map.
+    #[allow(dead_code)] // consumed by P6 token verification
+    pub fn is_token_revoked(&self, token_id: &str) -> bool {
+        self.revoked_token_reason(token_id).is_some()
+    }
+
+    fn revoked_token_reason(&self, token_id: &str) -> Option<String> {
+        let now = unix_now();
+        let entry = self.revoked_tokens.get(token_id)?;
+        if entry.active(now) {
+            return Some(entry.reason.clone());
+        }
+        drop(entry);
+        self.revoked_tokens.remove(token_id);
+        None
+    }
+
+    /// Whether `node` is currently revoked (expired entries are swept).
+    pub fn is_node_revoked(&self, node: EndpointId) -> bool {
+        self.is_node_revoked_at(node, unix_now())
+    }
+
+    fn is_node_revoked_at(&self, node: EndpointId, now: i64) -> bool {
+        let Some(entry) = self.revoked_nodes.get(&node) else {
+            return false;
+        };
+        if entry.active(now) {
+            return true;
+        }
+        drop(entry);
+        self.revoked_nodes.remove(&node);
+        false
+    }
+
+    /// Snapshot of revoked nodes, for `--status`.
+    pub fn revoked_nodes_snapshot(&self) -> Vec<(EndpointId, String, Option<i64>)> {
+        let now = unix_now();
+        self.revoked_nodes
+            .iter()
+            .filter(|e| e.value().active(now))
+            .map(|e| (*e.key(), e.value().reason.clone(), e.value().expires_at))
+            .collect()
+    }
+
+    /// Snapshot of revoked scopes, for `--status`.
+    pub fn revoked_scopes_snapshot(&self) -> Vec<(String, String)> {
+        self.revoked_scopes
+            .iter()
+            .map(|e| (scope_key_prefix(e.key()), e.value().reason.clone()))
+            .collect()
+    }
+
+    /// Remove a group from the map if it exists (and matches `only_managed`).
+    fn take_group(&self, scope_key: &str, only_managed: bool) -> Option<Arc<Group>> {
+        let mut inner = self.inner.write().ok()?;
+        let group = inner.groups.get(scope_key)?.clone();
+        if only_managed && group.kind() != GroupKind::Managed {
+            return None;
+        }
+        inner.groups.remove(scope_key);
+        Some(group)
+    }
+
+    /// Cancel every session and drop every public endpoint of a removed group.
+    fn teardown_group(&self, group: &Arc<Group>) {
+        for session in group.sessions.iter() {
+            session.value().cancel.cancel();
+        }
+        group.sessions.clear();
+        group.services.clear();
+        self.published
+            .retain(|_, entry| entry.scope_key != group.scope_key);
+    }
+
+    /// Cancel every live session of a group without removing the group.
+    fn kick_group(&self, group: &Arc<Group>) {
+        let nodes: Vec<EndpointId> = group.sessions.iter().map(|e| *e.key()).collect();
+        for node in nodes {
+            if let Some(session) = group.sessions.get(&node) {
+                session.cancel.cancel();
+            }
+            self.drop_session(group, node);
+        }
     }
 
     /// Snapshot of one group's online peers and their services.
@@ -663,7 +1076,7 @@ impl ServerState {
 
         let entry = PublishedEndpoint {
             uuid: uuid.to_string(),
-            group: group.display_name.clone(),
+            group: group.display_name(),
             scope_key: group.scope_key.clone(),
             service: service.to_string(),
             provider_id: provider,
@@ -739,7 +1152,7 @@ impl ServerState {
             }
         }
 
-        if group.kind != GroupKind::Adhoc {
+        if group.kind() != GroupKind::Adhoc {
             return;
         }
         // Reclaim only while holding the write lock, and only if the group is
@@ -759,7 +1172,7 @@ impl ServerState {
         if still_ours {
             inner.groups.remove(&group.scope_key);
             tracing::info!(
-                group = %group.display_name,
+                group = %group.display_name(),
                 "ad-hoc group reclaimed: last session dropped"
             );
         }
@@ -783,7 +1196,7 @@ impl ServerState {
                 .map(|s| *s.key())
                 .collect();
             for id in dead {
-                tracing::warn!(client = %id.fmt_short(), group = %group.display_name,
+                tracing::warn!(client = %id.fmt_short(), group = %group.display_name(),
                     "session expired (no heartbeat); dropping");
                 self.drop_session(&group, id);
                 dropped += 1;
@@ -818,9 +1231,9 @@ impl ServerState {
                     .collect();
                 services.sort_by(|a, b| a.0.cmp(&b.0));
                 GroupSnapshot {
-                    display_name: g.display_name.clone(),
+                    display_name: g.display_name(),
                     scope_key_prefix: scope_key_prefix(&g.scope_key),
-                    kind: g.kind.as_str(),
+                    kind: g.kind().as_str(),
                     sessions: g.sessions.len(),
                     services,
                 }
@@ -836,7 +1249,7 @@ impl ServerState {
         for group in self.groups_snapshot_arcs() {
             for entry in group.services.iter() {
                 out.push((
-                    group.display_name.clone(),
+                    group.display_name(),
                     entry.key().clone(),
                     entry.value().provider_id,
                 ));
@@ -905,7 +1318,7 @@ impl ServerState {
     /// Per-consumer reply-rate override, if one was configured for
     /// this consumer's NodeID.
     pub fn lookup_relay_rate_override(&self, consumer: EndpointId) -> Option<u64> {
-        self.relay_rate_overrides.get(&consumer).copied()
+        self.relay_rate_overrides.get(&consumer).map(|v| *v)
     }
 
     /// Snapshot of every per-consumer rate override, as
@@ -913,7 +1326,7 @@ impl ServerState {
     pub fn relay_rate_overrides_snapshot(&self) -> Vec<(EndpointId, u64)> {
         self.relay_rate_overrides
             .iter()
-            .map(|(k, v)| (*k, *v))
+            .map(|e| (*e.key(), *e.value()))
             .collect()
     }
 
@@ -972,6 +1385,11 @@ fn scope_key_prefix(scope_key: &str) -> String {
 }
 
 impl Group {
+    /// The cancellation token of a live session, for the control loop.
+    pub fn session_cancel(&self, client_id: EndpointId) -> Option<CancellationToken> {
+        self.sessions.get(&client_id).map(|s| s.cancel.clone())
+    }
+
     /// Resolve a service name to its provider inside this group.
     pub fn lookup_service(&self, service: &str) -> Option<EndpointId> {
         self.services.get(service).map(|r| r.provider_id)
@@ -1045,7 +1463,9 @@ impl Group {
     /// [`ServerState::drop_session`] can clean the uuid reverse map that
     /// lives one level up.
     pub fn drop_session(&self, client_id: EndpointId) -> Vec<(String, Option<String>)> {
-        self.sessions.remove(&client_id);
+        if let Some((_, session)) = self.sessions.remove(&client_id) {
+            session.cancel.cancel();
+        }
         let to_remove: Vec<(String, Option<String>)> = self
             .services
             .iter()
@@ -1095,6 +1515,21 @@ fn decide_new_session(
             deny_reason: Some(reason),
         }),
     }
+}
+
+/// Reasons an admin group operation can be rejected.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum GroupAdminError {
+    #[error("scope key must be a derived g1:<64 hex> key")]
+    InvalidScopeKey,
+    #[error("display name must not be empty")]
+    InvalidDisplayName,
+    #[error("a static [[group]] already uses this scope key")]
+    StaticConflict,
+    #[error("old and new scope keys are identical")]
+    SameScopeKey,
+    #[error("registry lock poisoned")]
+    Poisoned,
 }
 
 /// Reasons a service registration can be rejected.

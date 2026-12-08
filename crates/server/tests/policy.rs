@@ -125,6 +125,7 @@ async fn spawn_server(
     let (endpoint, _key) = common::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap();
+    policy.set_publish_allowlist(allowlist);
     let router = Router::builder(endpoint.clone())
         .accept(
             alpn_control(),
@@ -133,7 +134,6 @@ async fn spawn_server(
                 config: control_config(),
                 policy: policy.clone(),
                 audit: audit.clone(),
-                publish_allowlist: allowlist,
             },
         )
         .accept(
