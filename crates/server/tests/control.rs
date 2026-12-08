@@ -145,6 +145,7 @@ async fn server_handles_hello_then_register() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut send)
     .await
@@ -154,6 +155,7 @@ async fn server_handles_hello_then_register() {
         Frame::HelloOk(HelloOk {
             session_id,
             capabilities: _,
+            authenticated: Some(false),
         }) => {
             assert_ne!(session_id, 0, "session_id should be non-zero");
         }
@@ -220,6 +222,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
         group_token: "wrong-token".into(),
         client_info: "test/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut send)
     .await
@@ -288,6 +291,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "provider/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut ps)
     .await
@@ -324,6 +328,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "consumer/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut cs)
     .await
@@ -392,6 +397,7 @@ async fn server_returns_subscribe_err_when_service_unknown() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut s)
     .await
@@ -469,6 +475,7 @@ async fn open_control(
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut s)
     .await
@@ -629,6 +636,7 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.2".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut s)
     .await
@@ -767,6 +775,7 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.2".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut s)
     .await
@@ -828,6 +837,7 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
         group_token: TEST_GROUP_TOKEN.into(),
         client_info: "test/0.1".into(),
         node_label: None,
+        auth_token: None,
     })
     .write_to(&mut s)
     .await

@@ -46,7 +46,9 @@ use meshly_core_common::protocol::{
 use meshly_core_common::uuid::validate_public_uuid;
 use tokio_util::sync::CancellationToken;
 
-use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_control_code};
+use crate::policy::{
+    PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
+};
 
 /// Display prefix used for ad-hoc groups, whose real name is a derived,
 /// effectively unguessable `scope_key`. Logs and `--status` show
@@ -274,6 +276,9 @@ pub struct Session {
     /// The `Hello.node_label`, or the client's `client_info` when it did not
     /// send one. Never a secret.
     pub node_label: String,
+    /// The verified P6 entitlement, when the client presented a valid token.
+    /// `None` means unauthenticated: mesh-only under `[auth] required`.
+    pub auth: Option<SessionAuth>,
     /// The capability snapshot taken when the session was admitted.
     ///
     /// Gating points check *both* this snapshot and the live policy, so a
@@ -290,6 +295,7 @@ impl Session {
         Self {
             last_heartbeat: Instant::now(),
             node_label,
+            auth: None,
             caps,
             cancel: CancellationToken::new(),
         }
@@ -418,12 +424,27 @@ impl ServerState {
     /// atomically and two concurrent `Hello`s cannot both slip past the last
     /// slot. Sessions that already exist for `node` are re-touched, not
     /// counted twice.
+    #[allow(dead_code)] // convenience wrapper kept for tests; production uses `_with_auth`.
     pub fn accept_session(
         &self,
         scope_key: &str,
         node: EndpointId,
         node_label: String,
         caps: CapabilitySet,
+        policy: &PolicyEngine,
+    ) -> Result<Arc<Group>, SessionReject> {
+        self.accept_session_with_auth(scope_key, node, node_label, caps, None, policy)
+    }
+
+    /// [`ServerState::accept_session`] with the P6 verified entitlement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_session_with_auth(
+        &self,
+        scope_key: &str,
+        node: EndpointId,
+        node_label: String,
+        caps: CapabilitySet,
+        auth: Option<SessionAuth>,
         policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
         let mut inner = self.inner.write().map_err(|_| SessionReject {
@@ -462,7 +483,7 @@ impl ServerState {
             if is_new_session {
                 decide_new_session(policy, &inner, scope_key, node, &caps)?;
             }
-            group.touch_session_with_caps(node, node_label, caps);
+            group.touch_session_with_caps_auth(node, node_label, caps, auth);
             return Ok(group.clone());
         }
 
@@ -506,7 +527,7 @@ impl ServerState {
             adhoc_display_name(scope_key),
             GroupKind::Adhoc,
         );
-        group.touch_session_with_caps(node, node_label, caps);
+        group.touch_session_with_caps_auth(node, node_label, caps, auth);
         inner.groups.insert(scope_key.to_string(), group.clone());
         tracing::info!(
             group = %group.display_name(),
@@ -1258,6 +1279,12 @@ impl ServerState {
         out
     }
 
+    /// The verified P6 entitlement stored for one live session.
+    pub fn session_auth(&self, scope_key: &str, node: EndpointId) -> Option<SessionAuth> {
+        let group = self.group_by_scope_key(scope_key)?;
+        group.sessions.get(&node).and_then(|s| s.auth.clone())
+    }
+
     /// The capability snapshot stored for one live session.
     pub fn session_caps(&self, scope_key: &str, node: EndpointId) -> Option<CapabilitySet> {
         let group = self.group_by_scope_key(scope_key)?;
@@ -1438,6 +1465,17 @@ impl Group {
         node_label: String,
         caps: CapabilitySet,
     ) {
+        self.touch_session_with_caps_auth(client_id, node_label, caps, None);
+    }
+
+    /// Insert/update a session including its P6 entitlement.
+    pub fn touch_session_with_caps_auth(
+        &self,
+        client_id: EndpointId,
+        node_label: String,
+        caps: CapabilitySet,
+        auth: Option<SessionAuth>,
+    ) {
         let mut entry = self
             .sessions
             .entry(client_id)
@@ -1445,6 +1483,7 @@ impl Group {
         entry.last_heartbeat = Instant::now();
         entry.node_label = node_label;
         entry.caps = caps;
+        entry.auth = auth;
     }
 
     /// Refresh an existing session's heartbeat timestamp.

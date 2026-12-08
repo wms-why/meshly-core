@@ -21,7 +21,8 @@ use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
 
-use meshly_core_common::config::PublishPolicyConfig;
+use ed25519_dalek::VerifyingKey;
+use meshly_core_common::config::{AuthMode, PublishPolicyConfig};
 use meshly_core_common::license::{
     LicenseSnapshot, LicenseState, ServerMode, license_ceiling, licensed_only_capabilities,
 };
@@ -60,6 +61,39 @@ pub struct PolicyEngine {
     /// **not** be elevated by a licence).
     explicit_capabilities: AtomicBool,
     clock: ClockFn,
+    /// P6 entitlement enforcement. `Off` by default, so an upgrade never
+    /// starts gating relay/publish without an explicit `[auth]` section.
+    auth: RwLock<ServerAuthConfig>,
+}
+
+/// Runtime `[auth]` policy, resolved at startup.
+#[derive(Debug, Clone)]
+pub struct ServerAuthConfig {
+    pub mode: AuthMode,
+    pub verifying_key: Option<VerifyingKey>,
+    pub issuer: String,
+    pub clock_skew_secs: i64,
+}
+
+impl Default for ServerAuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Off,
+            verifying_key: None,
+            issuer: meshly_core_common::auth::DEFAULT_ISSUER.to_string(),
+            clock_skew_secs: meshly_core_common::auth::DEFAULT_CLOCK_SKEW_SECS,
+        }
+    }
+}
+
+/// The verified entitlement attached to a control session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAuth {
+    pub user_id: String,
+    pub jti: String,
+    pub plan: String,
+    pub scopes: CapabilitySet,
+    pub expires_at: i64,
 }
 
 impl std::fmt::Debug for PolicyEngine {
@@ -88,6 +122,11 @@ pub struct SessionCtx {
     pub scope_key: String,
     /// The capability snapshot handed out when the session was accepted.
     pub caps: CapabilitySet,
+    /// P6 verified entitlement, when the client presented a valid token.
+    pub auth: Option<SessionAuth>,
+    /// Whether `auth.jti` is in the server's revocation table. The caller
+    /// checks it so this module does not need `ServerState`.
+    pub token_revoked: bool,
 }
 
 impl SessionCtx {
@@ -96,7 +135,16 @@ impl SessionCtx {
             node_id,
             scope_key,
             caps,
+            auth: None,
+            token_revoked: false,
         }
+    }
+
+    /// Attach the session's verified entitlement (Gate 2 / Gate 3).
+    pub fn with_auth(mut self, auth: Option<SessionAuth>, token_revoked: bool) -> Self {
+        self.auth = auth;
+        self.token_revoked = token_revoked;
+        self
     }
 }
 
@@ -177,7 +225,34 @@ impl PolicyEngine {
             publish_allowlist: RwLock::new(Vec::new()),
             explicit_capabilities: AtomicBool::new(explicit),
             clock,
+            auth: RwLock::new(ServerAuthConfig::default()),
         })
+    }
+
+    /// Install the runtime `[auth]` policy (startup).
+    pub fn set_auth_config(&self, config: ServerAuthConfig) {
+        match self.auth.write() {
+            Ok(mut guard) => *guard = config,
+            Err(poisoned) => *poisoned.into_inner() = config,
+        }
+    }
+
+    /// The runtime `[auth]` policy.
+    pub fn auth_config(&self) -> ServerAuthConfig {
+        match self.auth.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Whether managed relay/publish require a token.
+    pub fn auth_required(&self) -> bool {
+        self.auth_config().mode == AuthMode::Required
+    }
+
+    /// Current wall clock (Unix seconds), using the engine's clock.
+    pub fn now_secs(&self) -> i64 {
+        (self.clock)()
     }
 
     /// The base policy, before the licence is applied.
@@ -330,6 +405,26 @@ impl PolicyEngine {
             && count >= limit
         {
             return Decision::Deny(DenyReason::QuotaExceeded);
+        }
+
+        // P6: managed relay/publish need a valid, unexpired, unrevoked token
+        // whose scopes contain the capability. `Mesh` never enters this block.
+        if cap != Capability::Mesh
+            && self.auth_required()
+            && matches!(cap, Capability::Relay | Capability::Publish)
+        {
+            let Some(auth) = &ctx.auth else {
+                return Decision::Deny(DenyReason::NotAuthenticated);
+            };
+            let cfg = self.auth_config();
+            if ctx.token_revoked
+                || self.now_secs() > auth.expires_at.saturating_add(cfg.clock_skew_secs)
+            {
+                return Decision::Deny(DenyReason::NotAuthenticated);
+            }
+            if !auth.scopes.contains(cap) {
+                return Decision::Deny(DenyReason::NotEntitled);
+            }
         }
 
         if cap != Capability::Mesh && !(policy.capabilities.contains(cap) && ctx.caps.contains(cap))

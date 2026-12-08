@@ -170,6 +170,30 @@ async fn real_main() -> Result<ExitCode> {
         policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
     policy.set_publish_allowlist(cfg.publish.clone());
 
+    // P6: resolve `[auth]` once. `mode = "off"` (the default) keeps the
+    // pre-P6 behaviour, but a configured key still lets Gate 1 report
+    // `authenticated` for an optional token.
+    if let Some(auth) = &cfg.auth {
+        let verifying_key = match auth.public_key.as_ref() {
+            Some(hex) => Some(
+                meshly_core_common::admin::parse_verifying_key_hex(hex)
+                    .context("[auth].public_key")?,
+            ),
+            None => None,
+        };
+        policy.set_auth_config(policy::ServerAuthConfig {
+            mode: auth.mode,
+            verifying_key,
+            issuer: auth.issuer().to_string(),
+            clock_skew_secs: auth.clock_skew(),
+        });
+        info!(
+            mode = ?auth.mode,
+            issuer = %auth.issuer(),
+            "entitlement auth policy resolved"
+        );
+    }
+
     // P4: restore the last managed bundle before anything can connect. No TTL
     // and no expiry: the file is authoritative until a newer `rev` arrives.
     // Local admin and the persisted bundle are on by default (Free capability

@@ -45,6 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"]
 # Admin API request signing. Pinned to the exact version iroh already locks
 # (3.0.0) so `Cargo.lock` never gains a second Ed25519 implementation.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 hmac = "0.12"
 sha2 = "0.10"
 subtle = "2"

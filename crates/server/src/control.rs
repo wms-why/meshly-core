@@ -21,6 +21,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+use meshly_core_common::auth::verify_entitlement_token;
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use meshly_core_common::protocol::{
@@ -30,7 +31,9 @@ use meshly_core_common::protocol::{
 };
 
 use crate::audit::{AuditLog, DenialEntry};
-use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_control_code};
+use crate::policy::{
+    PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
+};
 use crate::registry::{Group, PublishError, ServerState};
 
 /// Server-side configuration knobs.
@@ -110,11 +113,59 @@ impl ControlHandler {
         // deny `Hello` — a missing `relay`/`publish` only refuses those
         // operations later.
         let caps = self.policy.session_caps();
-        let group = match self.state.accept_session(
+
+        // P6 Gate 1: a bad/expired/revoked/foreign token never rejects the
+        // Hello — it just leaves the session unauthenticated (mesh-only under
+        // `[auth] required`). Never log the token itself.
+        let auth_cfg = self.policy.auth_config();
+        let session_auth: Option<SessionAuth> = match (
+            hello.auth_token.as_deref(),
+            auth_cfg.verifying_key.as_ref(),
+        ) {
+            (Some(token), Some(key)) => match verify_entitlement_token(
+                key,
+                token,
+                &remote,
+                Some(&auth_cfg.issuer),
+                self.policy.now_secs(),
+                auth_cfg.clock_skew_secs,
+            ) {
+                Ok(verified) => {
+                    if self.state.is_token_revoked(&verified.claims.jti) {
+                        warn!(remote = %remote.fmt_short(), "auth token is revoked; continuing unauthenticated");
+                        None
+                    } else {
+                        info!(
+                            remote = %remote.fmt_short(),
+                            user = %verified.claims.sub,
+                            plan = %verified.claims.plan,
+                            "client authenticated with entitlement token"
+                        );
+                        Some(SessionAuth {
+                            user_id: verified.claims.sub.clone(),
+                            jti: verified.claims.jti.clone(),
+                            plan: verified.claims.plan.clone(),
+                            scopes: verified.capabilities.clone(),
+                            expires_at: verified.claims.exp,
+                        })
+                    }
+                }
+                Err(e) => {
+                    warn!(remote = %remote.fmt_short(), err = %e,
+                        "auth token rejected; continuing unauthenticated");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let authenticated = session_auth.is_some();
+
+        let group = match self.state.accept_session_with_auth(
             &hello.group_token,
             remote,
             node_label.clone(),
             caps,
+            session_auth,
             &self.policy,
         ) {
             Ok(g) => g,
@@ -162,6 +213,7 @@ impl ControlHandler {
         Frame::HelloOk(HelloOk {
             session_id,
             capabilities: vec![CAPABILITY_DISCOVER.to_string()],
+            authenticated: Some(authenticated),
         })
         .write_to(&mut send)
         .await?;
@@ -357,7 +409,12 @@ impl ControlHandler {
             .state
             .session_caps(group_key, remote)
             .unwrap_or_default();
-        let ctx = SessionCtx::new(remote, group_key.to_string(), caps);
+        let auth = self.state.session_auth(group_key, remote);
+        let token_revoked = auth
+            .as_ref()
+            .is_some_and(|a| self.state.is_token_revoked(&a.jti));
+        let ctx =
+            SessionCtx::new(remote, group_key.to_string(), caps).with_auth(auth, token_revoked);
         let published = self.state.publish_checked(
             group_key,
             &pubreq.service,
@@ -385,6 +442,8 @@ impl ControlHandler {
             Err(PublishError::PolicyDenied(reason)) => {
                 self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
                 let control_reason = match reason {
+                    DenyReason::NotAuthenticated => "sign-in required",
+                    DenyReason::NotEntitled => "account plan does not entitle this capability",
                     DenyReason::QuotaExceeded => "publish quota exceeded",
                     _ => "publish not permitted by server policy",
                 };

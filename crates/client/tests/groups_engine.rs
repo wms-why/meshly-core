@@ -283,6 +283,7 @@ impl ProtocolHandler for OldServer {
                     let _ = Frame::HelloOk(HelloOk {
                         session_id: 7,
                         capabilities: Vec::new(),
+                        authenticated: None,
                     })
                     .write_to(&mut send)
                     .await;

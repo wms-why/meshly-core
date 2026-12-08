@@ -154,3 +154,17 @@ listen      = "127.0.0.1:8088"
 # tls_key       = "/etc/meshly/admin.key"
 # trusted_cidrs = []                          # default empty = trust no proxy headers
 # public_key    = "64-hex-ed25519-web-signing-key"
+
+# Managed auth (P6, server-only). `mode = "off"` (default) behaves exactly like
+# a Free standalone server. `mode = "required"` keeps the direct P2P mesh open
+# but requires a valid web entitlement token for `relay` and public `publish`:
+# an unauthenticated `Hello` is never rejected, it just cannot use the managed
+# paths. `public_key` is the 64-hex Ed25519 key from
+# `meshly.link/.well-known/meshly-key.json`. Tokens are verified offline; the
+# server never calls the web control plane.
+#
+# [auth]
+# mode            = "required"          # "off" (default) | "required"
+# public_key      = "64-hex-ed25519-token-signing-key"
+# issuer          = "https://meshly.link"  # default
+# clock_skew_secs = 300                    # default

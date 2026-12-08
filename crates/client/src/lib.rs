@@ -10,6 +10,7 @@
 //! installs a tracing subscriber, loads a TOML file and maps errors to exit
 //! codes.
 
+pub mod auth;
 mod consume;
 mod expose;
 mod handshake;
@@ -18,7 +19,15 @@ mod ssh;
 mod static_http;
 pub mod status;
 
+pub use auth::{AuthCredential, StoredAuth, default_auth_path, load_auth_file, save_auth_file};
+#[doc(hidden)]
+pub use consume::{
+    ConsumeSpec, ConsumeState, ReconnectConfig, RelayPolicyError, dial_stream,
+    is_non_retryable_relay_error,
+};
 pub use expose::{GroupControl, PublishOutcome, PublishRequest};
+#[doc(hidden)]
+pub use expose::{Registration, ServiceRegistration, register_with_server};
 pub use pair::{PairError, PairingPayload, decode, decode_image};
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
@@ -42,6 +51,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
+use meshly_core_common::auth::decode_unverified_claims;
 use meshly_core_common::config::{GroupCredential, RootConfig};
 use meshly_core_common::protocol::{CAPABILITY_DISCOVER, Frame};
 
@@ -57,6 +67,9 @@ pub const CLIENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 /// Cheap to move: a small enum, and [`RuntimeSnapshot`] is a plain owned
 /// struct. Events are best-effort — see [`run`] for the backpressure rule.
 #[derive(Debug, Clone)]
+// A status snapshot is sent once per real change; boxing it would make every
+// consumer (and the public embedding API) dereference for no benefit.
+#[allow(clippy::large_enum_variant)]
 pub enum ClientEvent {
     /// A lifecycle transition. Emitted from the engine task.
     Phase(ClientPhase),
@@ -113,7 +126,21 @@ pub async fn run(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, cancel, events, None).await
+    run_with_auth(config, crate::auth::AuthCredential::None, cancel, events).await
+}
+
+/// [`run`] with an explicit P6 credential source.
+///
+/// `AuthCredential::File` is re-read before every control reconnect, so a
+/// `login` performed while the engine is running is picked up without a
+/// restart. The token itself is never stored in `RootConfig`.
+pub async fn run_with_auth(
+    config: RootConfig,
+    auth: crate::auth::AuthCredential,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+) -> Result<()> {
+    run_inner(config, auth, cancel, events, None).await
 }
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
@@ -130,11 +157,19 @@ pub async fn run_with_address_lookup(
     events: mpsc::Sender<ClientEvent>,
     lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
 ) -> Result<()> {
-    run_inner(config, cancel, events, Some(lookup)).await
+    run_inner(
+        config,
+        crate::auth::AuthCredential::None,
+        cancel,
+        events,
+        Some(lookup),
+    )
+    .await
 }
 
 async fn run_inner(
     config: RootConfig,
+    auth: crate::auth::AuthCredential,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
     address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
@@ -397,6 +432,7 @@ async fn run_inner(
             status: status.clone(),
             events: events.clone(),
             cancel: cancel.clone(),
+            auth: auth.clone(),
         }));
     }
 
@@ -609,6 +645,20 @@ pub fn node_id(identity_path: Option<&Path>) -> Result<String> {
     Ok(load_identity(identity_path)?.1)
 }
 
+/// This host's NodeID **if and only if** an identity key already exists.
+///
+/// Read-only commands (`auth status`) must not create or rewrite
+/// `identity.key`; when no key exists the caller gets `None`.
+pub fn existing_node_id(identity_path: Option<&Path>) -> Option<String> {
+    let path = identity_path
+        .map(Path::to_path_buf)
+        .or_else(|| dirs::config_dir().map(|base| base.join("meshly-core").join("identity.key")))?;
+    if !path.exists() {
+        return None;
+    }
+    load_identity(Some(&path)).ok().map(|(_, id)| id)
+}
+
 /// This host's NodeID as lowercase hex.
 ///
 /// Identical to `meshly-core-client id --quiet --identity <path>`, and the same
@@ -695,6 +745,7 @@ struct ControlContext {
     status: Arc<RuntimeStatus>,
     events: mpsc::Sender<ClientEvent>,
     cancel: CancellationToken,
+    auth: crate::auth::AuthCredential,
 }
 
 /// Register once, then keep one group's session alive; reconnect on failure.
@@ -703,6 +754,7 @@ struct ControlContext {
 /// `Connection`, so a revocation or network failure in one group leaves the
 /// others registered and their services reachable.
 async fn control_loop(ctx: ControlContext) {
+    let mut last_auth_token: Option<String> = None;
     loop {
         if ctx.cancel.is_cancelled() {
             return;
@@ -711,6 +763,17 @@ async fn control_loop(ctx: ControlContext) {
         ctx.status
             .set_group_control_state(&ctx.group_name, ControlState::Registering, None)
             .await;
+
+        // Resolve the token per attempt so `AuthCredential::File` picks up a
+        // `login` that happened while the loop was reconnecting.
+        let auth_token = ctx.auth.resolve();
+        if auth_token != last_auth_token {
+            // A credential change invalidates an earlier auth refusal;
+            // retry Publish so a `login` performed while running recovers.
+            ctx.publish_disabled.store(false, Ordering::Relaxed);
+            last_auth_token = auth_token.clone();
+        }
+        update_auth_status(&ctx, auth_token.as_deref()).await;
 
         // A refused Publish disables publishing for the rest of this
         // process. Group registration is unaffected.
@@ -726,6 +789,7 @@ async fn control_loop(ctx: ControlContext) {
                 &ctx.endpoint,
                 ctx.server_node_id,
                 &registration,
+                auth_token.as_deref(),
             ) => r,
         };
 
@@ -735,6 +799,18 @@ async fn control_loop(ctx: ControlContext) {
                 // Consumers can only subscribe once the session is live.
                 ctx.control.set_connection(Some(conn.clone())).await;
                 info!(group = %ctx.group_name, "registered with server");
+                if session.authenticated == Some(false) && auth_token.is_some() {
+                    warn!(
+                        group = %ctx.group_name,
+                        "server did not accept the entitlement token; managed relay/publish may be refused"
+                    );
+                    ctx.status
+                        .set_auth_warning(Some(
+                            "server rejected the entitlement token; managed relay and public publish are unavailable"
+                                .into(),
+                        ))
+                        .await;
+                }
 
                 // Fill the peer snapshot *before* publishing `Registered`, so
                 // the first settled status an embedder (or `--status` /
@@ -813,6 +889,41 @@ async fn control_loop(ctx: ControlContext) {
             return;
         }
     }
+}
+
+/// Publish a sign-in snapshot without ever exposing the token.
+async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
+    let mut auth = crate::status::AuthStatus {
+        signed_in: false,
+        source: ctx.auth.source().map(str::to_string),
+        ..crate::status::AuthStatus::default()
+    };
+    if let Some(token) = token {
+        match decode_unverified_claims(token) {
+            Ok(claims) => {
+                auth.signed_in = true;
+                auth.plan = Some(claims.plan.clone());
+                auth.scopes = claims.scopes.clone();
+                auth.expires_at = Some(claims.exp);
+                auth.user_id = Some(claims.sub.clone());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if claims.exp <= now {
+                    auth.warning =
+                        Some("entitlement token expired; run 'meshly-core-client login'".into());
+                }
+            }
+            Err(e) => {
+                auth.warning = Some(format!("stored token is not verifiable here: {e}"));
+            }
+        }
+    } else if !matches!(ctx.auth, crate::auth::AuthCredential::None) {
+        auth.warning =
+            Some("not signed in; managed relay and public publish are unavailable".into());
+    }
+    ctx.status.set_auth(auth).await;
 }
 
 /// Fold one publish round into the status snapshot and the failure budget.

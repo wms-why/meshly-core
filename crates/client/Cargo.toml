@@ -33,6 +33,7 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 hex.workspace = true
+dirs.workspace = true
 # Constant-time comparison of accepted data-plane secrets.
 subtle.workspace = true
 # Unpadded RFC 4648 base32 for `id --base32` / `node_id_base32`; the same
@@ -40,11 +41,16 @@ subtle.workspace = true
 data-encoding = "2"
 qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"] }
 rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
-base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+base64.workspace = true
+# Atomic `auth.json` persistence.
+tempfile = "3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+# Login handoff + entitlement minting (HTTPS web endpoints).
+reqwest.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+ed25519-dalek.workspace = true
 # `server/src/registry.rs` is re-included by tests/groups_engine.rs.
 dashmap.workspace = true
 # Integration test for the self-update engine: it builds a real release archive

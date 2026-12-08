@@ -2026,6 +2026,8 @@ dependencies = [
  "clap",
  "dashmap",
  "data-encoding",
+ "dirs",
+ "ed25519-dalek",
  "flate2",
  "futures",
  "hex",
@@ -2035,7 +2037,9 @@ dependencies = [
  "minisign",
  "qrcode",
  "rand 0.8.7",
+ "reqwest",
  "rqrr",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2054,6 +2058,7 @@ name = "meshly-core-common"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bytes",
  "dirs",
  "ed25519-dalek",

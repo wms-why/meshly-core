@@ -86,6 +86,13 @@ pub struct RootConfig {
     /// `validate_client`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<AdminConfig>,
+    /// Server-only: entitlement-token enforcement (`[auth]`).
+    ///
+    /// `mode = "required"` means managed relay and public publish need a
+    /// valid token; the peer mesh (direct P2P) never does. There is no TOML
+    /// field for a token itself — secrets stay out of config files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthConfig>,
 
     // ---- client-only fields ----
     /// Client-only: server's Iroh NodeID (hex).
@@ -140,6 +147,7 @@ impl std::fmt::Debug for RootConfig {
             .field("policy", &self.policy)
             .field("license", &self.license)
             .field("admin", &self.admin)
+            .field("auth", &self.auth)
             .field("server_node_id", &self.server_node_id)
             .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
             .field("join", &self.join)
@@ -296,6 +304,53 @@ pub struct PolicyConfig {
     pub quotas: QuotaConfig,
     #[serde(default)]
     pub publish: PublishPolicySection,
+}
+
+/// Server-side: `[auth]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// No entitlement enforcement (default; legacy behaviour).
+    #[default]
+    Off,
+    /// Managed relay and public publish require a valid entitlement token.
+    Required,
+}
+
+fn default_auth_clock_skew_secs() -> u64 {
+    300
+}
+
+/// Server-side: `[auth]` entitlement-token policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: AuthMode,
+    /// 64-hex Ed25519 public key of the web control plane. Required when
+    /// `mode = "required"`; validated whenever present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Accepted issuer; defaults to `https://meshly.link`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Clock skew for `iat`/`exp`, in seconds (default 300).
+    #[serde(default = "default_auth_clock_skew_secs")]
+    pub clock_skew_secs: u64,
+}
+
+impl AuthConfig {
+    /// Issuer used for verification.
+    pub fn issuer(&self) -> &str {
+        self.issuer
+            .as_deref()
+            .unwrap_or(crate::auth::DEFAULT_ISSUER)
+    }
+
+    /// Clock skew clamped to a sane range.
+    pub fn clock_skew(&self) -> i64 {
+        self.clock_skew_secs.min(i64::MAX as u64) as i64
+    }
 }
 
 /// Server-side: `[admin]` — the local and managed-remote control plane.
@@ -1059,7 +1114,8 @@ impl RootConfig {
             || self.groups_policy.is_some()
             || self.policy.is_some()
             || self.license.is_some()
-            || self.admin.is_some();
+            || self.admin.is_some()
+            || self.auth.is_some();
         let has_client_fields = self.server_node_id.is_some()
             || self.group_token.is_some()
             || !self.join.is_empty()
@@ -1071,14 +1127,14 @@ impl RootConfig {
 
         if has_server_fields && has_client_fields {
             return Err(v(
-                "config mixes server ([[group]] / [groups] / [policy] / [license] / [admin]) and client \
-                 ([[expose]] / [[consume]] / [[join]]) fields"
+                "config mixes server ([[group]] / [groups] / [policy] / [license] / [admin] / [auth]) and \
+                 client ([[expose]] / [[consume]] / [[join]]) fields"
                     .into(),
             ));
         }
         if !has_server_fields && !has_client_fields {
             return Err(v(
-                "config defines no [[group]], [groups], [policy], [license], [admin], [[join]], \
+                "config defines no [[group]], [groups], [policy], [license], [admin], [auth], [[join]], \
                  [[expose]], or [[consume]] sections"
                     .into(),
             ));
@@ -1198,6 +1254,25 @@ impl RootConfig {
             policy
                 .to_policy()
                 .map_err(|err| v(format!("policy: {err}")))?;
+        }
+
+        // `[auth]`: a required mode without a key would silently gate every
+        // managed relay/publish, so it is a load-time error.
+        if let Some(auth) = &self.auth {
+            if auth.mode == AuthMode::Required && auth.public_key.is_none() {
+                return Err(v(
+                    "[auth] mode = \"required\" needs [auth].public_key (64-hex Ed25519)".into(),
+                ));
+            }
+            if let Some(key) = &auth.public_key {
+                crate::admin::parse_verifying_key_hex(key)
+                    .map_err(|err| v(format!("[auth].public_key {key:?}: {err}")))?;
+            }
+            if let Some(issuer) = &auth.issuer
+                && issuer.trim().is_empty()
+            {
+                return Err(v("[auth].issuer must not be empty".into()));
+            }
         }
 
         // `[admin]`: a loopback-only local listener, and a remote listener
@@ -1397,6 +1472,13 @@ impl RootConfig {
             return Err(v(
                 "[admin] is server-only and must not appear in client configs; \
                  the control plane is administered on the server host"
+                    .into(),
+            ));
+        }
+        if self.auth.is_some() {
+            return Err(v(
+                "[auth] is server-only and must not appear in client configs; \
+                 entitlement enforcement is administered by the server operator"
                     .into(),
             ));
         }
@@ -1607,6 +1689,7 @@ impl RootConfig {
             || self.policy.is_some()
             || self.license.is_some()
             || self.admin.is_some()
+            || self.auth.is_some()
     }
 
     /// Names of the groups this client joins, in config order.

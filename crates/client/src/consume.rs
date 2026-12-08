@@ -277,6 +277,18 @@ pub async fn dial_stream(
                 return Ok(x);
             }
             Err(e) => {
+                if is_non_retryable_relay_error(&e) {
+                    // Sign-in / plan refusal: retrying the same credentials on
+                    // a backoff loop would spin forever. Surface it and stop.
+                    let msg = format!("{e:#}");
+                    warn!(service = %state.spec.name, err = %msg,
+                        "relay refused by policy; not retrying");
+                    state
+                        .status
+                        .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
+                        .await;
+                    return Err(e);
+                }
                 warn!(service = %state.spec.name, err = %e,
                     backoff_ms, "relay dial failed; retrying");
                 let msg = format!("{e:#}");
@@ -289,6 +301,26 @@ pub async fn dial_stream(
             }
         }
     }
+}
+
+/// A relay refusal that reconnecting cannot fix (missing sign-in or a plan
+/// that does not include relay). `dial_stream` returns it instead of looping.
+#[derive(Debug, thiserror::Error)]
+#[error("relay refused (code {code}): {message}")]
+pub struct RelayPolicyError {
+    pub code: u8,
+    pub message: String,
+}
+
+/// Whether this dial error is a policy/auth refusal (non-retryable).
+pub fn is_non_retryable_relay_error(e: &anyhow::Error) -> bool {
+    use meshly_core_common::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
+    e.downcast_ref::<RelayPolicyError>().is_some_and(|err| {
+        matches!(
+            err.code,
+            AUTH_ERR_AUTH_REQUIRED | AUTH_ERR_CAPABILITY_DENIED
+        )
+    })
 }
 
 /// Best-effort classification: is this error a provider auth failure
@@ -429,7 +461,7 @@ pub async fn dial_relay(
     let nonce = match nonce_frame {
         Frame::AuthNonce(AuthNonce { nonce }) => nonce,
         Frame::AuthErr(AuthErr { code, reason }) => {
-            return Err(anyhow!("relay auth err code={code} reason={reason}"));
+            return Err(relay_refusal(code, &reason).into());
         }
         other => return Err(anyhow!("expected AuthNonce from relay, got {other:?}")),
     };
@@ -446,15 +478,25 @@ pub async fn dial_relay(
             debug!(service = %state.spec.name, "relay auth ok");
             Ok((conn, send, recv))
         }
-        Ok(Frame::AuthErr(AuthErr { code, reason })) => {
-            Err(anyhow!("relay auth rejected: code={code} reason={reason}"))
-        }
+        Ok(Frame::AuthErr(AuthErr { code, reason })) => Err(relay_refusal(code, &reason).into()),
         Ok(other) => Err(anyhow!("expected AuthOk from relay, got {other:?}")),
         Err(e) => Err(anyhow!(
             "relay auth rejected: code={} reason=connection lost ({e})",
             meshly_core_common::protocol::AUTH_ERR_BAD_PROOF
         )),
     }
+}
+
+fn relay_refusal(code: u8, reason: &str) -> RelayPolicyError {
+    use meshly_core_common::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
+    let message = match code {
+        AUTH_ERR_AUTH_REQUIRED => {
+            "relay requires sign-in (run 'meshly-core-client login')".to_string()
+        }
+        AUTH_ERR_CAPABILITY_DENIED => "account plan does not entitle relay".to_string(),
+        _ => reason.to_string(),
+    };
+    RelayPolicyError { code, message }
 }
 
 /// Return the cached provider EndpointId, or subscribe to discover it.

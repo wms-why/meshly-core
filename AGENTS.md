@@ -485,6 +485,47 @@ revocation's `expires_at` is clock-checked.
 rotate-group|set-relay-rate|revoke>` prints the response body verbatim and
 exits 0 on 2xx / 1 otherwise. Dispatched before tracing init, like `license`.
 
+## Managed auth (P6)
+
+`common::auth` verifies the web control plane's **entitlement token**;
+`client::auth` obtains and stores it. There is no server-to-web call and no
+shared session database: the server holds only the Ed25519 public key.
+
+- **Token shape.** Compact JWS `header.payload.signature`, base64url without
+  padding, header `{"alg":"EdDSA","typ":"meshly-entitlement","v":1}`. Claims
+  are `iss`, `sub`, `jti`, `node` (canonical 64-hex NodeID), `scopes`
+  (`meshly.core.*`; unknown scopes are ignored), `plan`, `iat`, `exp`. The
+  signature covers `header.payload` byte-for-byte. `common::auth` has a pinned
+  cross-language vector that `meshly-web`'s vitest pins too — changing either
+  side breaks both tests on purpose.
+- **Verification is offline and order-stable.** header → signature → claims →
+  node binding → issuer → `iat`/`exp` with a `clock_skew_secs` grace. Errors
+  are `EntitlementError`; the pinned test key is the RFC 8032 seed used by
+  P4's admin vector, public key
+  `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
+- **Protocol.** `Hello.auth_token: Option<String>` (manual redacted `Debug`)
+  and `HelloOk.authenticated: Option<bool>` (`None` = old server).
+- **Gate 1 never rejects.** The session is always accepted; a missing,
+  malformed, expired, wrong-node, or revoked token leaves it unauthenticated
+  and logs only that fact — never the token. `PolicyEngine::decide` then
+  denies `relay`/`publish` under `mode = "required"`:
+  `NotAuthenticated` → 6/7, `NotEntitled` → 7/8. `mesh` is never gated, so
+  direct P2P keeps working without a licence or a token. Revocation is
+  checked by `jti` through `ServerState::is_token_revoked` at every gate.
+- **Server config** (`[auth]`, server-only): `mode = "off" | "required"`,
+  `public_key` (required for `required`), `issuer`, `clock_skew_secs`.
+  `--status` reports `"auth": {mode, issuer, configured}` (never the key).
+- **Client credential.** `MESHLY_AUTH_TOKEN` wins, else
+  `<config_dir>/meshly-core/auth.json` (`0600`, atomic). `login` runs a
+  loopback browser handoff (`/login?client=meshly-client&callback_port=<n>` →
+  `/auth/handoff/start` → local `/auth/callback` → `/api/auth/handoff/exchange`
+  → `/api/mesh/token`); `login --token` accepts one out-of-band and validates
+  node binding + expiry before writing. `logout` removes the file;
+  `auth status [--json]` prints `signed_in`, plan, scopes, expiry, and a
+  warning when the credential is bound to another node — never the token.
+  A relay refusal with code 6/7 is **not retried**: `dial_stream` surfaces it
+  and stops the consumer instead of looping on the same credentials.
+
 ## Iroh 1.0 API notes
 
 - `Endpoint::builder(presets::N0).secret_key(k).bind().await?` — the
