@@ -10,23 +10,27 @@
 #   2. build       cross-compile `meshly-core-server` for the remote (cross)
 #   3. stage       tar: binary + templates + systemd unit + Caddy snippet + self
 #   4. upload      one `ssh … tar xzf -` stream (no clone, no scp fan-out)
-#   5. install     user/dirs, binary (.new + mv), TLS material, server.toml
+#   5. install     user/dirs, binary (.new + mv), the CF CA, server.toml
 #   6. systemd     unit, daemon-reload, enable, restart, wait for the ingress
 #   7. caddy       install the snippet, import/reload or print the one line
-#   8. self-check  mTLS curl must reach meshly (404 for an unknown uuid)
+#   8. self-check  plain HTTP curl must reach meshly (404 for an unknown uuid)
 #
 # Topology it installs (see deploy/README.md for the picture):
 #
 #   visitor → Cloudflare (orange cloud, AOP client cert)
 #           → Caddy :443  *.meshly-server.mysoul.fun
 #                         tls { client_auth { require_and_verify, CF AOP CA } }
-#                         reverse_proxy https://127.0.0.1:8443
-#                           transport http { tls; tls_client_auth; trusted CA }
-#           → meshly-core-server  127.0.0.1:8443, require_client_cert = true
+#                         reverse_proxy http://127.0.0.1:8443
+#           → meshly-core-server  127.0.0.1:8443, plaintext, no client cert
 #
-# Two hops of mTLS, both public-key, no IP allow-list anywhere: meshly is
-# unreachable from the internet because it binds loopback, and Caddy only
-# accepts Cloudflare's origin-pull certificate.
+# One certificate, and Cloudflare issues it: hop 1 is Authenticated Origin
+# Pulls, whose CA is a public file we only install. Hop 2 is plain HTTP on
+# loopback — no CA, no leaf, no client certificate to issue or rotate.
+#
+# meshly is still unreachable from the internet because it binds loopback;
+# `trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]` in server.toml is what
+# lets it believe the visitor address Caddy forwards, and it names our own
+# front proxy — it is not an internet allow-list.
 #
 # Nothing here is destructive to a working install: the previous binary is
 # kept as `meshly-core-server.bak`, the previous config as
@@ -44,7 +48,8 @@ DEFAULT_CADDYFILE="/etc/caddy/Caddyfile"
 
 # SHA-256 of crates/server/assets/cloudflare-origin-pull-ca.pem. A mismatch is
 # a warning, not a failure: Cloudflare rotates this CA and the asset is what
-# we ship, not what the zone currently uses.
+# we ship, not what the zone currently uses. Computing it needs `openssl`,
+# which is therefore optional: without it the fingerprint check is skipped.
 CF_AOP_FINGERPRINT="9A:1A:C2:B4:BE:15:F9:F2:7E:EE:20:A7:34:CB:A4:E9:89:8F:61:00:1B:3B:D7:C8:4B:69:B5:6A:3E:25:A2:B9"
 
 IGNORE="public HTTP ingress listening"
@@ -81,7 +86,11 @@ begin() { STEP_NAME="$1"; step "$*"; }
 
 usage() {
   cat <<'EOF'
-Deploy meshly-core-server to a Linux host behind Caddy (two-hop mTLS).
+Deploy meshly-core-server to a Linux host behind Caddy.
+
+The origin is reached over loopback plain HTTP: Cloudflare -> Caddy :443
+(Authenticated Origin Pulls) -> http://127.0.0.1:8443. Only Cloudflare's own
+certificate is involved; this deployment manages no keys of its own.
 
 Usage:
   scripts/deploy-server.sh --host root@192.243.115.247 \
@@ -104,22 +113,21 @@ Options:
   --caddyfile PATH            main Caddyfile (default: /etc/caddy/Caddyfile)
   --dry-run                   print every step and the rendered files, run nothing
   --no-restart                install everything but do not restart the service
-  --rotate-tls                re-issue the origin + Caddy client certificates
   --patch-caddyfile           add the `import` line to the Caddyfile for you
                               (backup + caddy validate before it is moved in)
   --keep-staging              leave the remote staging directory in place
 
 What lands where (all on the remote host):
   /usr/local/bin/meshly-core-server                     the binary (+ .bak)
+  /var/lib/meshly/server.key                            iroh identity (created once)
   /etc/meshly/server.toml                               0640 root:meshly
-  /etc/meshly/tls/ca.{crt,key}                          local CA (private key never leaves)
-  /etc/meshly/tls/origin.{crt,key}                      meshly's TLS identity
   /etc/meshly/tls/cloudflare-origin-pull-ca.pem         Cloudflare AOP trust anchor
-  /etc/caddy/meshly-origin/client.{crt,key}             0640 root:caddy, Caddy's identity
   /etc/caddy/meshly-server.caddy                        the site block
   /etc/systemd/system/meshly-core-server.service
 
-The group token is never printed, and neither is any private key.
+No certificate is generated here: hop 1 uses the CA Cloudflare signs with,
+and hop 2 is plaintext on loopback. The group token is never printed, and
+neither is any private key.
 EOF
 }
 
@@ -135,7 +143,6 @@ TOKEN_STDIN=0
 TARGET=""
 DRY_RUN=0
 NO_RESTART=0
-ROTATE_TLS=0
 PATCH_CADDYFILE=0
 CADDYFILE="$DEFAULT_CADDYFILE"
 KEEP_STAGING=0
@@ -165,7 +172,6 @@ while [ $# -gt 0 ]; do
     --caddyfile=*) CADDYFILE="${1#*=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --no-restart) NO_RESTART=1; shift ;;
-    --rotate-tls) ROTATE_TLS=1; shift ;;
     --patch-caddyfile) PATCH_CADDYFILE=1; shift ;;
     --keep-staging) KEEP_STAGING=1; shift ;;
     # internal: run the install half on the remote host (the local half uploads
@@ -198,9 +204,6 @@ IDENTITY="$STATE_DIR/server.key"
 BIN_DIR="${RP}usr/local/bin"
 BIN="$BIN_DIR/meshly-core-server"
 UNIT="${RP}etc/systemd/system/meshly-core-server.service"
-CLIENT_DIR="${RP}etc/caddy/meshly-origin"
-CLIENT_CRT="$CLIENT_DIR/client.crt"
-CLIENT_KEY="$CLIENT_DIR/client.key"
 SNIPPET="${RP}etc/caddy/meshly-server.caddy"
 
 # ---------------------------------------------------------------------------
@@ -349,7 +352,7 @@ PROBE
   PROBE_CADDY_VERSION="$(printf '%s\n' "$out" | sed -n 's/^caddy_version=v\{0,1\}//p')"
 
   local missing="" t priv
-  for t in bash tar gzip systemctl journalctl caddy openssl curl; do
+  for t in bash tar gzip systemctl journalctl caddy curl; do
     case "$out" in
       *"tool.$t=yes"*) ;;
       *) missing="$missing $t" ;;
@@ -358,6 +361,12 @@ PROBE
   [ -z "$missing" ] || die "the remote host is missing required tool(s):$missing
        systemd must be the init system, Caddy must already be installed and
        serving :443 for other sites (apt install caddy / see deploy/README.md)"
+  case "$out" in
+    *"tool.openssl=yes"*) note "openssl present: the Cloudflare CA fingerprint is checked" ;;
+    *) warn "no openssl on $HOST: the Cloudflare Origin Pull CA fingerprint check
+         will be skipped (the CA file is still installed). Install openssl if
+         you want that check." ;;
+  esac
   priv="$(printf '%s\n' "$out" | sed -n 's/^privilege=//p')"
   [ "$priv" != "none" ] || die "need root or passwordless sudo on $HOST (this is a non-interactive
        script, so a sudo password prompt would hang)"
@@ -469,7 +478,6 @@ run_remote_install() {
     --caddyfile "$CADDYFILE")
   [ "$RP" != "/" ] && args=("${args[@]}" --root "$RP")
   [ "$NO_RESTART" = 1 ] && args=("${args[@]}" --no-restart)
-  [ "$ROTATE_TLS" = 1 ] && args=("${args[@]}" --rotate-tls)
   [ "$PATCH_CADDYFILE" = 1 ] && args=("${args[@]}" --patch-caddyfile)
   cmd="bash $(printf '%q' "$REMOTE_STAGE/deploy-server.sh")"
   local a
@@ -510,7 +518,6 @@ not contacted at all (so a missing --target stays unresolved).
   group         $GROUP_NAME
   caddyfile     $CADDYFILE
   restart       $([ "$NO_RESTART" = 1 ] && echo no || echo yes)
-  rotate tls    $([ "$ROTATE_TLS" = 1 ] && echo yes || echo "no (reuse if present)")
   patch caddy   $([ "$PATCH_CADDYFILE" = 1 ] && echo yes || echo "no (print the line instead)")
 EOF
 
@@ -524,6 +531,7 @@ EOF
     would run over ssh (read-only):
       uname -m; command -v {systemctl,journalctl,caddy,openssl,curl,tar,bash};
       caddy version; id -u; sudo -n true; id -u meshly
+    (openssl is optional: it only computes the Cloudflare CA fingerprint)
 
 ==> [3/11] build
     would run: $([ -n "$TARGET" ] && [ "$TARGET" = "$RUST_HOST_TRIPLE" ] && echo cargo || echo cross) build --release -p meshly-core-server --target ${TARGET:-<triple>}
@@ -536,17 +544,16 @@ EOF
     would: tar -czf - -C <stage> . | ssh $HOST 'tar -xzf - -C /var/tmp/meshly-deploy.XXXXXX'
 
 ==> [5/11] preflight (remote, in place) then [6/11] user, directories, binary
-    would re-check: bash, tar, systemctl, caddy, openssl, curl, /run/systemd/system
+    would re-check: bash, tar, curl, systemctl, caddy, /run/systemd/system
     would create: /etc/meshly, /etc/meshly/tls, /var/lib/meshly (meshly:meshly)
     would create user: meshly (system, home /var/lib/meshly, nologin)
     would install:   /usr/local/bin/meshly-core-server (+ .bak of the old one)
-    would $([ "$ROTATE_TLS" = 1 ] && echo "RE-ISSUE" || echo "reuse or issue") on the host with openssl:
-      /etc/meshly/tls/ca.key, ca.crt                        (local CA, 0600/0644)
-      /etc/meshly/tls/origin.key, origin.crt                (serverAuth, SAN localhost + 127.0.0.1)
-      /etc/caddy/meshly-origin/client.key, client.crt       (clientAuth, 0640 root:caddy)
-    would install: /etc/meshly/tls/cloudflare-origin-pull-ca.pem (sha256 pinned)
+    would NOT create any certificate: hop 1 trusts Cloudflare's
+      Authenticated Origin Pull CA, hop 2 is plaintext on loopback
+    would install: /etc/meshly/tls/cloudflare-origin-pull-ca.pem
+      (sha256 fingerprint checked when openssl is available)
 
-==> [7/11] TLS material, then [8/11] render /etc/meshly/server.toml
+==> [7/11] Cloudflare CA, then [8/11] render /etc/meshly/server.toml
     mode 0640 root:meshly; the group token stays on the host and is not printed
 EOF
 
@@ -554,8 +561,7 @@ EOF
   MESHLY_GROUP_TOKEN="$(masked_token)"
   export MESHLY_GROUP_TOKEN MESHLY_BASE_DOMAIN="$BASE_DOMAIN" \
     MESHLY_HTTP_LISTEN="$LISTEN" MESHLY_GROUP_NAME="$GROUP_NAME" \
-    MESHLY_STATE_DIR="$STATE_DIR" MESHLY_TLS_DIR="$TLS_DIR" \
-    MESHLY_CLIENT_DIR="$CLIENT_DIR"
+    MESHLY_STATE_DIR="$STATE_DIR" MESHLY_TLS_DIR="$TLS_DIR"
   printf '    ----8<---- /etc/meshly/server.toml ----8<----\n'
   render_template "$ROOT_DIR/deploy/meshly-server.toml.tmpl" | sed 's/^/    /'
   printf '    ----8<---- end of server.toml ----8<----\n'
@@ -580,25 +586,22 @@ EOF
   printf '    ----8<---- end of Caddyfile snippet ----8<----\n'
   cat <<EOF
 
-    note: the snippet above uses the 2.5-2.8 trust directives. On a host with
-          Caddy 2.9+ the install step rewrites them to \`trust_pool file\` /
-          \`tls_trust_pool file\`, which is exactly what the deprecated ones map
+    note: the snippet above uses the 2.5-2.8 spelling of hop 1's trust
+          anchor. On a host with Caddy 2.9+ the install step rewrites it to
+          \`trust_pool file\`, which is exactly what the deprecated name maps
           to. A --dry-run does not contact the host, so it cannot know which.
 EOF
 
   cat <<EOF
 
 ==> [11/11] self-check (on the host)
-    would run (expect 404, i.e. TLS + HTTP reached meshly, uuid unknown):
+    would run (expect 404, i.e. plain HTTP reached meshly, uuid unknown):
       curl -sS -o /dev/null -w '%{http_code}' \\
-        --cacert /etc/meshly/tls/ca.crt \\
-        --cert /etc/caddy/meshly-origin/client.crt \\
-        --key /etc/caddy/meshly-origin/client.key \\
-        -H 'Host: <random uuid>.$BASE_DOMAIN' https://127.0.0.1:${LISTEN##*:}/
-    would also assert: the same request WITHOUT the client certificate fails in
-      the TLS handshake (proves require_client_cert is in force)
-    would also assert: --status reports "require_client_cert": true and
-      "client_ca": "custom"
+        -H 'Host: <random uuid>.$BASE_DOMAIN' http://127.0.0.1:${LISTEN##*:}/
+    would also run WITHOUT a Host header and expect 400 (Host is the only
+      routing input)
+    would also assert: --status reports "tls": false and
+      "trusted_proxy_cidrs" contains 127.0.0.1/32
 
 Nothing was executed.
 EOF
@@ -642,7 +645,7 @@ as_meshly() {
 ri_tools() {
   begin "preflight (remote, in place)"
   local missing="" t
-  local want="bash tar openssl curl"
+  local want="bash tar curl"
   [ "$SANDBOX" = 1 ] || want="$want systemctl caddy"
   for t in $want; do
     command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
@@ -652,7 +655,13 @@ ri_tools() {
     die "systemd is not the init system here (/run/systemd/system missing);
        this script installs a systemd unit and reloads Caddy through it"
   fi
-  ok "tools present"
+  # openssl is only used for one optional fingerprint check, so a host without
+  # it is fully supported (see ri_cf_ca).
+  if command -v openssl >/dev/null 2>&1; then
+    ok "tools present (incl. openssl, so the CF CA fingerprint is checked)"
+  else
+    ok "tools present (no openssl: the CF CA fingerprint check will be skipped)"
+  fi
 }
 
 ri_dirs() {
@@ -694,99 +703,23 @@ ri_dirs() {
   fi
 }
 
-ri_tls() {
-  begin "TLS material (generated on this host)"
-  local d
-  d="$(mktemp -d "${TMPDIR:-/tmp}/meshly-tls.XXXXXX")"
-
-  local have_ca=0
-  [ -f "$TLS_DIR/ca.crt" ] && [ -f "$TLS_DIR/ca.key" ] && have_ca=1
-  if [ "$have_ca" = 0 ]; then
-    note "no local CA yet: creating $TLS_DIR/ca.{key,crt}"
-    openssl genrsa -out "$d/ca.key" 2048 >/dev/null 2>&1 ||
-      die "openssl genrsa failed"
-    # `-addext` needs OpenSSL >= 1.1.1 (every current distro). No -extfile:
-    # that option moved around between openssl versions.
-    openssl req -x509 -new -key "$d/ca.key" -out "$d/ca.crt" \
-      -subj "/CN=meshly origin CA" -days 3650 \
-      -addext "basicConstraints=critical,CA:TRUE" \
-      -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1 ||
-      die "could not create the local CA certificate (openssl >= 1.1.1 is required for -addext)"
-    install_file 0600 root "$d/ca.key" "$TLS_DIR/ca.key"
-    install_file 0644 root "$d/ca.crt" "$TLS_DIR/ca.crt"
-    ok "CA created (private key stays on this host)"
-  else
-    note "reusing $TLS_DIR/ca.crt (delete ca.key/ca.crt to rotate the CA)"
-  fi
-
-  local have_leaf=1
-  for f in "$TLS_DIR/origin.crt" "$TLS_DIR/origin.key" "$CLIENT_CRT" "$CLIENT_KEY"; do
-    [ -f "$f" ] || have_leaf=0
-  done
-  # Who may read Caddy's client key. Without a 'caddy' group the file is
-  # root-only and Caddy cannot present it — warn, do not fail: Caddy may be
-  # installed after this script.
-  local cgroup=caddy
-  if [ "$SANDBOX" = 1 ] || ! grep -q '^caddy:' /etc/group 2>/dev/null; then
-    cgroup=root
-  fi
-  if [ "$ROTATE_TLS" = 1 ] || [ "$have_leaf" = 0 ]; then
-    note "issuing origin + Caddy client certificates"
-
-    # meshly's own identity: must be valid for https://127.0.0.1:PORT.
-    {
-      printf 'basicConstraints = critical,CA:FALSE\n'
-      printf 'keyUsage = critical,digitalSignature,keyEncipherment\n'
-      printf 'extendedKeyUsage = serverAuth\n'
-      printf 'subjectAltName = DNS:localhost,IP:127.0.0.1\n'
-    } >"$d/origin.ext"
-    openssl req -new -newkey rsa:2048 -nodes -keyout "$d/origin.key" \
-      -out "$d/origin.csr" -subj "/CN=meshly-origin-localhost" >/dev/null 2>&1 ||
-      die "could not create the origin key pair"
-    openssl x509 -req -in "$d/origin.csr" -days 825 -sha256 \
-      -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAcreateserial \
-      -CAserial "$d/ca.srl" \
-      -extfile "$d/origin.ext" -out "$d/origin.crt" >/dev/null 2>&1 ||
-      die "could not sign the origin certificate with the local CA"
-
-    # Caddy's identity towards meshly. EKU clientAuth only, so it can never be
-    # used as a server certificate.
-    {
-      printf 'basicConstraints = critical,CA:FALSE\n'
-      printf 'keyUsage = critical,digitalSignature\n'
-      printf 'extendedKeyUsage = clientAuth\n'
-    } >"$d/client.ext"
-    openssl req -new -newkey rsa:2048 -nodes -keyout "$d/client.key" \
-      -out "$d/client.csr" -subj "/CN=meshly-caddy-origin" >/dev/null 2>&1 ||
-      die "could not create the Caddy client key pair"
-    openssl x509 -req -in "$d/client.csr" -days 825 -sha256 \
-      -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAserial "$d/ca.srl" \
-      -extfile "$d/client.ext" -out "$d/client.crt" >/dev/null 2>&1 ||
-      die "could not sign the Caddy client certificate"
-
-    install_file 0640 meshly "$d/origin.key" "$TLS_DIR/origin.key"
-    install_file 0644 root "$d/origin.crt" "$TLS_DIR/origin.crt"
-    install_dir 0750 "$CLIENT_DIR" "$cgroup"
-    install_file 0640 "$cgroup" "$d/client.key" "$CLIENT_KEY" ||
-      die "could not install $CLIENT_KEY"
-    install_file 0644 root "$d/client.crt" "$CLIENT_CRT"
-    ok "issued: origin.crt (SAN localhost,127.0.0.1), caddy client.crt (clientAuth)"
-  else
-    note "reusing existing origin + client certificates (--rotate-tls re-issues them)"
-  fi
-  if [ "$have_leaf" = 0 ] && [ "$SANDBOX" = 0 ] && [ "$cgroup" != "caddy" ]; then
-    warn "there is no 'caddy' group on this host, so $CLIENT_KEY is root-only and
-         Caddy cannot read it. Install Caddy (which creates the group) and re-run,
-         or: chgrp caddy $CLIENT_KEY"
-  fi
-  rm -rf "$d"
-}
-
 ri_cf_ca() {
-  # Same step as the TLS material: it is one more trust anchor in $TLS_DIR.
-  note "installing the Cloudflare Origin Pull CA (the trust anchor for hop 1)"
+  begin "Cloudflare origin-pull CA"
+  # Hop 1 is Cloudflare -> Caddy, and its trust anchor is a public certificate
+  # we only install. Nothing here is generated: there is no hop-2 certificate
+  # at all, because Caddy reaches meshly over plain HTTP on loopback.
   install_file 0644 root "$STAGE/cloudflare-origin-pull-ca.pem" \
-    "$TLS_DIR/cloudflare-origin-pull-ca.pem"
+    "$TLS_DIR/cloudflare-origin-pull-ca.pem" ||
+    die "could not install the Cloudflare Origin Pull CA into $TLS_DIR"
+  # The fingerprint is a drift detector, not an authority: Cloudflare rotates
+  # this CA on its own schedule, and the file we shipped is what Caddy will
+  # trust. `openssl` is therefore optional — without it, skip the check and say
+  # so rather than failing a deployment that would work.
+  if ! command -v openssl >/dev/null 2>&1; then
+    warn "openssl is not installed on this host: skipped the Cloudflare Origin Pull
+         CA fingerprint check. The CA file is installed and Caddy will trust it."
+    return 0
+  fi
   local fp
   fp="$(openssl x509 -in "$TLS_DIR/cloudflare-origin-pull-ca.pem" -noout -fingerprint -sha256 2>/dev/null |
     sed 's/.*=//')"
@@ -801,6 +734,7 @@ ri_cf_ca() {
   fi
 }
 
+
 ri_config() {
   begin "render $CONF"
   export MESHLY_GROUP_TOKEN="$GROUP_TOKEN"
@@ -808,8 +742,6 @@ ri_config() {
   export MESHLY_HTTP_LISTEN="$LISTEN"
   export MESHLY_GROUP_NAME="$GROUP_NAME"
   export MESHLY_STATE_DIR="$STATE_DIR"
-  export MESHLY_TLS_DIR="$TLS_DIR"
-  export MESHLY_CLIENT_DIR="$CLIENT_DIR"
   local tmp
   tmp="$(mktemp "$ETC_MESHLY/.server.toml.XXXXXX")"
   render_template "$STAGE/deploy/meshly-server.toml.tmpl" >"$tmp" ||
@@ -964,34 +896,33 @@ ri_caddy() {
   begin "caddy snippet"
   install_dir 0755 "${RP}etc/caddy"
   # The template carries placeholders (`*.${MESHLY_BASE_DOMAIN}`,
-  # `reverse_proxy https://${MESHLY_HTTP_LISTEN}`, the certificate paths), so it
-  # must be rendered here: installing the file verbatim would leave a site block
-  # that Caddy cannot route anywhere.
+  # `reverse_proxy http://${MESHLY_HTTP_LISTEN}`, the hop-1 CA path), so it must
+  # be rendered here: installing the file verbatim would leave a site block that
+  # Caddy cannot route anywhere.
   local tmp minor
   tmp="$(mktemp "$STAGE/.meshly-server.caddy.XXXXXX")"
-  export MESHLY_BASE_DOMAIN MESHLY_HTTP_LISTEN MESHLY_TLS_DIR MESHLY_CLIENT_DIR
+  MESHLY_TLS_DIR="$TLS_DIR"
+  export MESHLY_BASE_DOMAIN MESHLY_HTTP_LISTEN MESHLY_TLS_DIR
   render_template "$STAGE/deploy/caddy/meshly-server.caddy" >"$tmp" || {
     rm -f "$tmp"
     die "could not render deploy/caddy/meshly-server.caddy (undefined placeholder?)"
   }
-  # Caddy 2.9 moved the client-auth trust anchor to `trust_pool file <path>` /
-  # `tls_trust_pool file <path>`; 2.5–2.8 only know the older names. Render the
-  # spelling this host understands; `caddy validate` below is the backstop, so a
-  # wrong guess fails the deploy instead of the site.
+  # Caddy 2.9 renamed the trust anchor of `client_auth` to
+  # `trust_pool file <path>`; 2.5–2.8 only know `trusted_ca_cert_file`. Render
+  # the spelling this host understands; `caddy validate` below is the backstop,
+  # so a wrong guess fails the deploy instead of the site.
   minor="$(caddy_minor)"
   if [ "$minor" -ge 9 ] 2>/dev/null; then
-    sed -E \
-      -e 's/^([[:space:]]*)trusted_ca_cert_file /\1trust_pool file /' \
-      -e 's/^([[:space:]]*)tls_trusted_ca_certs /\1tls_trust_pool file /' \
+    sed -E -e 's/^([[:space:]]*)trusted_ca_cert_file /\1trust_pool file /' \
       "$tmp" >"$tmp.new" || {
       rm -f "$tmp" "$tmp.new"
-      die "could not rewrite the trust-pool directives for Caddy 2.$minor"
+      die "could not rewrite the trust-pool directive for Caddy 2.$minor"
     }
     mv -f "$tmp.new" "$tmp" || {
       rm -f "$tmp" "$tmp.new"
       die "could not move the rewritten snippet into place"
     }
-    note "Caddy 2.$minor: using trust_pool file / tls_trust_pool file"
+    note "Caddy 2.$minor: using trust_pool file"
   else
     note "Caddy ${PROBE_CADDY_VERSION:-unknown}: using the 2.5-2.8 trust directives"
   fi
@@ -1060,7 +991,7 @@ EOF
 
 ri_selfcheck() {
   begin "self-check"
-  local port host_hdr code no_cert uuid out chost
+  local port host_hdr code no_host uuid out chost
   port="${LISTEN##*:}"
   chost="${LISTEN%:*}"
   case "$chost" in
@@ -1070,41 +1001,42 @@ ri_selfcheck() {
   uuid="$(new_uuid)"
   host_hdr="$uuid.$BASE_DOMAIN"
 
-  # 404 = the handshake succeeded, HTTP reached meshly, the uuid is just
-  # unknown. A TLS error here would mean the two hops do not line up.
+  # 404 = plain HTTP reached meshly and only the uuid was unknown. There is no
+  # handshake to line up on hop 2 any more; what this proves is that the bind
+  # address, the port and the ingress all agree.
   code="$($SUDO curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
-    --cacert "$TLS_DIR/ca.crt" \
-    --cert "$CLIENT_CRT" \
-    --key "$CLIENT_KEY" \
-    -H "Host: $host_hdr" "https://$chost:$port/" 2>/dev/null)" ||
-    die "the mTLS request to https://$chost:$port/ failed at the TLS/HTTP level.
+    -H "Host: $host_hdr" "http://$chost:$port/" 2>/dev/null)" ||
+    die "the request to http://$chost:$port/ failed.
        - is the service up? journalctl -u meshly-core-server -n 50 --no-pager
-       - do the certificate SANs cover 127.0.0.1?
-       - does $CONF point at $TLS_DIR/origin.crt and ca.crt?"
+       - does $CONF have [http] with listen = $LISTEN?"
   [ "$code" = "404" ] || die "expected HTTP 404 for an unknown uuid, got $code.
-       TLS and mTLS worked, so the two hops line up; something else answered."
-  ok "mTLS request reached meshly: 404 for an unknown uuid (as expected)"
+       HTTP reached something; check that it was meshly and not another listener."
+  ok "plain HTTP reached meshly: 404 for an unknown uuid (as expected)"
 
-  no_cert="$($SUDO curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
-    --cacert "$TLS_DIR/ca.crt" -H "Host: $host_hdr" \
-    "https://$chost:$port/" 2>/dev/null)" || true
-  case "$no_cert" in
-    ""|000) ok "without a client certificate the TLS handshake is refused" ;;
-    *) die "a request WITHOUT a client certificate got HTTP $no_cert: mTLS is not
-       enforced. Check require_client_cert in $CONF." ;;
+  # No Host header at all: 400 proves the Host label is still the only routing
+  # input, i.e. nothing started routing by path or by upstream address.
+  no_host="$($SUDO curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H 'Host:' "http://$chost:$port/" 2>/dev/null)" || true
+  case "$no_host" in
+    400) ok "without a Host header: 400 (Host stays the only routing input)" ;;
+    *) die "a request WITHOUT a Host header got HTTP ${no_host:-none}, expected 400.
+       meshly must reject anything it cannot resolve from the Host label." ;;
   esac
 
   out="$(as_meshly "$BIN" --status -c "$CONF" 2>/dev/null)" ||
     die "meshly-core-server --status -c $CONF failed (as user meshly)"
   case "$out" in
-    *'"require_client_cert": true'*) ;;
-    *) die "--status does not report require_client_cert = true; check $CONF" ;;
+    *'"tls": false'*) ;;
+    *) die "--status does not report \"tls\": false: this deployment is meant to be
+       plaintext on loopback. Check [http] for tls_cert / tls_key in $CONF." ;;
   esac
   case "$out" in
-    *'"client_ca": "custom"'*) ;;
-    *) die "--status does not report client_ca = custom; check client_ca_pem in $CONF" ;;
+    *'"trusted_proxy_cidrs"'*'"127.0.0.1/32"'*) ;;
+    *) die "--status does not list 127.0.0.1/32 under trusted_proxy_cidrs.
+       Without it Caddy's CF-Connecting-IP is ignored and every visitor shares
+       one per-IP bucket. Check [http].trusted_proxy_cidrs in $CONF." ;;
   esac
-  ok "--status: require_client_cert=true, client_ca=custom"
+  ok "--status: tls=false, trusted_proxy_cidrs includes 127.0.0.1/32"
 }
 
 remote_main() {
@@ -1122,7 +1054,6 @@ remote_main() {
   read_token
   ri_tools
   ri_dirs
-  ri_tls
   ri_cf_ca
   ri_config
   ri_systemd
@@ -1131,7 +1062,7 @@ remote_main() {
     ri_selfcheck
   elif [ "$SANDBOX" = 1 ]; then
     STEP_NO=$((STEP_NO + 1))
-    note "sandbox: skipped the mTLS self-check (no service was started)"
+    note "sandbox: skipped the self-check (no service was started)"
   else
     STEP_NO=$((STEP_NO + 1))
     note "--no-restart: skipped the self-check (the previous process is still serving)"
@@ -1182,8 +1113,8 @@ main() {
   printf '\n==> deployed\n'
   note "binary:      $BIN (+ $BIN.bak)"
   note "config:      $CONF (+ $CONF.bak.<timestamp>)"
-  note "tls:         $TLS_DIR/{ca,origin}.{crt,key}"
-  note "caddy:       $SNIPPET"
+  note "caddy:       $SNIPPET (hop 1 = CF origin pull, hop 2 = plain HTTP)"
+  note "cf ca:      $TLS_DIR/cloudflare-origin-pull-ca.pem (no managed key anywhere)"
   note "rollback:    scripts/deploy-server.sh --host $HOST ... (or) mv $BIN.bak $BIN && systemctl restart meshly-core-server"
 }
 

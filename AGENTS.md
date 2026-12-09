@@ -595,8 +595,11 @@ shared session database: the server holds only the Ed25519 public key.
   element we append to `X-Forwarded-For`; anything before it is
   visitor-supplied and unverified. Do not hardcode Cloudflare's ranges as
   a default — a direct client would then spoof a fresh IP per request and
-  bypass the per-IP bucket. (This is the **fallback** path; see
-  "Origin authentication" below.)
+  bypass the per-IP bucket. This is the mechanism the Caddy deployment
+  uses (loopback only); see "Origin authentication" below for the other
+  trust source. A trusted peer's inbound `X-Forwarded-Proto` is kept
+  rather than overwritten with the listener's scheme, so a plaintext hop 2
+  still tells providers `https`.
 - **Origin authentication (mTLS) is the preferred way to protect the
   origin.** `[http].require_client_cert = true` makes the TLS listener
   demand a client certificate that chains to `[http].client_ca_pem` — by
@@ -615,9 +618,12 @@ shared session database: the server holds only the Ed25519 public key.
   believed **without** any `trusted_proxy_cidrs`. The startup log and
   `--status.public_http` report `client_cert = "required" | "off"` and
   `client_ca = "builtin-cloudflare-aop" | "custom" | "n/a"` (never PEM
-  content). `trusted_proxy_cidrs` therefore only covers the legacy case:
-  a plaintext listener behind a proxy we cannot authenticate, or TLS
-  without client certificates.
+  content). A trusted peer's `X-Forwarded-Proto` is forwarded unchanged
+  (see the previous bullet), and its `CF-Connecting-IP` is believed — the
+  two trust sources are the same predicate. `trusted_proxy_cidrs` is not
+  only a legacy path: the supported Caddy deployment is a plaintext
+  loopback listener with exactly `["127.0.0.1/32", "::1/128"]` there, and
+  it does **not** use `require_client_cert`.
 - **Limits**: per-IP token bucket (waiting on the bucket, never rejecting
   on a lock race), global and per-uuid concurrent-request semaphores,
   header-read timeout, `[http].max_request_secs` total cap,
@@ -634,18 +640,23 @@ shared session database: the server holds only the Ed25519 public key.
 
 ### Deployment behind Caddy
 
-Production is **two-hop mTLS with no IP allow-list**: Cloudflare (:443
-proxy) presents an origin-pull certificate to the public **Caddy**, which
-then calls `https://127.0.0.1:8443` presenting its own client certificate,
-which this listener verifies against `[http].client_ca_pem` — so meshly
-trusts `CF-Connecting-IP` because the connection is `edge_authenticated`,
-not because of a source address. `scripts/deploy-server.sh` is the only
-supported deployment path (cross-build → one `ssh … tar` upload → on-host
-TLS material, rendered `server.toml`, systemd, Caddy site, then a real
-mTLS self-check); see `deploy/README.md` for the topology and the
-`deploy/` templates it installs. Do not point `client_ca_pem` at
-Cloudflare's AOP CA in this topology: Caddy is the client, and its
-certificate comes from the deployment's local CA.
+Production is **one mTLS hop and one plaintext loopback hop**, with no IP
+allow-list and no key this project manages: Cloudflare (:443 proxy) presents
+an Authenticated Origin Pulls certificate to the public **Caddy** (hop 1 —
+Cloudflare signs it, we only install the public CA), and Caddy then calls
+`http://127.0.0.1:8443` **in the clear** (hop 2). meshly still trusts
+`CF-Connecting-IP` because the TCP peer is loopback in
+`[http].trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]`; that list names
+"my own front proxy", it is **not** an internet allow-list, and the bind on
+`127.0.0.1` is what keeps meshly unreachable from the internet.
+`require_client_cert` / `client_ca_pem` still exist for a deployment where
+meshly terminates the public TLS itself — this one does not use them. A
+trusted proxy's `X-Forwarded-Proto` is forwarded unchanged, so a plaintext
+hop 2 still reports `https` to providers. `scripts/deploy-server.sh` is the
+only supported deployment path (cross-build → one `ssh … tar` upload → on-host
+CF CA + rendered `server.toml`, systemd, Caddy site, then a plaintext
+self-check); see `deploy/README.md` for the topology and the `deploy/`
+templates it installs.
 
 ## Config gotchas
 

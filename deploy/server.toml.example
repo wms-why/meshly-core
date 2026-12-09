@@ -81,11 +81,11 @@ listen      = "0.0.0.0:443"
 # tls_cert  = "/etc/meshly/origin.crt"
 # tls_key   = "/etc/meshly/origin.key"
 #
-# --- Origin authentication (recommended) --------------------------------
+# --- Origin authentication (optional; only for a TLS-terminating meshly) --
 # Require a client certificate on every connection and verify it against a
 # CA. This is how the origin proves a request really came from Cloudflare
-# ("Authenticated Origin Pulls"), instead of trusting a source-address
-# allow-list that anyone reaching the box can ignore.
+# ("Authenticated Origin Pulls") without trusting a source address. It needs
+# this listener to speak TLS (`tls_cert` + `tls_key` above).
 #
 # On the mysoul.fun zone this is already enabled on Cloudflare's side
 # (`tls_client_auth = on`), and Cloudflare presents a certificate issued by
@@ -95,55 +95,68 @@ listen      = "0.0.0.0:443"
 #
 #   require_client_cert = true
 #
-# A connection straight to this port now fails the TLS handshake — that is
-# the point; do NOT add a firewall/IP exception for it.
+# A connection straight to this port then fails the TLS handshake — that is
+# the point; do NOT add a firewall/IP exception for it. This is NOT what the
+# supported Caddy deployment below does: there meshly never terminates TLS.
 #
 # --- Behind Caddy (the supported production topology) --------------------
-# The public :443 is Caddy (it also serves other sites), and the two hops are
-# authenticated separately:
 #
-#   visitor -> Cloudflare -> Caddy :443   Caddy demands Cloudflare's
-#                                          origin-pull certificate
-#   Caddy -> meshly 127.0.0.1:8443         meshly demands *Caddy's* client
-#                                          certificate
+#   visitor -> Cloudflare -> Caddy :443     Caddy demands Cloudflare's
+#                                            origin-pull certificate (hop 1)
+#   Caddy -> meshly 127.0.0.1:8443           plain HTTP over loopback (hop 2)
 #
-# So here `client_ca_pem` points at the deployment's OWN CA (the one that
-# signed Caddy's client certificate) — not at Cloudflare's CA, which never
-# talks to meshly. TLS is still terminated by this listener, on loopback:
+# Hop 1 needs nothing from us but the public CA file: Cloudflare signs that
+# certificate and Caddy verifies it, so there is no key we issue or rotate.
+# Hop 2 carries no TLS and no certificate either — the peer can only be the
+# co-located Caddy, because the socket is bound to loopback. That is the
+# whole config:
 #
 #   listen              = "127.0.0.1:8443"
-#   tls_cert            = "/etc/meshly/tls/origin.crt"   # signed by the local CA
-#   tls_key             = "/etc/meshly/tls/origin.key"    # SAN localhost,127.0.0.1
-#   require_client_cert = true
-#   client_ca_pem       = "/etc/meshly/tls/ca.crt"        # the local CA
+#   trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
+#
+# `trusted_proxy_cidrs` here is NOT an internet allow-list. It answers only
+# "which peer is my own front proxy?", and Caddy is on this host, so the
+# answer is loopback. Because that peer is trusted, meshly believes the
+# `CF-Connecting-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` headers Caddy
+# sends — otherwise every visitor would look like 127.0.0.1 and share one
+# per-IP rate-limit bucket. Keep the bind on loopback: the address is the
+# enforcement, this list only describes who the proxy is.
 #
 # `scripts/deploy-server.sh` renders exactly this and installs the Caddy site
 # (deploy/caddy/meshly-server.caddy); see deploy/README.md for the picture.
-# Verifying Caddy's certificate is what makes every request
-# `edge_authenticated`, which is what makes `CF-Connecting-IP` (passed through
-# by Caddy) believable — otherwise all traffic would look like 127.0.0.1 and
-# share one per-IP rate-limit bucket.
 #
-# Behind a different front proxy (or with your own client CA), point
-# `client_ca_pem` at that CA's PEM bundle instead. It must be set together
-# with `require_client_cert`, and TLS must be terminated here:
+# If meshly ever has to terminate the public TLS itself (no reverse proxy on
+# the host), `require_client_cert` above is still the right answer: set
+# `tls_cert`/`tls_key` and "Authenticated Origin Pulls" authenticates
+# Cloudflare directly on a remote, public address. That is why the capability
+# is kept and covered by `scripts/e2e-public-http.sh` even though this
+# deployment does not use it.
+#
+# Behind a different front proxy (or with your own client CA), same idea:
 #
 # require_client_cert = true
 # client_ca_pem       = "/etc/meshly/tls/ca.crt"
 #
-# Default is `false`: no client certificate, i.e. the pre-mTLS behaviour.
+# Default is `false`: no client certificate.
 # require_client_cert = false
 #
 # Only trust `CF-Connecting-IP` when the TCP peer is in one of these
 # networks **and** the connection was not authenticated by a client
-# certificate. This is the fallback: with `require_client_cert = true`
-# above, a verified handshake is enough and this list can stay empty.
-# Empty (the default) trusts nobody and records the peer address:
-# a direct client can otherwise spoof a new source IP per request, bypass the
-# per-IP rate limit and pollute the audit log. Uncomment the Cloudflare
-# ranges ONLY when this listener is reachable solely through Cloudflare
-# (https://www.cloudflare.com/ips-v4 and /ips-v6; check them periodically).
-# Prefer `require_client_cert` over this list.
+# certificate. Two trust sources, one predicate: a verified client
+# certificate, or a peer in this list. Empty (the default) trusts nobody and
+# records the peer address: a direct client could otherwise spoof a new
+# source IP per request, bypass the per-IP rate limit and pollute the audit
+# log. A trusted peer's incoming `X-Forwarded-Proto` is forwarded unchanged
+# (it already terminated the visitor's TLS), so a plaintext hop 2 still
+# reports "https" to providers.
+#
+# For the Caddy deployment keep it to loopback:
+# trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
+#
+# The Cloudflare ranges below are for a *different* case: meshly's plaintext
+# listener itself reachable from the internet, with Cloudflare as the only
+# client. That is not the supported topology and is strictly weaker than
+# `require_client_cert` — prefer that over this list.
 # trusted_proxy_cidrs = [
 #   "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
 #   "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",

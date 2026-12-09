@@ -7,9 +7,9 @@
 #
 # The deploy script substitutes dollar-brace placeholders with awk; the only
 # names used are MESHLY_GROUP_NAME, MESHLY_GROUP_TOKEN, MESHLY_BASE_DOMAIN,
-# MESHLY_HTTP_LISTEN, MESHLY_STATE_DIR and MESHLY_TLS_DIR. Do not introduce any
-# other placeholder here — rendering fails loudly on an undefined name rather
-# than writing a broken config.
+# MESHLY_HTTP_LISTEN and MESHLY_STATE_DIR. Do not introduce any other
+# placeholder here — rendering fails loudly on an undefined name rather than
+# writing a broken config.
 [common]
 # The identity key is what clients put in `server_node_id`. Every client must
 # use a *different* identity_path or they collide on NodeID.
@@ -34,27 +34,34 @@ timeout_secs  = 600
 # ---------------------------------------------------------------------------
 # Public HTTP ingress: https://{uuid}.${MESHLY_BASE_DOMAIN}/…
 #
-# TLS is terminated here on loopback and nowhere else: the socket is bound to
-# 127.0.0.1, so the only client that can ever reach it is the co-located Caddy.
-# Caddy is the public :443 listener and it forwards over HTTPS with a client
-# certificate from the CA below (two-hop mTLS).
+# This listener speaks PLAIN HTTP, and it only ever sees loopback traffic: the
+# socket is bound to 127.0.0.1, so the only client that can reach it is the
+# co-located Caddy. The visitor's TLS ends at Cloudflare, and Caddy serves the
+# public :443 with its own certificate; the hop between Caddy and meshly never
+# leaves this machine, so there is nothing to encrypt and no certificate to
+# issue, install or rotate.
+#
+# meshly can still terminate TLS itself and demand a client certificate
+# (`tls_cert` / `tls_key` / `require_client_cert` / `client_ca_pem`). That is
+# for a deployment where meshly *is* the public TLS endpoint — this one is
+# not, so none of those keys appear here.
 # ---------------------------------------------------------------------------
 [http]
 base_domain = "${MESHLY_BASE_DOMAIN}"
 listen      = "${MESHLY_HTTP_LISTEN}"
-tls_cert    = "${MESHLY_TLS_DIR}/origin.crt"
-tls_key     = "${MESHLY_TLS_DIR}/origin.key"
 
-# Require the Caddy client certificate, verified against *our own* CA — not
-# the Cloudflare Origin Pull CA. Caddy is the party that authenticates to
-# Cloudflare on the edge side; meshly only has to authenticate Caddy.
+# "Which peer is my own front proxy?" — NOT an internet allow-list. Caddy runs
+# on this host and connects over loopback, so loopback is the whole answer.
+# When the TCP peer is in this list meshly believes `CF-Connecting-IP`,
+# `X-Forwarded-For` and `X-Forwarded-Proto` from it, which is what keeps real
+# visitor addresses (and therefore the per-IP token bucket) meaningful. With
+# this empty every visitor would look like 127.0.0.1 and share one bucket.
 #
-# This is what makes `edge_authenticated` true for every request, which is
-# what lets meshly believe the `CF-Connecting-IP` header Caddy passes through.
-# Without it every visitor would look like 127.0.0.1 and the per-IP token
-# bucket (60 rps) would be shared by the whole internet.
-require_client_cert = true
-client_ca_pem       = "${MESHLY_TLS_DIR}/ca.crt"
+# Do not widen it to "the internet" or to Cloudflare's ranges: Cloudflare never
+# talks to this socket. Keep it pointed at the proxy and keep the bind on
+# loopback — the bind address is the enforcement, this line only describes it.
+trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
 
-# The scheme published to visitors; TLS is terminated by Caddy/Cloudflare.
+# The scheme visitors actually use. TLS is terminated by Caddy/Cloudflare, so
+# this stays "https" even though this listener is plaintext.
 # public_scheme = "https"

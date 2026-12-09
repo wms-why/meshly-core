@@ -721,7 +721,9 @@ pub struct HttpConfig {
     /// Defaults to `https`, which is right for the production setup (TLS
     /// terminated by this listener or by a front proxy). Set it to `http`
     /// only for a plaintext deployment, where `https` would be a dead link.
-    /// `X-Forwarded-Proto` always reflects the actual listener, not this.
+    /// This never affects `X-Forwarded-Proto`, which reports what the visitor
+    /// actually used: the trusted proxy's value when there is one, otherwise
+    /// this listener's own scheme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_scheme: Option<String>,
     /// Source networks whose `CF-Connecting-IP` header is believed.
@@ -730,8 +732,11 @@ pub struct HttpConfig {
     /// source is always the TCP peer. Add the Cloudflare ranges (or your own
     /// load balancer's) only when this listener is genuinely behind them;
     /// otherwise anyone who can reach the origin can spoof the source and
-    /// bypass per-IP rate limiting. Accepts `addr/prefix` or a bare address
-    /// (`/32`, `/128`).
+    /// bypass per-IP rate limiting. A co-located reverse proxy on loopback
+    /// (the supported Caddy deployment) is the narrow case:
+    /// `["127.0.0.1/32", "::1/128"]` together with a loopback bind. This is
+    /// "who my proxy is", not a trusted internet range. Accepts
+    /// `addr/prefix` or a bare address (`/32`, `/128`).
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
