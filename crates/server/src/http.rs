@@ -45,11 +45,20 @@
 //!   Origin Pulls), so a connection that did not come from Cloudflare fails
 //!   during the handshake. Such a connection is *edge authenticated*, and its
 //!   `CF-Connecting-IP` is believed.
-//! - **Proxy CIDRs are the fallback.** Without mTLS, `CF-Connecting-IP` is
+//! - **Proxy CIDRs are the other trust source.** Without mTLS,
+//!   `CF-Connecting-IP` is
 //!   only believed when the TCP peer is inside `[http].trusted_proxy_cidrs`
 //!   (default: empty), which is what a plaintext listener behind a trusted
-//!   front proxy needs. Anyone else gets their connection address recorded,
-//!   so a direct client cannot spoof a fresh identity per request.
+//!   front proxy needs — e.g. Caddy on loopback with
+//!   `trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]`. Anyone else gets
+//!   their connection address recorded, so a direct client cannot spoof a
+//!   fresh identity per request.
+//! - **A trusted proxy's `X-Forwarded-Proto` wins.** Either source above makes
+//!   the peer trusted, and a trusted peer already terminated the visitor's
+//!   TLS: when it sends `x-forwarded-proto` that value is forwarded unchanged
+//!   (a plaintext loopback hop must not report `http` to a backend that is
+//!   really served over `https`). Untrusted peers get the header overwritten
+//!   with this listener's own scheme.
 //! - **No exemptions.** There is deliberately no "allow loopback" or "allow
 //!   this IP" bypass for mTLS: a direct origin connection must fail.
 //! - **Rate/concurrency:** 60-request burst per source IP refilling at
@@ -393,7 +402,7 @@ pub async fn run(
     } else {
         info!(
             trusted_proxies = trusted_proxies.len(),
-            "public ingress: CF-Connecting-IP trusted from configured networks only"
+            "public ingress: CF-Connecting-IP trusted only from [http].trusted_proxy_cidrs"
         );
     }
     let ingress = Arc::new(HttpIngress {
@@ -553,6 +562,7 @@ impl HttpIngress {
     ) -> Response<RespBody> {
         let started = Instant::now();
         let peer_ip = peer.ip();
+        let trusted_proxy = is_trusted_proxy(&self.trusted_proxies, peer_ip, edge_authenticated);
         let source_ip = resolve_source_ip(
             req.headers(),
             peer_ip,
@@ -640,7 +650,7 @@ impl HttpIngress {
             uuid: uuid_permit,
             audit,
         };
-        self.forward(req, &route, guard, idle).await
+        self.forward(req, &route, guard, idle, trusted_proxy).await
     }
 
     /// Parse the Host header and resolve it to a published endpoint.
@@ -676,6 +686,7 @@ impl HttpIngress {
         route: &Route,
         guard: RequestGuard,
         idle: Duration,
+        trusted_proxy: bool,
     ) -> Response<RespBody> {
         let RequestGuard {
             global: global_permit,
@@ -723,7 +734,13 @@ impl HttpIngress {
         });
 
         let (mut parts, body) = req.into_parts();
-        rewrite_upstream_headers(&mut parts.headers, source_ip, self.scheme, &route.host);
+        rewrite_upstream_headers(
+            &mut parts.headers,
+            source_ip,
+            self.scheme,
+            &route.host,
+            trusted_proxy,
+        );
         // No reuse in v1: ask the provider to close after this response so
         // the tunnel (and the `conn_task` that owns it) ends with the body.
         parts
@@ -1148,8 +1165,7 @@ fn resolve_source_ip(
     trusted: &[IpCidr],
     edge_authenticated: bool,
 ) -> IpAddr {
-    let trusted_peer = trusted.iter().any(|cidr| cidr.contains(peer));
-    if !edge_authenticated && !trusted_peer {
+    if !is_trusted_proxy(trusted, peer, edge_authenticated) {
         return peer;
     }
     headers
@@ -1157,6 +1173,16 @@ fn resolve_source_ip(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<IpAddr>().ok())
         .unwrap_or(peer)
+}
+
+/// Is the peer on the other side of this connection our own front proxy?
+///
+/// True when the connection proved itself with a client certificate
+/// (`edge_authenticated`), or when its address is inside one of the
+/// operator-configured `[http].trusted_proxy_cidrs`. Only then are the
+/// `X-Forwarded-*` / `Forwarded` headers it sent believable.
+fn is_trusted_proxy(trusted: &[IpCidr], peer: IpAddr, edge_authenticated: bool) -> bool {
+    edge_authenticated || trusted.iter().any(|cidr| cidr.contains(peer))
 }
 
 fn content_length(req: &Request<Incoming>) -> u64 {
@@ -1196,11 +1222,17 @@ fn set_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
 
 /// Add the proxy headers a backend needs, leaving `Host` untouched so the
 /// backend sees the public address (`{uuid}.{base_domain}`) the visitor used.
+///
+/// `trusted_proxy` is `is_trusted_proxy` for this connection: a trusted peer
+/// terminated the visitor's TLS and its `x-forwarded-proto` describes what the
+/// visitor actually used, so that value is kept. An untrusted peer could only
+/// be spoofing it, and gets the listener's own scheme instead.
 fn rewrite_upstream_headers(
     headers: &mut HeaderMap,
     source_ip: IpAddr,
     scheme: &str,
     public_host: &str,
+    trusted_proxy: bool,
 ) {
     strip_hop_by_hop(headers);
 
@@ -1213,7 +1245,17 @@ fn rewrite_upstream_headers(
         _ => source_ip.to_string(),
     };
     set_header(headers, "x-forwarded-for", &xff);
-    set_header(headers, "x-forwarded-proto", scheme);
+    // `x-forwarded-proto`: keep the trusted proxy's value (it is the only
+    // party that saw the visitor's TLS), overwrite anything else. A plaintext
+    // loopback hop would otherwise rewrite `https` to `http` and break
+    // backends that build absolute URLs from this header.
+    let inbound_proto_present = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if !(trusted_proxy && inbound_proto_present) {
+        set_header(headers, "x-forwarded-proto", scheme);
+    }
     set_header(headers, "x-forwarded-host", public_host);
 
     // RFC 7239 Forwarded. `for` needs brackets+quotes for IPv6.
@@ -1352,6 +1394,7 @@ mod tests {
             "198.51.100.7".parse().unwrap(),
             "https",
             "public.example",
+            false,
         );
         assert_eq!(headers[HOST], "public.example");
         assert_eq!(headers["x-forwarded-for"], "203.0.113.9, 198.51.100.7");
@@ -1380,9 +1423,81 @@ mod tests {
             "2001:db8::1".parse().unwrap(),
             "http",
             "h.example",
+            false,
         );
         assert_eq!(headers["forwarded"], "for=\"[2001:db8::1]\"");
         assert_eq!(headers["x-forwarded-proto"], "http");
+    }
+
+    /// hop 2 is plaintext on loopback, so the listener's own scheme is `http`
+    /// while the visitor used `https`. A trusted proxy (mTLS edge, or loopback
+    /// in `trusted_proxy_cidrs`) already said `https`: keep it.
+    #[test]
+    fn a_trusted_proxy_keeps_its_x_forwarded_proto() {
+        let mut headers = hdrs(&[("x-forwarded-proto", "https")]);
+        rewrite_upstream_headers(
+            &mut headers,
+            "198.51.100.7".parse().unwrap(),
+            "http",
+            "public.example",
+            true,
+        );
+        assert_eq!(headers["x-forwarded-proto"], "https");
+    }
+
+    /// Without a trusted proxy the header is visitor-supplied and must not
+    /// survive: the listener's own scheme replaces it.
+    #[test]
+    fn an_untrusted_peer_cannot_set_x_forwarded_proto() {
+        let mut headers = hdrs(&[("x-forwarded-proto", "https")]);
+        rewrite_upstream_headers(
+            &mut headers,
+            "198.51.100.7".parse().unwrap(),
+            "http",
+            "public.example",
+            false,
+        );
+        assert_eq!(headers["x-forwarded-proto"], "http");
+    }
+
+    /// A trusted proxy that sent no proto header gets the listener's scheme;
+    /// trusting the peer does not mean inventing a value.
+    #[test]
+    fn a_trusted_proxy_without_a_proto_header_falls_back_to_the_listener_scheme() {
+        for value in ["", "   "] {
+            let mut headers = hdrs(&[("x-forwarded-proto", value)]);
+            rewrite_upstream_headers(
+                &mut headers,
+                "198.51.100.7".parse().unwrap(),
+                "http",
+                "public.example",
+                true,
+            );
+            assert_eq!(headers["x-forwarded-proto"], "http");
+        }
+        let mut empty = HeaderMap::new();
+        rewrite_upstream_headers(
+            &mut empty,
+            "198.51.100.7".parse().unwrap(),
+            "http",
+            "public.example",
+            true,
+        );
+        assert_eq!(empty["x-forwarded-proto"], "http");
+    }
+
+    /// The two trust sources are the same predicate for both the source IP and
+    /// the forwarded proto: loopback in `trusted_proxy_cidrs`, or a verified
+    /// client certificate.
+    #[test]
+    fn is_trusted_proxy_matches_both_trust_sources() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "198.51.100.7".parse().unwrap();
+        let loopback_cidrs = [IpCidr::parse("127.0.0.1/32").unwrap()];
+        assert!(is_trusted_proxy(&loopback_cidrs, loopback, false));
+        assert!(!is_trusted_proxy(&loopback_cidrs, remote, false));
+        assert!(is_trusted_proxy(&[], remote, true));
+        assert!(!is_trusted_proxy(&[], remote, false));
     }
 
     #[test]
