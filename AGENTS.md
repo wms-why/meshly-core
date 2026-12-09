@@ -632,6 +632,21 @@ shared session database: the server holds only the Ed25519 public key.
 - **Audit log**: source IP, first 8 uuid chars, service, status, request
   and response bytes, duration. Never the full uuid, never payload.
 
+### Deployment behind Caddy
+
+Production is **two-hop mTLS with no IP allow-list**: Cloudflare (:443
+proxy) presents an origin-pull certificate to the public **Caddy**, which
+then calls `https://127.0.0.1:8443` presenting its own client certificate,
+which this listener verifies against `[http].client_ca_pem` — so meshly
+trusts `CF-Connecting-IP` because the connection is `edge_authenticated`,
+not because of a source address. `scripts/deploy-server.sh` is the only
+supported deployment path (cross-build → one `ssh … tar` upload → on-host
+TLS material, rendered `server.toml`, systemd, Caddy site, then a real
+mTLS self-check); see `deploy/README.md` for the topology and the
+`deploy/` templates it installs. Do not point `client_ca_pem` at
+Cloudflare's AOP CA in this topology: Caddy is the client, and its
+certificate comes from the deployment's local CA.
+
 ## Config gotchas
 
 - The schema is `common::config::RootConfig`. Top-level client fields
