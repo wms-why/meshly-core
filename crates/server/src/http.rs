@@ -39,10 +39,19 @@
 //!
 //! # Limits and trust
 //!
-//! - **Proxy headers are opt-in.** `CF-Connecting-IP` is only believed when
-//!   the TCP peer is inside `[http].trusted_proxy_cidrs` (default: empty).
-//!   Anyone else gets their connection address recorded, so a direct client
-//!   cannot spoof a fresh identity per request.
+//! - **Origin authentication comes first.** With
+//!   `[http].require_client_cert = true` the TLS listener demands a client
+//!   certificate that chains to the Cloudflare Origin Pull CA (Authenticated
+//!   Origin Pulls), so a connection that did not come from Cloudflare fails
+//!   during the handshake. Such a connection is *edge authenticated*, and its
+//!   `CF-Connecting-IP` is believed.
+//! - **Proxy CIDRs are the fallback.** Without mTLS, `CF-Connecting-IP` is
+//!   only believed when the TCP peer is inside `[http].trusted_proxy_cidrs`
+//!   (default: empty), which is what a plaintext listener behind a trusted
+//!   front proxy needs. Anyone else gets their connection address recorded,
+//!   so a direct client cannot spoof a fresh identity per request.
+//! - **No exemptions.** There is deliberately no "allow loopback" or "allow
+//!   this IP" bypass for mTLS: a direct origin connection must fail.
 //! - **Rate/concurrency:** 60-request burst per source IP refilling at
 //!   10/s, 1024 global in-flight requests, `[[publish]].max_conns` per uuid.
 //!   Waiting on the per-IP bucket (`lock().await`) rather than rejecting on a
@@ -314,6 +323,10 @@ pub struct HttpIngress {
     /// Networks whose `CF-Connecting-IP` is believed. Empty (the default)
     /// means no proxy header is trusted.
     trusted_proxies: Vec<IpCidr>,
+    /// Whether the TLS listener demands a client certificate. Only for the
+    /// startup log and the sanity check below: the *enforcement* is the
+    /// `rustls` verifier, so a plaintext ingress can never set this.
+    require_client_cert: bool,
     /// Hard per-request wall-clock cap.
     max_request: Duration,
 }
@@ -336,7 +349,23 @@ pub async fn run(
 ) -> Result<()> {
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(cert), Some(key)) => {
-            Some(crate::tls::load_tls(cert, key).context("load public ingress TLS")?)
+            if cfg.require_client_cert {
+                // Built-in Cloudflare AOP CA unless the operator supplied a
+                // bundle. Either way the verifier is mandatory, so a
+                // certificate-less connection dies in the handshake.
+                let roots = match &cfg.client_ca_pem {
+                    Some(path) => crate::tls::load_client_roots(path)
+                        .with_context(|| format!("load [http].client_ca_pem {}", path.display()))?,
+                    None => crate::tls::builtin_client_roots()
+                        .context("load the built-in Cloudflare Origin Pull CA")?,
+                };
+                Some(
+                    crate::tls::load_tls_with_client_auth(cert, key, roots)
+                        .context("load public ingress TLS (client cert required)")?,
+                )
+            } else {
+                Some(crate::tls::load_tls(cert, key).context("load public ingress TLS")?)
+            }
         }
         (None, None) => None,
         // `validate_server` already rejects half-configured TLS; keep a
@@ -344,11 +373,22 @@ pub async fn run(
         // plaintext on a port meant for 443.
         _ => anyhow::bail!("[http].tls_cert and [http].tls_key must be set together"),
     };
+    // A client certificate is a TLS feature; asking for one on a plaintext
+    // listener means the config was assembled in code, not parsed from TOML.
+    if cfg.require_client_cert && tls.is_none() {
+        anyhow::bail!("[http].require_client_cert requires [http].tls_cert and [http].tls_key");
+    }
+    let require_client_cert = cfg.require_client_cert;
 
     let base_domain = cfg.base_domain.to_ascii_lowercase();
     let limits = Arc::new(build_limits(&policies, policy));
     let trusted_proxies = cfg.trusted_proxies();
-    if trusted_proxies.is_empty() {
+    if require_client_cert {
+        info!(
+            client_ca = cfg.client_ca_label(),
+            "public ingress: a verified client certificate is required on every connection"
+        );
+    } else if trusted_proxies.is_empty() {
         info!("public ingress: no trusted proxy networks; CF-Connecting-IP ignored");
     } else {
         info!(
@@ -363,6 +403,7 @@ pub async fn run(
         scheme: if tls.is_some() { "https" } else { "http" },
         limits,
         trusted_proxies,
+        require_client_cert,
         max_request: cfg.max_request(),
     });
 
@@ -374,6 +415,8 @@ pub async fn run(
         listen = %local,
         base_domain = %base_domain,
         tls = tls.is_some(),
+        client_cert = if require_client_cert { "required" } else { "off" },
+        client_ca = cfg.client_ca_label(),
         "public HTTP ingress listening"
     );
 
@@ -451,13 +494,38 @@ impl HttpIngress {
                 .await
                 .context("TLS handshake timed out")?
                 .context("TLS handshake failed")?;
-                self.serve_http(accepted, peer).await
+                // The handshake only completes with a certificate when the
+                // configured verifier accepted it (it is mandatory, so a
+                // missing or untrusted certificate aborts here, before any
+                // HTTP bytes are read). Presence therefore means "verified by
+                // our client CA", i.e. the request really came through the
+                // edge.
+                let edge_authenticated = accepted
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .is_some_and(|certs| !certs.is_empty());
+                // Unreachable with a mandatory verifier; a guard rather than
+                // a bypass, so a TLS config built without client auth can
+                // never be mistaken for an authenticated edge.
+                if self.require_client_cert && !edge_authenticated {
+                    anyhow::bail!(
+                        "public ingress: client certificate required but the handshake reported none"
+                    );
+                }
+                self.serve_http(accepted, peer, edge_authenticated).await
             }
-            None => self.serve_http(stream, peer).await,
+            // A plaintext listener has no way to authenticate its edge.
+            None => self.serve_http(stream, peer, false).await,
         }
     }
 
-    async fn serve_http<I>(self: Arc<Self>, raw: I, peer: SocketAddr) -> Result<()>
+    async fn serve_http<I>(
+        self: Arc<Self>,
+        raw: I,
+        peer: SocketAddr,
+        edge_authenticated: bool,
+    ) -> Result<()>
     where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -465,7 +533,7 @@ impl HttpIngress {
         let ingress = self.clone();
         let service = service_fn(move |req: Request<Incoming>| {
             let ingress = ingress.clone();
-            async move { Ok::<_, Infallible>(ingress.handle(req, peer).await) }
+            async move { Ok::<_, Infallible>(ingress.handle(req, peer, edge_authenticated).await) }
         });
         let conn = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -481,10 +549,16 @@ impl HttpIngress {
         self: Arc<Self>,
         req: Request<Incoming>,
         peer: SocketAddr,
+        edge_authenticated: bool,
     ) -> Response<RespBody> {
         let started = Instant::now();
         let peer_ip = peer.ip();
-        let source_ip = resolve_source_ip(req.headers(), peer_ip, &self.trusted_proxies);
+        let source_ip = resolve_source_ip(
+            req.headers(),
+            peer_ip,
+            &self.trusted_proxies,
+            edge_authenticated,
+        );
 
         // Per-IP budget first: it is the cheapest gate and does not depend
         // on the request being well formed.
@@ -1051,18 +1125,31 @@ fn strip_port(host: &str) -> Option<&str> {
 
 /// Real client address.
 ///
-/// `CF-Connecting-IP` is believed **only** when the TCP peer is inside one of
-/// the operator-configured `[http].trusted_proxy_cidrs`. The default list is
-/// empty, so by default every proxy header is ignored: otherwise anyone who
-/// can reach the origin could spoof a fresh address per request, bypass the
-/// per-IP token bucket, poison the audit log, and grow the per-IP table.
+/// Two sources are believed, in this order:
 ///
-/// `X-Forwarded-For` / `Forwarded` are always appended to (see
-/// `rewrite_upstream_headers`); when the peer is not trusted, the value we
-/// append — the last element — is the TCP peer, and anything before it is
-/// visitor-supplied and unverified.
-fn resolve_source_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[IpCidr]) -> IpAddr {
-    if !trusted.iter().any(|cidr| cidr.contains(peer)) {
+/// 1. **(preferred)** `edge_authenticated` — the connection presented a
+///    client certificate that `[http].client_ca_pem` (or the built-in
+///    Cloudflare Origin Pull CA) verified. Nothing but the edge can complete
+///    that handshake, so `CF-Connecting-IP` is exactly what Cloudflare saw.
+/// 2. **(fallback)** the TCP peer is inside an operator-configured
+///    `[http].trusted_proxy_cidrs`. That is the pre-mTLS path, kept for a
+///    plaintext listener behind a front proxy. The default list is empty, so
+///    by default every proxy header is ignored: otherwise anyone who can
+///    reach the origin could spoof a fresh address per request, bypass the
+///    per-IP token bucket, poison the audit log, and grow the per-IP table.
+///
+/// Otherwise the peer address is the source. `X-Forwarded-For` / `Forwarded`
+/// are always appended to (see `rewrite_upstream_headers`); when neither
+/// source is trusted, the value we append — the last element — is the TCP
+/// peer, and anything before it is visitor-supplied and unverified.
+fn resolve_source_ip(
+    headers: &HeaderMap,
+    peer: IpAddr,
+    trusted: &[IpCidr],
+    edge_authenticated: bool,
+) -> IpAddr {
+    let trusted_peer = trusted.iter().any(|cidr| cidr.contains(peer));
+    if !edge_authenticated && !trusted_peer {
         return peer;
     }
     headers
@@ -1329,11 +1416,14 @@ mod tests {
     fn cf_connecting_ip_is_ignored_from_an_untrusted_peer() {
         let peer: IpAddr = "127.0.0.1".parse().unwrap();
         let headers = hdrs(&[("cf-connecting-ip", "198.51.100.7")]);
-        // Default: no trusted networks.
-        assert_eq!(resolve_source_ip(&headers, peer, &[]), peer);
+        // Default: no trusted networks, no client certificate.
+        assert_eq!(resolve_source_ip(&headers, peer, &[], false), peer);
         // A network that does not contain the peer is equally untrusted.
         let not_matching = [IpCidr::parse("10.0.0.0/8").unwrap()];
-        assert_eq!(resolve_source_ip(&headers, peer, &not_matching), peer);
+        assert_eq!(
+            resolve_source_ip(&headers, peer, &not_matching, false),
+            peer
+        );
     }
 
     #[test]
@@ -1342,9 +1432,39 @@ mod tests {
         let trusted = [IpCidr::parse("173.245.48.0/20").unwrap()];
         let headers = hdrs(&[("cf-connecting-ip", "198.51.100.7")]);
         assert_eq!(
-            resolve_source_ip(&headers, peer, &trusted),
+            resolve_source_ip(&headers, peer, &trusted, false),
             "198.51.100.7".parse::<IpAddr>().unwrap()
         );
+    }
+
+    /// The four combinations of `edge_authenticated` x "peer is a trusted
+    /// proxy". Only mTLS and a trusted peer may believe `CF-Connecting-IP`;
+    /// everything else records the TCP peer.
+    #[test]
+    fn source_ip_matrix_over_edge_auth_and_trusted_proxies() {
+        let cf: IpAddr = "198.51.100.7".parse().unwrap();
+        let peer: IpAddr = "203.0.113.9".parse().unwrap();
+        let trusted = [IpCidr::parse("203.0.113.0/24").unwrap()];
+        let untrusted = [IpCidr::parse("10.0.0.0/8").unwrap()];
+        let headers = hdrs(&[("cf-connecting-ip", "198.51.100.7")]);
+
+        // mTLS + any cidr config -> the header is believed.
+        assert_eq!(resolve_source_ip(&headers, peer, &trusted, true), cf);
+        assert_eq!(resolve_source_ip(&headers, peer, &untrusted, true), cf);
+        assert_eq!(resolve_source_ip(&headers, peer, &[], true), cf);
+
+        // No mTLS + peer inside a trusted cidr -> the header is believed.
+        assert_eq!(resolve_source_ip(&headers, peer, &trusted, false), cf);
+
+        // No mTLS + peer outside every cidr (or no list) -> the peer wins.
+        assert_eq!(resolve_source_ip(&headers, peer, &untrusted, false), peer);
+        assert_eq!(resolve_source_ip(&headers, peer, &[], false), peer);
+
+        // mTLS with a missing / garbage header falls back to the peer, never
+        // to a header-derived value.
+        assert_eq!(resolve_source_ip(&HeaderMap::new(), peer, &[], true), peer);
+        let bad = hdrs(&[("cf-connecting-ip", "not-an-ip")]);
+        assert_eq!(resolve_source_ip(&bad, peer, &[], true), peer);
     }
 
     #[test]
@@ -1353,10 +1473,16 @@ mod tests {
         let trusted = [IpCidr::parse("173.245.48.0/20").unwrap()];
         for bad in ["not-an-ip", "", "1.2.3.4:5678"] {
             let headers = hdrs(&[("cf-connecting-ip", bad)]);
-            assert_eq!(resolve_source_ip(&headers, peer, &trusted), peer);
+            assert_eq!(resolve_source_ip(&headers, peer, &trusted, false), peer);
+            // Same for a verified edge: a malformed header is never parsed
+            // into a source address.
+            assert_eq!(resolve_source_ip(&headers, peer, &trusted, true), peer);
         }
         // Missing header likewise.
-        assert_eq!(resolve_source_ip(&HeaderMap::new(), peer, &trusted), peer);
+        assert_eq!(
+            resolve_source_ip(&HeaderMap::new(), peer, &trusted, false),
+            peer
+        );
     }
 
     // -- B5: error text matches the status -------------------------------

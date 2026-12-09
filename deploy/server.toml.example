@@ -81,12 +81,43 @@ listen      = "0.0.0.0:443"
 # tls_cert  = "/etc/meshly/origin.crt"
 # tls_key   = "/etc/meshly/origin.key"
 #
+# --- Origin authentication (recommended) --------------------------------
+# Require a client certificate on every connection and verify it against a
+# CA. This is how the origin proves a request really came from Cloudflare
+# ("Authenticated Origin Pulls"), instead of trusting a source-address
+# allow-list that anyone reaching the box can ignore.
+#
+# On the mysoul.fun zone this is already enabled on Cloudflare's side
+# (`tls_client_auth = on`), and Cloudflare presents a certificate issued by
+# its Origin Pull CA on every proxied request. The CA is compiled in
+# (crates/server/assets/cloudflare-origin-pull-ca.pem), so there is nothing
+# else to configure:
+#
+#   require_client_cert = true
+#
+# A connection straight to this port now fails the TLS handshake — that is
+# the point; do NOT add a firewall/IP exception for it.
+#
+# Behind a different front proxy (or with your own client CA), point
+# `client_ca_pem` at that CA's PEM bundle instead. It must be set together
+# with `require_client_cert`, and TLS must be terminated here:
+#
+# require_client_cert = true
+# client_ca_pem       = "/etc/meshly/client-ca.pem"
+#
+# Default is `false`: no client certificate, i.e. the pre-mTLS behaviour.
+# require_client_cert = false
+#
 # Only trust `CF-Connecting-IP` when the TCP peer is in one of these
-# networks. Empty (the default) trusts nobody and records the peer address:
+# networks **and** the connection was not authenticated by a client
+# certificate. This is the fallback: with `require_client_cert = true`
+# above, a verified handshake is enough and this list can stay empty.
+# Empty (the default) trusts nobody and records the peer address:
 # a direct client can otherwise spoof a new source IP per request, bypass the
 # per-IP rate limit and pollute the audit log. Uncomment the Cloudflare
 # ranges ONLY when this listener is reachable solely through Cloudflare
 # (https://www.cloudflare.com/ips-v4 and /ips-v6; check them periodically).
+# Prefer `require_client_cert` over this list.
 # trusted_proxy_cidrs = [
 #   "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
 #   "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",

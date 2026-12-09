@@ -12,10 +12,15 @@
 #   - a client without `uuid` still works (old config);
 #   - a client with `uuid` against a server without `[http]` degrades
 #     instead of crashing;
-#   - a TLS listener (openssl self-signed) carries a full tunneled request.
+#   - a TLS listener (openssl self-signed) carries a full tunneled request;
+#   - origin authentication (mTLS): with `require_client_cert = true` the
+#     TLS listener demands a client certificate from a test CA, a certificate-
+#     less connection is refused at the handshake, and a verified edge
+#     connection gets its `CF-Connecting-IP` believed.
 #
 # Usage: scripts/e2e-public-http.sh [workdir]
-# Requires: cargo-built target/debug binaries, curl, python3.
+# Requires: cargo-built target/debug binaries, curl, python3, and openssl for
+# the TLS/mTLS sections (they print SKIP without it).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,9 +30,11 @@ BASE_DOMAIN="meshly-server.mysoul.fun"
 UUID="3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
 UUID2="9c2e6f8b-1d3a-4a10-8b1d-3a5c703f2a1c"
 TLS_UUID="5c703f2a-1c9e-4b4d-8a10-9c2e6f8b1d3a"
+MTLS_UUID="0b7d4b1e-2f6a-4c38-9d51-7a3e8c2b6f04"
 HTTP_PORT=18088
 HTTP2_PORT=18089
 TLS_PORT=18093
+MTLS_PORT=18094
 BACKEND_PORT=18081
 GROUP_TOKEN="e2e-group-token"
 
@@ -38,10 +45,12 @@ OLD_SERVER_PID=""
 OLD_CLIENT_PID=""
 TLS_SERVER_PID=""
 TLS_CLIENT_PID=""
+MTLS_SERVER_PID=""
+MTLS_CLIENT_PID=""
 BACKEND_PID=""
 
 cleanup() {
-  for pid in "$CLIENT_PID" "$CLIENT2_PID" "$OLD_CLIENT_PID" "$TLS_CLIENT_PID" "$SERVER_PID" "$OLD_SERVER_PID" "$TLS_SERVER_PID" "$BACKEND_PID"; do
+  for pid in "$CLIENT_PID" "$CLIENT2_PID" "$OLD_CLIENT_PID" "$TLS_CLIENT_PID" "$MTLS_CLIENT_PID" "$SERVER_PID" "$OLD_SERVER_PID" "$TLS_SERVER_PID" "$MTLS_SERVER_PID" "$BACKEND_PID"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
@@ -335,6 +344,156 @@ assert h.get("x-forwarded-for") == "198.51.100.7", h.get("x-forwarded-for")
   pass "TLS: CF-Connecting-IP is used only from a trusted proxy peer"
 else
   echo "SKIP  TLS test (openssl not found)"
+fi
+
+# --- origin authentication: mTLS (client certificates) ------------------
+# The production setup: Cloudflare proxies `*.{base_domain}` to this origin
+# and presents a certificate from the Origin Pull CA on every connection.
+# Here a throwaway CA plays that role. `require_client_cert = true` means the
+# TLS handshake itself fails without a certificate — there is no HTTP-level
+# rejection to observe, which is the point.
+if command -v openssl >/dev/null 2>&1; then
+  # Test CA (stands in for the Cloudflare Origin Pull CA).
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/mtls-ca.key" -out "$WORK/mtls-ca.crt" \
+    -subj "/CN=meshly-e2e-origin-pull-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1 \
+    || fail "mTLS: could not create the test CA (openssl too old for -addext?)"
+
+  # Server certificate for 127.0.0.1/localhost, signed by the test CA.
+  cat >"$WORK/mtls-server.ext" <<'EOF'
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+EOF
+  openssl req -newkey rsa:2048 -nodes -keyout "$WORK/mtls-server.key" \
+    -out "$WORK/mtls-server.csr" -subj "/CN=localhost" >/dev/null 2>&1
+  openssl x509 -req -in "$WORK/mtls-server.csr" -days 1 \
+    -CA "$WORK/mtls-ca.crt" -CAkey "$WORK/mtls-ca.key" -CAcreateserial \
+    -extfile "$WORK/mtls-server.ext" -out "$WORK/mtls-server.crt" >/dev/null 2>&1
+
+  # Client certificate (what Cloudflare presents), issued by the same CA.
+  cat >"$WORK/mtls-client.ext" <<'EOF'
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
+subjectAltName = DNS:origin-pull.cloudflare.net
+EOF
+  openssl req -newkey rsa:2048 -nodes -keyout "$WORK/mtls-client.key" \
+    -out "$WORK/mtls-client.csr" -subj "/CN=origin-pull.cloudflare.net" >/dev/null 2>&1
+  openssl x509 -req -in "$WORK/mtls-client.csr" -days 1 \
+    -CA "$WORK/mtls-ca.crt" -CAkey "$WORK/mtls-ca.key" -CAcreateserial \
+    -extfile "$WORK/mtls-client.ext" -out "$WORK/mtls-client.crt" >/dev/null 2>&1
+
+  cat >"$WORK/mtls-server.toml" <<EOF
+[common]
+identity_path = "$WORK/mtls-server.key-identity"
+
+[common.logging]
+level = "info"
+
+[[group]]
+name = "e2e"
+group_token = "$GROUP_TOKEN"
+
+[heartbeat]
+interval_secs = 60
+timeout_secs  = 600
+
+[http]
+base_domain = "$BASE_DOMAIN"
+listen = "127.0.0.1:$MTLS_PORT"
+tls_cert = "$WORK/mtls-server.crt"
+tls_key = "$WORK/mtls-server.key"
+# Origin authentication: every connection must present a certificate from
+# the test CA. No trusted_proxy_cidrs, so CF-Connecting-IP can only be
+# believed because the edge authenticated itself.
+require_client_cert = true
+client_ca_pem = "$WORK/mtls-ca.crt"
+EOF
+  "$BIN/meshly-core-client" id --identity "$WORK/mtls-server.key-identity" --quiet >"$WORK/mtls-server.id"
+  client_config "$WORK/mtls-client.toml" "$(cat "$WORK/mtls-server.id")" mtlscli mtlsweb "$MTLS_UUID"
+
+  "$BIN/meshly-core-server" -c "$WORK/mtls-server.toml" >"$WORK/mtls-server.log" 2>&1 &
+  MTLS_SERVER_PID=$!
+  wait_for_log "$WORK/mtls-server.log" "public HTTP ingress listening"
+  python3 - "$WORK/mtls-server.log" <<'PY' || fail "mTLS: startup log lacks client_cert/client_ca"
+import re, sys
+text = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], errors="replace").read())
+line = next((l for l in text.splitlines() if "public HTTP ingress listening" in l), "")
+assert 'client_cert="required"' in line, line
+assert 'client_ca="custom"' in line, line
+PY
+  pass "mTLS: server requires a client certificate from the configured CA"
+
+  "$BIN/meshly-core-client" run -c "$WORK/mtls-client.toml" >"$WORK/mtls-client.log" 2>&1 &
+  MTLS_CLIENT_PID=$!
+  wait_for_log "$WORK/mtls-client.log" "public endpoint published"
+
+  # 1. With a certificate: the full tunnel works.
+  BODY_MTLS="$(curl -sk --max-time 10 \
+    --cert "$WORK/mtls-client.crt" --key "$WORK/mtls-client.key" \
+    -H "Host: $MTLS_UUID.$BASE_DOMAIN" "https://127.0.0.1:$MTLS_PORT/")"
+  echo "$BODY_MTLS" | grep -q 'meshly-public-http-e2e' \
+    || fail "mTLS: tunneled body missing with a client certificate: $BODY_MTLS"
+  pass "mTLS: a client certificate from the test CA gets the backend body"
+
+  # 2. Without a certificate: the TLS handshake must be refused. curl exits
+  #    non-zero and reports 000; there is no HTTP response at all.
+  NO_CERT_CODE="$(curl -sk --max-time 10 -o /dev/null -w '%{http_code}' \
+    -H "Host: $MTLS_UUID.$BASE_DOMAIN" "https://127.0.0.1:$MTLS_PORT/" || true)"
+  NO_CERT_BODY="$(curl -sk --max-time 10 \
+    -H "Host: $MTLS_UUID.$BASE_DOMAIN" "https://127.0.0.1:$MTLS_PORT/" || true)"
+  if curl -sk --max-time 10 -o /dev/null \
+      -H "Host: $MTLS_UUID.$BASE_DOMAIN" "https://127.0.0.1:$MTLS_PORT/" 2>/dev/null; then
+    fail "mTLS: a connection without a client certificate was accepted (code $NO_CERT_CODE)"
+  fi
+  case "$NO_CERT_CODE" in
+    000|"") ;;
+    *) fail "mTLS: a certificate-less request got an HTTP status ($NO_CERT_CODE)" ;;
+  esac
+  [ -z "$NO_CERT_BODY" ] || fail "mTLS: certificate-less request produced a body: $NO_CERT_BODY"
+  pass "mTLS: no certificate -> TLS handshake refused, no HTTP response, no body"
+  # A certificate signed by the same CA but issued for servers (no clientAuth
+  # EKU) is refused too: the check is not merely "is there a certificate?".
+  WRONG_CERT_CODE="$(curl -sk --max-time 10 -o /dev/null -w '%{http_code}' \
+    --cert "$WORK/mtls-server.crt" --key "$WORK/mtls-server.key" \
+    -H "Host: $MTLS_UUID.$BASE_DOMAIN" "https://127.0.0.1:$MTLS_PORT/" 2>/dev/null || true)"
+  case "$WRONG_CERT_CODE" in
+    ""|000) pass "mTLS: a server certificate is refused as a client certificate" ;;
+    *) fail "mTLS: a server certificate was accepted as a client certificate ($WRONG_CERT_CODE)" ;;
+  esac
+
+  # 3. A verified edge connection: CF-Connecting-IP is believed even though
+  #    no trusted_proxy_cidrs are configured.
+  HDR_MTLS="$(curl -sk --max-time 10 \
+    --cert "$WORK/mtls-client.crt" --key "$WORK/mtls-client.key" \
+    -H "Host: $MTLS_UUID.$BASE_DOMAIN" -H 'CF-Connecting-IP: 198.51.100.7' \
+    "https://127.0.0.1:$MTLS_PORT/headers")"
+  echo "$HDR_MTLS" | python3 -c '
+import json, sys
+h = {k.lower(): v for k, v in json.load(sys.stdin).items()}
+assert h.get("x-forwarded-for") == "198.51.100.7", h.get("x-forwarded-for")
+assert h.get("x-forwarded-proto") == "https", h.get("x-forwarded-proto")
+' || fail "mTLS: CF-Connecting-IP was not believed on an authenticated edge: $HDR_MTLS"
+  pass "mTLS: CF-Connecting-IP is believed on an authenticated edge (no CIDR needed)"
+
+  # --status reports origin authentication without leaking the CA.
+  "$BIN/meshly-core-server" --status -c "$WORK/mtls-server.toml" 2>/dev/null \
+    | sed -n '/^{/,$p' >"$WORK/mtls-status.json"
+  python3 -c '
+import json, sys
+d = json.load(open("'"$WORK/mtls-status.json"'"))
+http = d["public_http"]
+assert http["require_client_cert"] is True, http
+assert http["client_ca"] == "custom", http
+assert http["tls"] is True, http
+'
+  pass "mTLS: --status reports require_client_cert and the CA source"
+else
+  echo "SKIP  mTLS origin-authentication test (openssl not found)"
 fi
 
 # --- dead backend -> fast 502 -------------------------------------------
