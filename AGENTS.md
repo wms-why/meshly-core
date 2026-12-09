@@ -554,7 +554,8 @@ shared session database: the server holds only the Ed25519 public key.
 (`control.rs`) and registry (`registry.rs`) own the bookkeeping.
 
 - **Enable** with `[http]` (`base_domain`, `listen`, optional
-  `tls_cert`/`tls_key`/`public_scheme`). `public_scheme` is what
+  `tls_cert`/`tls_key`/`public_scheme`/`require_client_cert`/
+  `client_ca_pem`). `public_scheme` is what
   `PublishOk.url` advertises and defaults to `https` even on a plaintext
   listener (the normal front-proxy setup); `X-Forwarded-Proto` always
   reflects the listener. Without `[http]` there is no ingress and
@@ -594,7 +595,29 @@ shared session database: the server holds only the Ed25519 public key.
   element we append to `X-Forwarded-For`; anything before it is
   visitor-supplied and unverified. Do not hardcode Cloudflare's ranges as
   a default — a direct client would then spoof a fresh IP per request and
-  bypass the per-IP bucket.
+  bypass the per-IP bucket. (This is the **fallback** path; see
+  "Origin authentication" below.)
+- **Origin authentication (mTLS) is the preferred way to protect the
+  origin.** `[http].require_client_cert = true` makes the TLS listener
+  demand a client certificate that chains to `[http].client_ca_pem` — by
+  default the **Cloudflare Origin Pull CA**, inlined as
+  `crates/server/assets/cloudflare-origin-pull-ca.pem`
+  (`tls::CLOUDFLARE_ORIGIN_PULL_CA_PEM`, `include_str!`; only the CA
+  certificate is inlined, never a key). Enforcement is
+  `rustls::server::WebPkiClientVerifier` in **mandatory** mode, so a
+  connection without a trusted certificate dies in the TLS handshake:
+  there is no HTTP status to observe and no exemption for loopback or a
+  particular IP — **do not add one**. `load_tls` stays the no-client-auth
+  loader (the admin listener needs that); the ingress uses
+  `load_tls_with_client_auth`. Requires `tls_cert` + `tls_key`;
+  `client_ca_pem` without `require_client_cert` is a config error. A
+  verified handshake is "edge authenticated": its `CF-Connecting-IP` is
+  believed **without** any `trusted_proxy_cidrs`. The startup log and
+  `--status.public_http` report `client_cert = "required" | "off"` and
+  `client_ca = "builtin-cloudflare-aop" | "custom" | "n/a"` (never PEM
+  content). `trusted_proxy_cidrs` therefore only covers the legacy case:
+  a plaintext listener behind a proxy we cannot authenticate, or TLS
+  without client certificates.
 - **Limits**: per-IP token bucket (waiting on the bucket, never rejecting
   on a lock race), global and per-uuid concurrent-request semaphores,
   header-read timeout, `[http].max_request_secs` total cap,

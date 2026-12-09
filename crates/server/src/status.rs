@@ -64,6 +64,11 @@ pub fn build(
             "listen": h.listen.to_string(),
             "base_domain": h.base_domain,
             "tls": h.tls_enabled(),
+            // Origin authentication: mTLS first, `trusted_proxy_cidrs` is the
+            // fallback. The label names the trust bundle, never its content.
+            "require_client_cert": h.require_client_cert,
+            "client_ca": h.client_ca_label(),
+            "trusted_proxy_cidrs": h.trusted_proxy_cidrs,
         })),
         "relay_streams": state.relay_rates_snapshot().into_iter()
             .map(|(id, bps)| json!({
