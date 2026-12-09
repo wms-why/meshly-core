@@ -75,12 +75,23 @@ base_domain = "meshly-server.mysoul.fun"
 listen      = "127.0.0.1:8088"
 # tls_cert  = "/etc/meshly/origin.crt"
 # tls_key   = "/etc/meshly/origin.key"
+#
+# Origin authentication (Cloudflare Authenticated Origin Pulls). Set to true
+# only together with `tls_cert`/`tls_key`: every connection must then present
+# a certificate signed by `client_ca_pem`, which defaults to the built-in
+# Cloudflare Origin Pull CA. A direct connection then fails the TLS
+# handshake; `trusted_proxy_cidrs` below becomes unnecessary. Off by default
+# so a plaintext / no-mTLS deployment behaves exactly as before.
+# require_client_cert = true
+# client_ca_pem       = "/etc/meshly/client-ca.pem"   # own CA instead of CF's
+#
 # Scheme used in published URLs. Defaults to https (right when a TLS proxy
 # or the listener above terminates TLS); set "http" for a plaintext run.
 # public_scheme = "http"
 #
-# Cloudflare's ranges, only when this listener is behind Cloudflare. Empty
-# (default) trusts no proxy header at all.
+# Cloudflare's ranges, only when this listener is behind Cloudflare and
+# nothing authenticated the edge (the fallback for a plaintext listener).
+# Empty (default) trusts no proxy header at all.
 # trusted_proxy_cidrs = ["173.245.48.0/20", "2400:cb00::/32"]
 # max_request_secs = 300
 
