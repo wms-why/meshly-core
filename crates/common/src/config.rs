@@ -743,6 +743,28 @@ pub struct HttpConfig {
     /// Defaults to 300 (5 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_secs: Option<u64>,
+    /// Demand a verified client certificate on every TLS connection.
+    ///
+    /// This is the **preferred** way to prove an origin connection really
+    /// came from Cloudflare (Authenticated Origin Pulls): Cloudflare presents
+    /// a certificate issued by its Origin Pull CA, and a direct connection to
+    /// the origin fails during the TLS handshake. Defaults to `false`, which
+    /// keeps every pre-mTLS deployment behaving exactly as before.
+    ///
+    /// Requires `tls_cert` + `tls_key`; `validate_server` rejects it without
+    /// them (there is no client certificate on a plaintext listener).
+    #[serde(default)]
+    pub require_client_cert: bool,
+    /// PEM bundle of the trust anchors for `require_client_cert`.
+    ///
+    /// Absent means the built-in Cloudflare Origin Pull CA
+    /// (`crates/server/assets/cloudflare-origin-pull-ca.pem`, inlined at
+    /// compile time). Point this at your own CA's certificate to protect an
+    /// origin behind a different front proxy. Setting it while
+    /// `require_client_cert = false` is rejected: an inert trust bundle is a
+    /// misleading config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca_pem: Option<PathBuf>,
 }
 
 impl HttpConfig {
@@ -762,6 +784,21 @@ impl HttpConfig {
     /// normally fed by a TLS-terminating proxy.
     pub fn public_url_scheme(&self) -> &str {
         self.public_scheme.as_deref().unwrap_or("https")
+    }
+
+    /// Where the client-certificate trust roots come from, for the startup
+    /// log and `--status`. Never the PEM content itself.
+    ///
+    /// `n/a` when client certificates are off (including every plaintext
+    /// listener): there is nothing to trust.
+    pub fn client_ca_label(&self) -> &'static str {
+        if !self.require_client_cert {
+            "n/a"
+        } else if self.client_ca_pem.is_some() {
+            "custom"
+        } else {
+            "builtin-cloudflare-aop"
+        }
     }
 
     /// Parsed `trusted_proxy_cidrs`. `validate_server` already rejected
@@ -1394,6 +1431,38 @@ impl RootConfig {
                     return Err(v("[http].tls_key requires [http].tls_cert".into()));
                 }
                 _ => {}
+            }
+            // Origin authentication. A client certificate needs TLS in the
+            // first place, and a trust bundle without the requirement is an
+            // ambiguous config (the operator probably meant to enable it).
+            if http.require_client_cert && !http.tls_enabled() {
+                return Err(v(
+                    "[http].require_client_cert requires [http].tls_cert and [http].tls_key".into(),
+                ));
+            }
+            if let Some(path) = &http.client_ca_pem {
+                if !http.require_client_cert {
+                    return Err(v(
+                        "[http].client_ca_pem requires [http].require_client_cert = true".into(),
+                    ));
+                }
+                // Existence and shape only: the full parse (and the client
+                // verifier build) happens at startup, where a rejection is
+                // reported with the offending path. Checking here catches the
+                // common typo before the listener is bound.
+                match std::fs::read_to_string(path) {
+                    Err(err) => {
+                        return Err(v(format!("[http].client_ca_pem {}: {err}", path.display())));
+                    }
+                    Ok(text) => {
+                        if !text.contains("-----BEGIN CERTIFICATE-----") {
+                            return Err(v(format!(
+                                "[http].client_ca_pem {}: no PEM certificate found",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
             }
         }
         // `[[publish]]` rows: canonical uuid, no duplicates, provider (when
@@ -3252,6 +3321,127 @@ tls_cert = "/etc/meshly/origin.crt"
             ConfigError::Validate(msg) => assert!(msg.contains("tls_key"), "msg: {msg}"),
             other => panic!("expected validate error, got {other:?}"),
         }
+    }
+
+    // -- origin authentication (client certificates) ----------------------
+
+    #[test]
+    fn client_cert_defaults_off_and_needs_tls() {
+        // Default: off, and the label says there is nothing to trust.
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+"#,
+        );
+        let http = RootConfig::load_from_str(&cfg_str).unwrap().http.unwrap();
+        assert!(!http.require_client_cert);
+        assert!(http.client_ca_pem.is_none());
+        assert_eq!(http.client_ca_label(), "n/a");
+
+        // Without TLS there is no client certificate to ask for.
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+require_client_cert = true
+"#,
+        );
+        match RootConfig::load_from_str(&cfg_str).unwrap_err() {
+            ConfigError::Validate(msg) => {
+                assert!(msg.contains("require_client_cert"), "msg: {msg}");
+                assert!(msg.contains("tls_cert"), "msg: {msg}");
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn client_ca_pem_requires_client_certs_and_a_real_file() {
+        // A trust bundle with the requirement off is ambiguous: reject it.
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+tls_cert = "/etc/meshly/origin.crt"
+tls_key = "/etc/meshly/origin.key"
+client_ca_pem = "/etc/meshly/client-ca.pem"
+"#,
+        );
+        match RootConfig::load_from_str(&cfg_str).unwrap_err() {
+            ConfigError::Validate(msg) => {
+                assert!(msg.contains("client_ca_pem"), "msg: {msg}");
+                assert!(msg.contains("require_client_cert"), "msg: {msg}");
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let not_pem = dir.path().join("not-a-cert.pem");
+        std::fs::write(&not_pem, b"hello\n").unwrap();
+        let missing = dir.path().join("missing.pem");
+
+        for path in [not_pem.display().to_string(), missing.display().to_string()] {
+            let cfg_str = server_with(&format!(
+                r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+tls_cert = "/etc/meshly/origin.crt"
+tls_key = "/etc/meshly/origin.key"
+require_client_cert = true
+client_ca_pem = "{path}"
+"#
+            ));
+            assert!(
+                matches!(
+                    RootConfig::load_from_str(&cfg_str),
+                    Err(ConfigError::Validate(_))
+                ),
+                "client_ca_pem {path:?} should be rejected"
+            );
+        }
+
+        // A real PEM bundle (the built-in Cloudflare AOP CA) loads, and the
+        // label switches to `custom` when the operator supplies one.
+        let good = dir.path().join("ca.pem");
+        std::fs::write(
+            &good,
+            include_str!("../../server/assets/cloudflare-origin-pull-ca.pem"),
+        )
+        .unwrap();
+        let cfg_str = server_with(&format!(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+tls_cert = "/etc/meshly/origin.crt"
+tls_key = "/etc/meshly/origin.key"
+require_client_cert = true
+client_ca_pem = "{}"
+"#,
+            good.display()
+        ));
+        let http = RootConfig::load_from_str(&cfg_str).unwrap().http.unwrap();
+        assert!(http.require_client_cert);
+        assert_eq!(http.client_ca_label(), "custom");
+
+        // Requirement on, no bundle: the built-in CA.
+        let cfg_str = server_with(
+            r#"
+[http]
+base_domain = "example.test"
+listen = "127.0.0.1:8080"
+tls_cert = "/etc/meshly/origin.crt"
+tls_key = "/etc/meshly/origin.key"
+require_client_cert = true
+"#,
+        );
+        let http = RootConfig::load_from_str(&cfg_str).unwrap().http.unwrap();
+        assert_eq!(http.client_ca_label(), "builtin-cloudflare-aop");
     }
 
     #[test]
