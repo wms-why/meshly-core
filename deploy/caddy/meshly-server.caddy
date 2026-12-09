@@ -10,8 +10,10 @@
 # The deploy script checks for that import and never edits the Caddyfile
 # without --patch-caddyfile.
 #
-# Requires Caddy >= 2.5: `client_auth` on the server side and `tls_client_auth`
-# on the reverse-proxy HTTP transport. Verified with Caddy 2.11.9.
+# Requires Caddy >= 2.5: `client_auth` on the server side, and the 2.9+
+# `trust_pool file` spelling of its trust anchor (the deploy script renders
+# the older `trusted_ca_cert_file` name for 2.5–2.8). Verified with Caddy
+# 2.11.9.
 *.${MESHLY_BASE_DOMAIN} {
 	# --- hop 1: Cloudflare -> Caddy (Authenticated Origin Pulls) -----------
 	#
@@ -22,9 +24,11 @@
 	# the TLS handshake. That is what keeps WAF/rate-limiting/logging in the
 	# path, and it is why the `CF-Connecting-IP` header below can be trusted.
 	#
-	# The CA file is installed by the deploy script from
+	# This is the only certificate in the deployment, it is issued by
+	# Cloudflare, and meshly never sees it: nothing here needs a key we
+	# manage or rotate. The CA file is installed by the deploy script from
 	# crates/server/assets/cloudflare-origin-pull-ca.pem (fingerprint checked
-	# there); Caddy rotates nothing here.
+	# there).
 	tls {
 		client_auth {
 			mode require_and_verify
@@ -51,30 +55,31 @@
 	# (same block, certificate paths in front). With "Full" Caddy's internal
 	# CA is enough and nothing needs to change here.
 
-	# --- hop 2: Caddy -> meshly (mTLS on loopback) -------------------------
+	# --- hop 2: Caddy -> meshly (plain HTTP on loopback) -------------------
 	#
-	# Upstream is https, i.e. meshly terminates TLS itself on 127.0.0.1:8443
-	# and demands a client certificate from /etc/meshly/tls/ca.crt (see
-	# require_client_cert in server.toml). These three transport lines are
-	# that second hop: turn TLS on, trust our CA for meshly's server
-	# certificate (SAN localhost/127.0.0.1), and present Caddy's own client
-	# certificate.
-	reverse_proxy https://${MESHLY_HTTP_LISTEN} {
+	# No certificate, no CA, no client auth on this hop. meshly listens on
+	# 127.0.0.1:8443, so the only possible peer is this machine's Caddy;
+	# encrypting loopback would buy nothing and cost one more key pair to
+	# issue, install and rotate. meshly trusts the peer because of the bind
+	# address plus `trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]` in
+	# server.toml — that is what makes `CF-Connecting-IP` believable.
+	reverse_proxy http://${MESHLY_HTTP_LISTEN} {
 		# meshly resolves the public uuid from the leftmost label of the Host
 		# header and answers 400 to anything else — it has no route by path or
-		# by upstream address. Caddy's HTTP transport rewrites Host to the
-		# upstream address on its own (observed on 2.11.9: the backend saw
-		# `Host: 127.0.0.1:8443` and every request became a 400), so pass the
-		# visitor's Host through explicitly. Harmless on versions that already
-		# preserve it.
+		# by upstream address, so this header is the entire routing input.
+		# Caddy's HTTP transport rewrites Host to the upstream address on its
+		# own (observed on 2.11.9: the backend saw `Host: 127.0.0.1:8443` and
+		# every request became a 400), so pass the visitor's Host through
+		# explicitly.
 		header_up Host {http.request.host}
-		transport http {
-			tls
-			# Same story as hop 1: `tls_trust_pool file <path>` on 2.9+,
-			# `tls_trusted_ca_certs` before that. It is the trust anchor for
-			# meshly's server certificate (SAN localhost/127.0.0.1).
-			tls_trusted_ca_certs ${MESHLY_TLS_DIR}/ca.crt
-			tls_client_auth ${MESHLY_CLIENT_DIR}/client.crt ${MESHLY_CLIENT_DIR}/client.key
-		}
+
+		# Caddy appends the connection's immediate peer (the Cloudflare edge) to
+		# whatever CF sent, so the chain reaching meshly is `<visitor as CF saw
+		# it>, <CF edge>`. Do not override it: setting it to the peer alone
+		# would *discard* the visitor entry, and Caddy already warns that the
+		# override is unnecessary. meshly appends the address it resolved
+		# (CF-Connecting-IP, i.e. the real visitor) when it forwards to the
+		# provider, so the last element of the chain is the one meshly vouches
+		# for.
 	}
 }
