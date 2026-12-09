@@ -8,7 +8,9 @@
 #   - unknown uuid -> 404;
 #   - dead backend -> fast 502;
 #   - malformed Host / multiple Host / absolute-form / CONNECT -> 400;
-#   - proxy headers are ignored unless the peer is a trusted proxy;
+#   - proxy headers are ignored unless the peer is a trusted proxy —
+#     including `X-Forwarded-Proto`, which a trusted peer may set (a plaintext
+#     hop 2 behind Caddy must still report the visitor's `https`);
 #   - a client without `uuid` still works (old config);
 #   - a client with `uuid` against a server without `[http]` degrades
 #     instead of crashing;
@@ -230,6 +232,16 @@ assert xff == "127.0.0.1", xff
 ' || fail "spoofed CF-Connecting-IP was trusted: $HDR"
 pass "spoofed CF-Connecting-IP is ignored (no trusted proxies configured)"
 
+# B1b: the same applies to X-Forwarded-Proto. With no trusted proxy the
+# listener's own scheme wins, so a visitor cannot claim it arrived over https.
+HDR="$(curl -s --max-time 10 -H "Host: $UUID.$BASE_DOMAIN" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:$HTTP_PORT/headers")"
+echo "$HDR" | python3 -c '
+import json, sys
+h = {k.lower(): v for k, v in json.load(sys.stdin).items()}
+assert h.get("x-forwarded-proto") == "http", h.get("x-forwarded-proto")
+' || fail "untrusted peer set X-Forwarded-Proto: $HDR"
+pass "untrusted peer cannot set X-Forwarded-Proto (overwritten with the listener scheme)"
+
 # --- request body forwarded and counted (B4) -----------------------------
 POST_BODY="$(curl -s --max-time 10 -H "Host: $UUID.$BASE_DOMAIN" \
   --data-binary 'hello-world' "http://127.0.0.1:$HTTP_PORT/")"
@@ -342,6 +354,21 @@ assert h.get("x-forwarded-proto") == "https", h.get("x-forwarded-proto")
 assert h.get("x-forwarded-for") == "198.51.100.7", h.get("x-forwarded-for")
 ' || fail "trusted-proxy path wrong: $HDR_TLS"
   pass "TLS: CF-Connecting-IP is used only from a trusted proxy peer"
+
+  # A trusted proxy already terminated the visitor's TLS, so its
+  # X-Forwarded-Proto is forwarded unchanged even when it disagrees with this
+  # listener. This is the hop-2-plaintext case in the Caddy deployment (there
+  # the listener says http and Caddy says https); here the listener says https
+  # and the trusted peer says http, which proves the value is passed through
+  # instead of being overwritten with the listener's own scheme.
+  HDR_TLS="$(curl -sk --max-time 10 -H "Host: $TLS_UUID.$BASE_DOMAIN" \
+    -H 'X-Forwarded-Proto: http' "https://127.0.0.1:$TLS_PORT/headers")"
+  echo "$HDR_TLS" | python3 -c '
+import json, sys
+h = {k.lower(): v for k, v in json.load(sys.stdin).items()}
+assert h.get("x-forwarded-proto") == "http", h.get("x-forwarded-proto")
+' || fail "trusted proxy's X-Forwarded-Proto was overwritten: $HDR_TLS"
+  pass "TLS: a trusted proxy's X-Forwarded-Proto is passed through unchanged"
 else
   echo "SKIP  TLS test (openssl not found)"
 fi

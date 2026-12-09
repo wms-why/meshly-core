@@ -8,10 +8,12 @@
 //! # Client certificates (origin authentication)
 //!
 //! The public ingress can demand a client certificate on every connection
-//! (Cloudflare's **Authenticated Origin Pulls**). That is the primary way the
-//! origin proves a connection really came from Cloudflare; the older
-//! `[http].trusted_proxy_cidrs` list is only a fallback for deployments
-//! without mTLS. The admin listener never asks for one — its callers are the
+//! (Cloudflare's **Authenticated Origin Pulls**). That is how a listener that
+//! terminates the public TLS itself proves a connection really came from
+//! Cloudflare. A listener behind its own reverse proxy does not do that: it
+//! trusts the peer address instead via `[http].trusted_proxy_cidrs`, which is
+//! the two independent trust sources `http::is_trusted_proxy` implements. The
+//! admin listener never asks for a client certificate — its callers are the
 //! operator's own tooling.
 //!
 //! The trust anchor defaults to the Cloudflare Origin Pull CA, inlined as the
