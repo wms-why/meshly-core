@@ -1,0 +1,60 @@
+# meshly-core-server — production config behind Caddy.
+#
+# Rendered by scripts/deploy-server.sh from deploy/meshly-server.toml.tmpl and
+# installed as /etc/meshly/server.toml (0640 root:meshly). Do not edit the
+# installed copy: the next deploy overwrites it (the old one is kept as
+# server.toml.bak.<timestamp>).
+#
+# The deploy script substitutes dollar-brace placeholders with awk; the only
+# names used are MESHLY_GROUP_NAME, MESHLY_GROUP_TOKEN, MESHLY_BASE_DOMAIN,
+# MESHLY_HTTP_LISTEN, MESHLY_STATE_DIR and MESHLY_TLS_DIR. Do not introduce any
+# other placeholder here — rendering fails loudly on an undefined name rather
+# than writing a broken config.
+[common]
+# The identity key is what clients put in `server_node_id`. Every client must
+# use a *different* identity_path or they collide on NodeID.
+identity_path = "${MESHLY_STATE_DIR}/server.key"
+
+[common.logging]
+level = "info"
+
+# One group: the legacy shared-token form. Clients must present the same token
+# to register or subscribe; it must not start with `g1:` (that prefix belongs
+# to name+password scope keys).
+[[group]]
+name        = "${MESHLY_GROUP_NAME}"
+group_token = "${MESHLY_GROUP_TOKEN}"
+
+# The heartbeat sweep is aggressive; >= 600 s keeps healthy sessions alive
+# across relay rotation.
+[heartbeat]
+interval_secs = 60
+timeout_secs  = 600
+
+# ---------------------------------------------------------------------------
+# Public HTTP ingress: https://{uuid}.${MESHLY_BASE_DOMAIN}/…
+#
+# TLS is terminated here on loopback and nowhere else: the socket is bound to
+# 127.0.0.1, so the only client that can ever reach it is the co-located Caddy.
+# Caddy is the public :443 listener and it forwards over HTTPS with a client
+# certificate from the CA below (two-hop mTLS).
+# ---------------------------------------------------------------------------
+[http]
+base_domain = "${MESHLY_BASE_DOMAIN}"
+listen      = "${MESHLY_HTTP_LISTEN}"
+tls_cert    = "${MESHLY_TLS_DIR}/origin.crt"
+tls_key     = "${MESHLY_TLS_DIR}/origin.key"
+
+# Require the Caddy client certificate, verified against *our own* CA — not
+# the Cloudflare Origin Pull CA. Caddy is the party that authenticates to
+# Cloudflare on the edge side; meshly only has to authenticate Caddy.
+#
+# This is what makes `edge_authenticated` true for every request, which is
+# what lets meshly believe the `CF-Connecting-IP` header Caddy passes through.
+# Without it every visitor would look like 127.0.0.1 and the per-IP token
+# bucket (60 rps) would be shared by the whole internet.
+require_client_cert = true
+client_ca_pem       = "${MESHLY_TLS_DIR}/ca.crt"
+
+# The scheme published to visitors; TLS is terminated by Caddy/Cloudflare.
+# public_scheme = "https"

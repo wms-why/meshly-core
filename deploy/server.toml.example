@@ -98,12 +98,38 @@ listen      = "0.0.0.0:443"
 # A connection straight to this port now fails the TLS handshake — that is
 # the point; do NOT add a firewall/IP exception for it.
 #
+# --- Behind Caddy (the supported production topology) --------------------
+# The public :443 is Caddy (it also serves other sites), and the two hops are
+# authenticated separately:
+#
+#   visitor -> Cloudflare -> Caddy :443   Caddy demands Cloudflare's
+#                                          origin-pull certificate
+#   Caddy -> meshly 127.0.0.1:8443         meshly demands *Caddy's* client
+#                                          certificate
+#
+# So here `client_ca_pem` points at the deployment's OWN CA (the one that
+# signed Caddy's client certificate) — not at Cloudflare's CA, which never
+# talks to meshly. TLS is still terminated by this listener, on loopback:
+#
+#   listen              = "127.0.0.1:8443"
+#   tls_cert            = "/etc/meshly/tls/origin.crt"   # signed by the local CA
+#   tls_key             = "/etc/meshly/tls/origin.key"    # SAN localhost,127.0.0.1
+#   require_client_cert = true
+#   client_ca_pem       = "/etc/meshly/tls/ca.crt"        # the local CA
+#
+# `scripts/deploy-server.sh` renders exactly this and installs the Caddy site
+# (deploy/caddy/meshly-server.caddy); see deploy/README.md for the picture.
+# Verifying Caddy's certificate is what makes every request
+# `edge_authenticated`, which is what makes `CF-Connecting-IP` (passed through
+# by Caddy) believable — otherwise all traffic would look like 127.0.0.1 and
+# share one per-IP rate-limit bucket.
+#
 # Behind a different front proxy (or with your own client CA), point
 # `client_ca_pem` at that CA's PEM bundle instead. It must be set together
 # with `require_client_cert`, and TLS must be terminated here:
 #
 # require_client_cert = true
-# client_ca_pem       = "/etc/meshly/client-ca.pem"
+# client_ca_pem       = "/etc/meshly/tls/ca.crt"
 #
 # Default is `false`: no client certificate, i.e. the pre-mTLS behaviour.
 # require_client_cert = false

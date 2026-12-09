@@ -1,0 +1,80 @@
+# meshly-core public ingress — rendered by scripts/deploy-server.sh from
+# deploy/caddy/meshly-server.caddy and installed as
+# /etc/caddy/meshly-server.caddy.
+#
+# The main Caddyfile must pull this in once, at top level:
+#
+#     import /etc/caddy/meshly-server.caddy
+#
+# (or an import whose glob covers that path, or the directory that holds it).
+# The deploy script checks for that import and never edits the Caddyfile
+# without --patch-caddyfile.
+#
+# Requires Caddy >= 2.5: `client_auth` on the server side and `tls_client_auth`
+# on the reverse-proxy HTTP transport. Verified with Caddy 2.11.9.
+*.${MESHLY_BASE_DOMAIN} {
+	# --- hop 1: Cloudflare -> Caddy (Authenticated Origin Pulls) -----------
+	#
+	# The zone has `tls_client_auth` on, so Cloudflare presents a certificate
+	# issued by its Origin Pull CA on every proxied request. `require_and_verify`
+	# makes Caddy demand one and verify it against that CA: a request that did
+	# not come through Cloudflare (i.e. a direct visitor hitting :443) dies in
+	# the TLS handshake. That is what keeps WAF/rate-limiting/logging in the
+	# path, and it is why the `CF-Connecting-IP` header below can be trusted.
+	#
+	# The CA file is installed by the deploy script from
+	# crates/server/assets/cloudflare-origin-pull-ca.pem (fingerprint checked
+	# there); Caddy rotates nothing here.
+	tls {
+		client_auth {
+			mode require_and_verify
+			# Trust anchor for hop 1. Caddy 2.9+ spells this
+			# `trust_pool file <path>`; 2.5–2.8 only know
+			# `trusted_ca_cert_file`. The deploy script probes
+			# `caddy version` on the host and renders the spelling that
+			# Caddy there understands, and `caddy validate` gates the
+			# reload — so this line may arrive either way.
+			trusted_ca_cert_file ${MESHLY_TLS_DIR}/cloudflare-origin-pull-ca.pem
+		}
+	}
+	#
+	# Certificate for the wildcard name itself. Caddy's default is ACME with
+	# the HTTP challenge, which works for a single name but not for `*.`; a
+	# wildcard needs DNS-01 (a provider plugin) or an origin certificate.
+	# With Cloudflare SSL mode "Full (strict)" use a Cloudflare Origin
+	# Certificate: save the PEM pair and put the paths right after `tls`:
+	#
+	#   tls /etc/caddy/meshly-server.pem /etc/caddy/meshly-server.key {
+	#       client_auth { ... }
+	#   }
+	#
+	# (same block, certificate paths in front). With "Full" Caddy's internal
+	# CA is enough and nothing needs to change here.
+
+	# --- hop 2: Caddy -> meshly (mTLS on loopback) -------------------------
+	#
+	# Upstream is https, i.e. meshly terminates TLS itself on 127.0.0.1:8443
+	# and demands a client certificate from /etc/meshly/tls/ca.crt (see
+	# require_client_cert in server.toml). These three transport lines are
+	# that second hop: turn TLS on, trust our CA for meshly's server
+	# certificate (SAN localhost/127.0.0.1), and present Caddy's own client
+	# certificate.
+	reverse_proxy https://${MESHLY_HTTP_LISTEN} {
+		# meshly resolves the public uuid from the leftmost label of the Host
+		# header and answers 400 to anything else — it has no route by path or
+		# by upstream address. Caddy's HTTP transport rewrites Host to the
+		# upstream address on its own (observed on 2.11.9: the backend saw
+		# `Host: 127.0.0.1:8443` and every request became a 400), so pass the
+		# visitor's Host through explicitly. Harmless on versions that already
+		# preserve it.
+		header_up Host {http.request.host}
+		transport http {
+			tls
+			# Same story as hop 1: `tls_trust_pool file <path>` on 2.9+,
+			# `tls_trusted_ca_certs` before that. It is the trust anchor for
+			# meshly's server certificate (SAN localhost/127.0.0.1).
+			tls_trusted_ca_certs ${MESHLY_TLS_DIR}/ca.crt
+			tls_client_auth ${MESHLY_CLIENT_DIR}/client.crt ${MESHLY_CLIENT_DIR}/client.key
+		}
+	}
+}
