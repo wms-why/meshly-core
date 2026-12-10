@@ -71,7 +71,7 @@ async fn subscribe(
     let conn = endpoint
         .connect(
             iroh::EndpointAddr::new(server_node_id),
-            b"meshly-core/control",
+            &meshly_core_common::alpn::alpn_control(),
         )
         .await?;
     let (mut send, mut recv) = conn.open_bi().await?;

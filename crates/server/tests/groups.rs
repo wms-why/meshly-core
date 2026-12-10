@@ -1,4 +1,4 @@
-//! P1 group integration tests: ad-hoc lifecycle, revocation, discovery, and
+//! Node-group integration tests: ad-hoc lifecycle, revocation, discovery, and
 //! cross-group relay isolation.
 //!
 //! The server binary has no `[lib]` target, so the private modules are
@@ -96,7 +96,7 @@ async fn hello(
     label: &str,
 ) -> (Connection, Result<HelloOk, (u16, String)>) {
     let conn = endpoint
-        .connect(server.addr(), b"meshly-core/control")
+        .connect(server.addr(), &meshly_core_common::alpn::alpn_control())
         .await
         .expect("connect control plane");
     let (mut send, mut recv) = conn.open_bi().await.expect("open hello stream");

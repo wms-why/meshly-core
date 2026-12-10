@@ -1,4 +1,4 @@
-//! P3 offline-licence integration tests.
+//! Offline-licence integration tests.
 //!
 //! Eight scenario groups: fail-closed verification, key independence, tamper,
 //! node binding, mode determination, the 30-day warning, expiry downgrade with

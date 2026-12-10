@@ -68,7 +68,8 @@ pub struct RootConfig {
     ///
     /// `Some` only when the TOML contains a `[policy]` section. Absent means
     /// [`Policy::default_free`] (mesh/relay/publish/admin, no quotas, open
-    /// admission) — the same behaviour as before P2. `[policy]` in a client
+    /// admission) — the behaviour of a server with no `[policy]` section at
+    /// all. `[policy]` in a client
     /// config is rejected by `validate_client`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
@@ -289,8 +290,8 @@ pub struct GroupsPolicyConfig {
 
 /// Server-side: the local `[policy]` section.
 ///
-/// This is the on-disk form of [`crate::policy::Policy`]: the same shape a P4
-/// remote bundle carries, so a future remote update swaps the data without
+/// This is the on-disk form of [`crate::policy::Policy`]: the same shape a
+/// remote admin bundle carries, so a remote update swaps the data without
 /// changing any call site.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4050,7 +4051,7 @@ shared_secret = "s"
         assert!(debug.contains("<redacted>"));
     }
 
-    // -- P2 policy --------------------------------------------------------
+    // -- local policy -----------------------------------------------------
 
     const POLICY_SERVER: &str = r#"
 [[group]]
@@ -4248,7 +4249,7 @@ capabilities = ["mesh"]
         assert!(format!("{cfg:?}").contains("PolicyConfig"));
     }
 
-    // -- P3 license -------------------------------------------------------
+    // -- offline licence --------------------------------------------------
 
     #[test]
     fn license_section_parses_and_defaults_to_no_path() {
@@ -4331,7 +4332,7 @@ shared_secret = "s"
         }
     }
 
-    // -- P4 admin ---------------------------------------------------------
+    // -- admin control plane ----------------------------------------------
 
     fn server_with_admin(admin: &str) -> String {
         format!("[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[admin]\n{admin}\n")

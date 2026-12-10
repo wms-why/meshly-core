@@ -136,7 +136,7 @@ pub struct ConsumerStatus {
     pub forwarded_streams: u64,
 }
 
-/// P6 sign-in status. Never contains the raw token.
+/// Managed-auth sign-in status. Never contains the raw token.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AuthStatus {
     pub signed_in: bool,
@@ -210,7 +210,7 @@ impl RuntimeStatus {
         }
     }
 
-    /// Replace the P6 sign-in status (never a raw token).
+    /// Replace the managed-auth sign-in status (never a raw token).
     pub async fn set_auth(&self, auth: AuthStatus) {
         *self.auth.write().await = auth;
         self.touch();
@@ -407,7 +407,7 @@ impl RuntimeStatus {
 /// `Default` is derived so an embedder that constructs one by struct literal
 /// can opt out of future fields with `..Default::default()`. Adding a field
 /// here is still a source-level break for an exhaustive literal; see
-/// `AGENTS.md` (embedding API).
+/// `docs/architecture.md` (embedding API).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RuntimeSnapshot {
     pub control: ControlStatus,
@@ -419,7 +419,7 @@ pub struct RuntimeSnapshot {
     /// Public (`uuid`) endpoints requested by this client, keyed by service
     /// name. Empty for a client that never set `uuid`.
     pub publishers: BTreeMap<String, PublisherStatus>,
-    /// P6 sign-in / entitlement status; default `signed_in: false`.
+    /// Managed-auth sign-in / entitlement status; default `signed_in: false`.
     pub auth: AuthStatus,
 }
 

@@ -62,7 +62,7 @@ pub struct RelayHandler {
     pub default_reply_bps: Option<RateLimitHandle>,
     /// Gate 3: `relay` capability + the reply-bandwidth ceiling.
     pub policy: Arc<PolicyEngine>,
-    /// Denial counters for `--status` / the P4 admin snapshot.
+    /// Denial counters for `--status` / the admin snapshot.
     pub audit: Arc<AuditLog>,
 }
 

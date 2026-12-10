@@ -173,7 +173,7 @@ mod tests {
 
     /// The direct `WebPkiClientVerifier` (not `dangerous()`) must accept the
     /// Cloudflare Origin Pull CA. If this ever fails, the ingress would need
-    /// the hand-rolled fallback described in `AGENTS.md`.
+    /// the hand-rolled fallback described in `docs/public-http.md`.
     #[test]
     fn webpki_client_verifier_accepts_the_builtin_ca() {
         let roots = builtin_client_roots().unwrap();

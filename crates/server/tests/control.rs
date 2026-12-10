@@ -135,7 +135,7 @@ async fn server_handles_hello_then_register() {
     let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
-        .connect(server_addr, b"meshly-core/control")
+        .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
         .expect("connect to server control plane");
 
@@ -213,7 +213,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
     let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
-        .connect(server_addr, b"meshly-core/control")
+        .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
         .expect("connect to server control plane");
 
@@ -283,7 +283,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
     let provider_id = provider_ep.secret_key().public();
 
     let provider_conn = provider_ep
-        .connect(server_addr.clone(), b"meshly-core/control")
+        .connect(server_addr.clone(), &meshly_core_common::alpn::alpn_control())
         .await
         .expect("provider connects");
     let (mut ps, mut pr) = provider_conn.open_bi().await.expect("provider open bi");
@@ -317,7 +317,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
     let (consumer_ep, _ckey) = common::test_endpoint(consumer_dir.path()).await.unwrap();
 
     let consumer_conn = consumer_ep
-        .connect(server_addr, b"meshly-core/control")
+        .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
         .expect("consumer connects");
     let (mut cs, mut cr) = consumer_conn
@@ -389,7 +389,7 @@ async fn server_returns_subscribe_err_when_service_unknown() {
     let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
-        .connect(server_addr, b"meshly-core/control")
+        .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
         .expect("connect");
     let (mut s, mut r) = conn.open_bi().await.expect("open bi hello");
@@ -466,7 +466,7 @@ async fn open_control(
     let client_dir = tempdir().unwrap();
     let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
     let conn = client_ep
-        .connect(server_addr, b"meshly-core/control")
+        .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
         .expect("connect to control plane");
 
@@ -628,7 +628,7 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
     let dir = tempdir().unwrap();
     let (other_ep, _key) = common::test_endpoint(dir.path()).await.unwrap();
     let other_conn = other_ep
-        .connect(_server_ep.addr(), b"meshly-core/control")
+        .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
         .expect("second client connects");
     let (mut s, mut r) = other_conn.open_bi().await.unwrap();
@@ -767,7 +767,7 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
     let other_dir = tempdir().unwrap();
     let (other_ep, _k) = common::test_endpoint(other_dir.path()).await.unwrap();
     let other_conn = other_ep
-        .connect(_server_ep.addr(), b"meshly-core/control")
+        .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
         .unwrap();
     let (mut s, mut r) = other_conn.open_bi().await.unwrap();
@@ -829,7 +829,7 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
     let client_dir = tempdir().unwrap();
     let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
     let conn = client_ep
-        .connect(server_ep.addr(), b"meshly-core/control")
+        .connect(server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
         .unwrap();
     let (mut s, mut r) = conn.open_bi().await.unwrap();

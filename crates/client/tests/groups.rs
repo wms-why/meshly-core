@@ -1,4 +1,4 @@
-//! P1 data-plane multi-key tests.
+//! Node-group data-plane multi-key tests.
 //!
 //! A provider accepts either one explicit `shared_secret` **or** the
 //! `data_key` of every group it is exposed to — never both. These tests drive

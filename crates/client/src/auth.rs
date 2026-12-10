@@ -1,4 +1,4 @@
-//! P6 client auth: local credential storage, `login`/`logout`, and the
+//! Client-side managed auth: local credential storage, `login`/`logout`, and
 //! browser loopback handoff.
 //!
 //! Secrets never enter TOML. The token lives in `<config_dir>/meshly-core/auth.json`

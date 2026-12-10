@@ -105,7 +105,7 @@ pub const AUTH_ERR_WRONG_SERVICE: u8 = 5;
 /// public, or from a NodeID that is not the configured server.
 pub const AUTH_ERR_RELAY_DENIED: u8 = 6;
 /// The caller must authenticate before this capability is available
-/// (reserved for P6 unauthenticated gating).
+/// (used when a managed mesh requires entitlement auth).
 pub const AUTH_ERR_AUTH_REQUIRED: u8 = 7;
 /// The server's policy does not grant the capability this tunnel needs.
 pub const AUTH_ERR_CAPABILITY_DENIED: u8 = 8;
@@ -136,7 +136,7 @@ pub const CONTROL_ERR_SCOPE_REVOKED: u16 = 9;
 /// can tell "wrong credentials" from "this server will not create groups".
 pub const CONTROL_ERR_ADHOC_DISABLED: u16 = 10;
 /// The caller must authenticate before this operation is available
-/// (reserved for P6).
+/// (used when a managed mesh requires entitlement auth).
 pub const CONTROL_ERR_AUTH_REQUIRED: u16 = 6;
 /// The server's policy does not grant the capability this frame needs.
 pub const CONTROL_ERR_CAPABILITY_DENIED: u16 = 7;
@@ -242,7 +242,7 @@ pub struct Hello {
     pub client_info: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_label: Option<String>,
-    /// Optional P6 entitlement token. Never logged: `Debug` is manual below.
+    /// Optional managed-auth entitlement token. Never logged (`Debug` below).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
 }
@@ -276,7 +276,8 @@ pub struct HelloOk {
     pub session_id: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// P6: whether the server accepted the optional entitlement token. `None`
+    /// Managed auth: whether the server accepted the optional entitlement
+    /// token. `None`
     /// means an older server that never evaluated one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authenticated: Option<bool>,

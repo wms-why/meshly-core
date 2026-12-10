@@ -29,6 +29,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+use meshly_core_common::alpn::alpn_control;
 use meshly_core_common::protocol::{
     Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo, Register, RegisterOk, Subscribe,
     SubscribeOk, compute_proof,
@@ -208,8 +209,9 @@ pub async fn register_with_server(
     registration: &Registration,
     auth_token: Option<&str>,
 ) -> Result<ControlSession> {
+    let alpn = alpn_control();
     let conn = endpoint
-        .connect(EndpointAddr::new(server_node_id), b"meshly-core/control")
+        .connect(EndpointAddr::new(server_node_id), &alpn)
         .await
         .context("connect to server control plane")?;
 

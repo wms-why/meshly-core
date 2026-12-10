@@ -1,4 +1,5 @@
-//! P6 integration tests: managed-only gating under `[auth] mode = "required"`.
+//! Managed-auth integration tests: managed-only gating under
+//! `[auth] mode = "required"`.
 //!
 //! A missing or invalid token never rejects `Hello` — the session is simply
 //! unauthenticated, so the direct P2P mesh keeps working. Relay and public

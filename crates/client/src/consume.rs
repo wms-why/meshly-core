@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::alpn_for_service;
+use meshly_core_common::alpn::{alpn_data, alpn_for_service};
 use meshly_core_common::protocol::{AuthErr, AuthNonce, AuthOk, AuthProof, Frame};
 use meshly_core_common::tunnel::{BiStream, bridge};
 
@@ -421,9 +421,10 @@ pub async fn dial_relay(
     iroh::endpoint::SendStream,
     iroh::endpoint::RecvStream,
 )> {
+    let alpn = alpn_data();
     let conn = state
         .endpoint
-        .connect(EndpointAddr::new(state.server_node_id), b"meshly-core/data")
+        .connect(EndpointAddr::new(state.server_node_id), &alpn)
         .await
         .context("connect to server relay")?;
     let (mut send, mut recv) = conn.open_bi().await?;

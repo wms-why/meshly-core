@@ -1,4 +1,4 @@
-//! P4 Admin control plane integration tests.
+//! Admin control plane integration tests.
 //!
 //! The server binary has no `[lib]` target, so the private modules are
 //! re-included with `#[path]`, exactly like the other integration suites.

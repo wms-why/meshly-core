@@ -44,7 +44,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::debug;
 
-use meshly_core_common::alpn::alpn_for_service;
+use meshly_core_common::alpn::{alpn_data, alpn_for_service};
 use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
@@ -365,7 +365,7 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
     let dir = tempdir().unwrap();
     let (server_ep, server_router) = common::test_provider_in_lookup(
         dir.path(),
-        b"meshly-core/data".to_vec(),
+        alpn_data(),
         relay_handler.clone(),
         server_lookup.clone(),
     )
@@ -447,7 +447,7 @@ async fn dial_relay_happy_path() {
     let dir = tempdir().unwrap();
     let (server_ep, server_router) = common::test_provider_in_lookup(
         dir.path(),
-        b"meshly-core/data".to_vec(),
+        alpn_data(),
         relay_handler.clone(),
         lookup.clone(),
     )
