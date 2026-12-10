@@ -91,7 +91,7 @@ installable, and never let a missing key mean "allow".
 - **`RuntimeSnapshot: Default` exists** so embedders can write
   `..Default::default()`. Use it instead of pinning every field — the struct
   grows, and each new field is a source-level break for exhaustive literals.
-- **Server and clients share the default `<config_dir>/meshly-core/identity.key`**
+- **Server and clients share the default `<config_dir>/meshly/identity.key`**
   when `[common].identity_path` is unset; two processes collide on one NodeID.
   Always set a distinct path per process.
 - **Windows + iroh 1.0 + public DERP:** (a) QUIC multipath bug

@@ -5,9 +5,14 @@
 //! between runs so that other peers can keep addressing the same node.
 //!
 //! Storage location:
-//! - Linux:   `$XDG_CONFIG_HOME/meshly-core/identity.key` (default `~/.config/meshly-core/identity.key`)
+//! - Linux:   `$XDG_CONFIG_HOME/meshly/identity.key` (default `~/.config/meshly/identity.key`)
 // - macOS:   `$HOME/Library/Application Support/meshly-core/identity.key`
 // - Windows: `%APPDATA%/meshly-core/identity.key`
+//!
+//! Installs from before 0.1.4 kept it in `<config_dir>/meshly-core/`; see
+//! [`adopt_legacy_file`] for how an existing key is carried over instead of
+//! replaced (the key *is* the NodeID, so losing it silently re-identifies the
+//! host to every peer and group).
 //!
 //! On Unix, the file is written with mode 0o600. On Windows, ACLs are not
 //! modified; rely on the user's profile directory ACL instead.
@@ -40,6 +45,83 @@ fn decode_key(bytes: &[u8]) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(&arr))
 }
 
+/// Directory under `<config_dir>` for everything the client owns: the config
+/// file, the identity key and the login token.
+pub const CONFIG_DIR_NAME: &str = "meshly";
+
+/// Where 0.1.3 and earlier kept the identity key and the login token.
+///
+/// Only ever read (and moved away from), never written: see
+/// [`adopt_legacy_file`].
+const LEGACY_CONFIG_DIR_NAME: &str = "meshly-core";
+
+/// `<config_dir>/meshly/identity.key`, where `config_dir` comes from the
+/// `dirs` crate. Does not touch the filesystem; [`default_key_file`] adds the
+/// legacy-file adoption.
+pub fn default_key_file_path() -> Result<PathBuf> {
+    Ok(config_base()?.join(CONFIG_DIR_NAME).join("identity.key"))
+}
+
+/// [`default_key_file_path`], carrying a pre-0.1.4 key in
+/// `<config_dir>/meshly-core/` over to it first.
+pub fn default_key_file() -> Result<PathBuf> {
+    Ok(adopt_legacy_file(&config_base()?, "identity.key"))
+}
+
+/// The identity key locations the default (no `--identity`) case can use,
+/// most specific first, without moving or creating anything.
+///
+/// Read-only callers (`auth status`, `license status`) go through this: they
+/// must not bootstrap a key, and a pre-0.1.4 key still sitting in
+/// `meshly-core/` is a perfectly good answer.
+pub fn key_file_candidates() -> Result<Vec<PathBuf>> {
+    let base = config_base()?;
+    Ok(vec![
+        base.join(CONFIG_DIR_NAME).join("identity.key"),
+        base.join(LEGACY_CONFIG_DIR_NAME).join("identity.key"),
+    ])
+}
+
+/// `<base>/meshly/<file>`, carrying a pre-0.1.4 `<base>/meshly-core/<file>`
+/// over to it when the new location does not have one yet.
+///
+/// The move matters for `identity.key`: that file is this host's NodeID, so
+/// starting to look in a new directory without carrying the old file across
+/// would mint a fresh identity and silently break every pair, group and peer
+/// that knows the old one. The legacy file is moved, never copied over an
+/// existing one, and if the move fails its own path is returned so the caller
+/// keeps the same key either way.
+///
+/// An explicit `--identity` / `--auth-file` path never goes through here.
+pub fn adopt_legacy_file(base: &Path, file_name: &str) -> PathBuf {
+    let new = base.join(CONFIG_DIR_NAME).join(file_name);
+    if new.exists() {
+        return new;
+    }
+    let legacy = base.join(LEGACY_CONFIG_DIR_NAME).join(file_name);
+    if !legacy.exists() {
+        return new;
+    }
+    if let Some(dir) = new.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        restrict_dir(dir);
+        if std::fs::rename(&legacy, &new).is_ok() {
+            restrict_file(&new);
+            tracing::info!(
+                from = %legacy.display(), to = %new.display(),
+                "moved identity-era state out of the legacy meshly-core directory"
+            );
+            return new;
+        }
+    }
+    legacy
+}
+
+fn config_base() -> Result<PathBuf> {
+    dirs::config_dir().ok_or_else(|| anyhow::anyhow!("could not determine user config directory"))
+}
+
 /// Paths used by identity persistence.
 ///
 /// Returned from [`load_or_generate`] / [`load_or_generate_at`] so callers
@@ -56,13 +138,12 @@ pub struct IdentityPaths {
 /// Load an existing `SecretKey` from disk, or generate a fresh one and
 /// persist it. Returns the key plus the resolved paths.
 ///
-/// The default location is `<config_dir>/meshly-core/identity.key` where
-/// `config_dir` comes from the `dirs` crate. On Unix we ensure the
-/// directory has mode 0o700 and the file has mode 0o600.
+/// The default location is `<config_dir>/meshly/identity.key`; a key left in
+/// `<config_dir>/meshly-core/` by 0.1.3 or earlier is moved there first, so an
+/// upgrade never re-identifies the host (see [`adopt_legacy_file`]). On Unix we
+/// ensure the directory has mode 0o700 and the file has mode 0o600.
 pub fn load_or_generate() -> Result<(SecretKey, IdentityPaths)> {
-    let dir = default_dir()?;
-    let key_file = dir.join("identity.key");
-    load_or_generate_at(&key_file)
+    load_or_generate_at(&default_key_file()?)
 }
 
 /// Variant of [`load_or_generate`] that takes an explicit file path.
@@ -106,12 +187,6 @@ pub fn load_or_generate_at(key_file: &Path) -> Result<(SecretKey, IdentityPaths)
         restrict_file(key_file);
         Ok((key, paths))
     }
-}
-
-fn default_dir() -> Result<PathBuf> {
-    let base = dirs::config_dir()
-        .ok_or_else(|| anyhow::anyhow!("could not determine user config directory"))?;
-    Ok(base.join("meshly-core"))
 }
 
 #[cfg(unix)]
@@ -281,5 +356,64 @@ mod tests {
         assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o} ({mode})");
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    // -- `<config_dir>/meshly` move (0.1.4) -------------------------------
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!(
+            "meshly-core-{tag}-{}-{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    /// A pre-0.1.4 key is moved into `meshly/`, not shadowed by a fresh key:
+    /// the file *is* the NodeID, so a split here would break every pair.
+    #[test]
+    fn adopt_legacy_file_moves_an_existing_identity() {
+        let base = temp_base("adopt");
+        let legacy = base.join("meshly-core").join("identity.key");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, [7u8; 32]).unwrap();
+
+        let adopted = adopt_legacy_file(&base, "identity.key");
+
+        assert_eq!(adopted, base.join("meshly").join("identity.key"));
+        assert_eq!(std::fs::read(&adopted).unwrap(), [7u8; 32]);
+        assert!(!legacy.exists(), "the legacy file must be moved, not copied");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn adopt_legacy_file_prefers_the_new_location() {
+        let base = temp_base("prefer");
+        let new = base.join("meshly").join("auth.json");
+        let legacy = base.join("meshly-core").join("auth.json");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        std::fs::write(&legacy, b"legacy").unwrap();
+
+        assert_eq!(adopt_legacy_file(&base, "auth.json"), new);
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Nothing on disk: the new path is handed back and *nothing* is created —
+    /// `auth status` and `peers` go through this path and must stay read-only.
+    #[test]
+    fn adopt_legacy_file_creates_nothing() {
+        let base = temp_base("noop");
+        let path = adopt_legacy_file(&base, "identity.key");
+
+        assert_eq!(path, base.join("meshly").join("identity.key"));
+        assert!(!base.join("meshly").exists());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

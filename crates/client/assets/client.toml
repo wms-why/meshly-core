@@ -85,7 +85,7 @@
 # --- tuning (all optional) --------------------------------------------------
 # [common]
 # Identity key file. One per process on a machine; the default is
-# <config_dir>/meshly-core/identity.key, shared with the server.
+# <config_dir>/meshly/identity.key, shared with the server.
 # identity_path = "/srv/meshly/client.key"
 
 # [common.logging]

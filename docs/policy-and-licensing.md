@@ -274,7 +274,7 @@ shared session database: the server holds only the Ed25519 public key.
   `public_key` (required for `required`), `issuer`, `clock_skew_secs`.
   `--status` reports `"auth": {mode, issuer, configured}` (never the key).
 - **Client credential.** `MESHLY_AUTH_TOKEN` wins, else
-  `<config_dir>/meshly-core/auth.json` (`0600`, atomic). `login` runs a loopback
+  `<config_dir>/meshly/auth.json` (`0600`, atomic). `login` runs a loopback
   browser handoff (`/login?client=meshly-client&callback_port=<n>` →
   `/auth/handoff/start` → local `/auth/callback` →
   `/api/auth/handoff/exchange` → `/api/mesh/token`); `login --token` accepts one

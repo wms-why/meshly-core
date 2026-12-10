@@ -373,8 +373,9 @@ pub fn default_sig_path(license_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// `<config_dir>/meshly-core/license.json`, the same base directory as the
-/// identity key (`identity.rs`).
+/// `<config_dir>/meshly-core/license.json`. Server state keeps its own
+/// `meshly-core/` directory; the identity key lives in `meshly/` (see
+/// `identity.rs`).
 pub fn default_license_path() -> Result<PathBuf, LicenseError> {
     let base = dirs::config_dir()
         .ok_or_else(|| LicenseError::Io("could not determine the user config directory".into()))?;

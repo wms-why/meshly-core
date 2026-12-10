@@ -331,7 +331,7 @@ These are tracked from the v1 end-to-end smoke test on Windows
 
 4. **Same-machine testing requires explicit `identity_path`.** Without
    distinct identity files in the TOML config, server and clients
-   share the default `<config_dir>/meshly-core/identity.key` and end up
+   share the default `<config_dir>/meshly/identity.key` and end up
    with identical NodeIDs, which causes confusing `subscription:
    service not found` errors. Always set
    `[common].identity_path = "/path/to/distinct/key"` per process.
