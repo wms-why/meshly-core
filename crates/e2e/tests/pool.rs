@@ -1049,3 +1049,143 @@ async fn auth_err_on_a_fresh_dial_is_not_retried() {
 
     server.router.shutdown().await.ok();
 }
+
+// ----------------------------------------------------------------------
+// 9. A sweep decision must not act on a stale snapshot
+// ----------------------------------------------------------------------
+//
+// `sweep()` decides staleness in one pass and removes in a second, and the
+// second pass never re-checks. With many stale entries queued, phase 2 runs
+// long enough for a concurrent `open_bi` to finish a dial into one of those
+// slots — and the sweeper then removes and closes that brand-new connection,
+// which the caller is about to use.
+
+/// Accepts a connection and holds it open, counting the accepts.
+#[derive(Debug)]
+struct HoldConns {
+    conns: Arc<AtomicUsize>,
+}
+
+impl ProtocolHandler for HoldConns {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        self.conns.fetch_add(1, Ordering::SeqCst);
+        conn.closed().await;
+        Ok(())
+    }
+
+    async fn shutdown(&self) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_decision_must_not_act_on_a_stale_snapshot() {
+    /// Distinct `(provider, service)` keys, so one sweep pass has a long
+    /// phase-1/phase-2 queue to work through while callers dial.
+    const SERVICES: usize = 128;
+    /// Bursts of "make every entry stale, then dial fresh into every slot".
+    const BURSTS: usize = 24;
+
+    let lookup = Arc::new(MemoryLookup::new());
+    let dir = tempdir().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+
+    // One provider endpoint accepting `meshly-core/svc-NNN` for every key.
+    let (provider, _) =
+        meshly_core_test_support::test_endpoint_in_lookup_offline(dir.path(), lookup.clone())
+            .await
+            .expect("bind the provider endpoint");
+    let handler = Arc::new(HoldConns {
+        conns: conns.clone(),
+    });
+    let mut builder = Router::builder(provider.clone());
+    for index in 0..SERVICES {
+        let alpn = alpn_for_service(&format!("svc-{index:03}")).expect("a valid service name");
+        builder = builder.accept(alpn, handler.clone());
+    }
+    let router = builder.spawn();
+
+    let (dialer, _) =
+        meshly_core_test_support::test_endpoint_in_lookup_offline(dir.path(), lookup.clone())
+            .await
+            .expect("bind the dialing endpoint");
+    let pool = Arc::new(ProviderConnPool::with_limits(
+        dialer,
+        // Long TTL: nothing here is stale by age, so every removal the sweeper
+        // makes is a decision it took from a snapshot that is no longer true.
+        Duration::from_secs(60),
+        4096,
+        Duration::from_secs(30),
+    ));
+
+    // A sweeper hammering on its own OS thread for the whole test, like the
+    // production one on another worker: `sweep()` is synchronous, so the race
+    // needs real parallelism.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweeper = std::thread::spawn({
+        let pool = pool.clone();
+        let stop = stop.clone();
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                pool.sweep();
+                std::thread::yield_now();
+            }
+        }
+    });
+
+    let mut live: Vec<Connection> = Vec::new();
+    let mut broken = Vec::new();
+
+    for burst in 0..BURSTS {
+        // Make every cached entry stale: a closed connection is exactly what
+        // `sweep()` phase 1 collects.
+        for conn in live.drain(..) {
+            conn.close(0u32.into(), b"test-stale");
+        }
+
+        // Every key dials fresh into its slot while the sweeper is running.
+        let mut tasks = JoinSet::new();
+        for index in 0..SERVICES {
+            let pool = pool.clone();
+            let provider_id = provider.id();
+            let service = format!("svc-{index:03}");
+            tasks.spawn(async move {
+                let result = pool.open_bi(provider_id, &service, true, STEP_TIMEOUT).await;
+                (service, result)
+            });
+        }
+
+        while let Some(joined) = tasks.join_next().await {
+            let (service, result) = joined.expect("an open_bi task panicked");
+            match result {
+                Err(e) => broken.push(format!("burst {burst}, {service}: open_bi failed: {e:#}")),
+                Ok(stream) => {
+                    if stream.conn.close_reason().is_some() {
+                        broken.push(format!(
+                            "burst {burst}, {service}: the sweeper closed a connection the caller just dialed"
+                        ));
+                    }
+                    live.push(stream.conn.clone());
+                }
+            }
+        }
+
+        // Every key must still be cached: a sweep decision that detached a slot
+        // while its caller was dialing leaves the fresh connection in an orphan
+        // the map no longer holds.
+        assert_eq!(
+            pool.len(),
+            SERVICES,
+            "burst {burst}: every refreshed key must stay in the pool"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    sweeper.join().expect("the sweeper thread panicked");
+
+    assert!(
+        broken.is_empty(),
+        "a sweep decision acted on a stale snapshot — {}",
+        broken.join("; ")
+    );
+
+    router.shutdown().await.ok();
+}

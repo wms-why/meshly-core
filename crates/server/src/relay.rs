@@ -22,14 +22,17 @@
 //!    (provider → consumer) according to
 //!    [`meshly_core_common::tunnel::RateLimitHandle`].
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::Context as _;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{debug, info, warn};
 
 use meshly_core_common::identity::canonical_node_id;
@@ -338,12 +341,16 @@ async fn run_relay(
         .await
         .context("relay: open provider stream")?;
     // The connection handle is kept alive until the bridge finishes; for a
-    // pooled (multi-stream) provider the pool holds its own clone anyway.
-    let (_provider_conn, prov_send, prov_recv) = (
-        provider_stream.conn,
-        provider_stream.send,
-        provider_stream.recv,
-    );
+    // pooled (multi-stream) provider the pool holds its own clone anyway. It is
+    // also what tells a stream-level failure apart from a dead connection.
+    let reused = provider_stream.reused;
+    let provider_conn = provider_stream.conn;
+    // The provider halves are watched for a lost connection: the relay cannot
+    // handshake to probe a pooled connection (the consumer's frames pass
+    // through it), so the bridge is the only place a half-open one shows up.
+    let fault = ProviderFault::default();
+    let prov_send = fault.watch(provider_stream.send);
+    let prov_recv = fault.watch(provider_stream.recv);
 
     // Per-connection rate handle. Only allocated when the master
     // switch is on; `None` means the relay will byte-bridge both
@@ -375,6 +382,25 @@ async fn run_relay(
         Ok(stats) => stats,
         Err(e) => {
             state.unregister_relay_rate(stream_id);
+            // The relay is a transparent byte bridge, so a half-open pooled
+            // connection only shows up here, when bytes the consumer already
+            // sent hit it — the same discovery the public ingress makes in
+            // `open_relay_tunnel`'s handshake. Without this the dead entry is
+            // reused for every consumer and `last_used` is refreshed each time,
+            // so the idle TTL never fires either.
+            //
+            // No retry: the consumer may already have written bytes into this
+            // stream and they cannot be replayed. Detaching the entry is enough
+            // — the next consumer dials fresh, which is the one-shot retry.
+            if reused && fault.is_flagged() {
+                warn!(
+                    provider = %provider.fmt_short(), service = %target_service,
+                    stream_id, err = %e,
+                    "relay: pooled provider connection is dead; invalidating so the next stream redials"
+                );
+                pool.invalidate(provider, &target_service, &provider_conn)
+                    .await;
+            }
             return Err(e);
         }
     };
@@ -387,4 +413,172 @@ async fn run_relay(
     );
 
     Ok(())
+}
+
+/// Flags a lost provider connection seen by the relay's byte bridge.
+///
+/// The relay is transparent: it cannot run a handshake to probe a pooled
+/// connection, because the consumer's own frames travel through it. So a
+/// half-open pooled connection only surfaces as a bridge failure — and so does
+/// a consumer that simply hung up, which is why the direction matters. Wrapping
+/// only the **provider** halves means a consumer-side error never flags, and the
+/// [`std::io::ErrorKind`] filter keeps a per-stream reset (the provider stopped
+/// or finished one stream) from counting as a dead connection.
+#[derive(Debug, Clone, Default)]
+struct ProviderFault(Arc<AtomicBool>);
+
+impl ProviderFault {
+    /// Wrap one provider stream half so failures on it are recorded.
+    fn watch<T>(&self, inner: T) -> Watched<T> {
+        Watched {
+            inner,
+            fault: self.clone(),
+        }
+    }
+
+    /// Record `err` when it says the connection is gone. `iroh` reports a lost
+    /// connection as `NotConnected`; `ConnectionReset` means one stream was
+    /// reset, which a healthy shared connection survives.
+    fn record(&self, err: &std::io::Error) {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotConnected | std::io::ErrorKind::BrokenPipe
+        ) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a provider stream operation hit a lost connection.
+    fn is_flagged(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One provider stream half that reports connection-lost failures to a
+/// [`ProviderFault`].
+#[derive(Debug)]
+struct Watched<T> {
+    inner: T,
+    fault: ProviderFault,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Err(e)) = &polled {
+            this.fault.record(e);
+        }
+        polled
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Err(e)) = &polled {
+            this.fault.record(e);
+        }
+        polled
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_flush(cx);
+        if let Poll::Ready(Err(e)) = &polled {
+            this.fault.record(e);
+        }
+        polled
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_shutdown(cx);
+        if let Poll::Ready(Err(e)) = &polled {
+            this.fault.record(e);
+        }
+        polled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A stream half whose every operation fails with one `ErrorKind`.
+    #[derive(Debug, Clone, Copy)]
+    struct Failing(std::io::ErrorKind);
+
+    fn scripted(kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, "scripted")
+    }
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(scripted(self.0)))
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(scripted(self.0)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(scripted(self.0)))
+        }
+    }
+
+    /// A lost connection on the provider half must flag the fault, on reads and
+    /// on writes alike — that is what lets `run_relay` invalidate a half-open
+    /// pooled connection instead of failing every consumer until QUIC gives up.
+    #[tokio::test]
+    async fn a_lost_connection_on_a_provider_half_flags_the_fault() {
+        let fault = ProviderFault::default();
+        let mut send = fault.watch(Failing(std::io::ErrorKind::NotConnected));
+        let error = send.write_all(b"hello").await.expect_err("the write fails");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+        assert!(fault.is_flagged(), "a lost write flags the connection");
+
+        let fault = ProviderFault::default();
+        let mut recv = fault.watch(Failing(std::io::ErrorKind::BrokenPipe));
+        let mut buf = [0u8; 8];
+        recv.read(&mut buf).await.expect_err("the read fails");
+        assert!(fault.is_flagged(), "a lost read flags the connection");
+    }
+
+    /// A provider that resets one stream is not a dead connection: the other
+    /// streams on the same QUIC connection are still fine, so the entry stays.
+    #[tokio::test]
+    async fn a_per_stream_reset_does_not_flag_the_fault() {
+        let fault = ProviderFault::default();
+        let mut send = fault.watch(Failing(std::io::ErrorKind::ConnectionReset));
+        send.write_all(b"hello").await.expect_err("the write fails");
+        assert!(
+            !fault.is_flagged(),
+            "a per-stream reset must not invalidate the pooled connection"
+        );
+    }
 }
