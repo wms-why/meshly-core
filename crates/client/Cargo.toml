@@ -51,6 +51,9 @@ rustls.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+# `config::tests` parses the shipped template with the same TOML crate the
+# config loader uses, so a template the loader cannot read fails the build.
+toml.workspace = true
 # `server/src/registry.rs` is re-included by tests/groups_engine.rs.
 dashmap.workspace = true
 # Integration test for the self-update engine: it builds a real release archive

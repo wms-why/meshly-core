@@ -1,0 +1,98 @@
+# meshly client configuration — template.
+#
+# NOTHING here is active: every setting is commented out. Uncomment what you
+# need, then run
+#
+#   meshly run
+#
+# Without `-c/--config`, the client looks for `client.toml` in this order:
+#
+#   1. the directory of the meshly binary
+#   2. <config_dir>/meshly/            <- this file
+#
+# <config_dir> is ~/.config on Linux, ~/Library/Application Support on macOS
+# and %APPDATA% on Windows. Anything else needs an explicit `-c`.
+
+# --- control plane ----------------------------------------------------------
+# NodeID of the control-plane server (`meshly-core-server id` on its host).
+# Required by both providers and consumers; the mesh itself stays peer-to-peer.
+# server_node_id = "REPLACE_WITH_SERVER_NODE_ID"
+
+# --- group identity (pick ONE of the two forms) -----------------------------
+# Preferred: a name + password. The scope key and data key are derived from
+# them locally, so the password never leaves this host and never shows up in
+# logs or `--status`. Both fields are required.
+# [[join]]
+# name     = "home"
+# password = "change-me"
+
+# Legacy: one operator-chosen token shared by every client of the group. Every
+# service then needs an explicit `shared_secret`. Must not start with "g1:".
+# group_token = "long-random-string-shared-with-clients"
+
+# --- publish (provider side) ------------------------------------------------
+# TCP service. `name` must match [a-z0-9-]{1,32}; `local_addr` is the backend
+# on this host.
+# [[expose]]
+# name        = "postgres"
+# local_addr  = "127.0.0.1:5432"
+# Omit `shared_secret` to authenticate consumers with the group data key.
+# shared_secret = "long-random-string"
+# Omit `groups` for "the only joined group"; ["*"] exposes to every group.
+# groups      = ["home"]
+# Optional public endpoint: https://{uuid}.{server base domain}. Generate one
+# with `meshly uuid`; omit the key for group-only (handshake-only) access.
+# uuid        = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
+
+# Static files over HTTP/1.1. `allow_directory_listing = true` renders an HTML
+# index for a directory GET; false returns 403.
+# [[static]]
+# name                    = "files"
+# root_dir                = "/srv/files"
+# allow_directory_listing = false
+# shared_secret           = "long-random-string"
+# groups                  = ["home"]
+# uuid                    = "..."
+
+# SSH service: the provider side of a forwarded port. Wire-compatible with
+# `[[expose]]`; the extra keys only label the service and tune keep-alive.
+# [[ssh]]
+# name       = "home"
+# local_addr = "127.0.0.1:22"
+# optional login hint, informational only (never used for authentication)
+# user       = "ubuntu"
+# optional QUIC keep-alive override in seconds; omit for iroh's default
+# keepalive_secs = 15
+# shared_secret = "..."
+# groups     = ["home"]
+
+# --- consume (consumer side) ------------------------------------------------
+# Dial a peer's service and bind it locally.
+# [[consume]]
+# name       = "postgres"
+# local_bind = "127.0.0.1:5432"
+# group      = "home"        # omit for the only joined group
+
+# SSH forwarding: same machinery, plus an ephemeral-port bind (`port 0`) and a
+# keep-alive knob. The resolved port is logged and reported by `--status`.
+# [[ssh_forward]]
+# name       = "office"
+# local_bind = "127.0.0.1:0"
+# group      = "home"
+# user       = "root"
+# keepalive_secs = 15
+
+# --- tuning (all optional) --------------------------------------------------
+# [common]
+# Identity key file. One per process on a machine; the default is
+# <config_dir>/meshly-core/identity.key, shared with the server.
+# identity_path = "/srv/meshly/client.key"
+
+# [common.logging]
+# trace | debug | info | warn | error
+# level = "info"
+
+# [reconnect]
+# initial_backoff_ms = 50
+# max_backoff_ms     = 5000
+# prefer_direct      = true

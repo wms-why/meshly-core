@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, decode, decode_image,
 };
-use meshly_core_common::config::RootConfig;
+use meshly_core_common::config::{ConfigError, EXIT_CONFIG_NOT_READY, RootConfig};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -55,6 +55,8 @@ enum Command {
     Logout(LogoutArgs),
     /// Inspect the stored sign-in state.
     Auth(AuthArgs),
+    /// Config file helper: write or locate this host's `client.toml`.
+    Config(ConfigArgs),
     /// Update this binary from the published `meshly-core` release.
     ///
     /// Replaces the running executable in place and keeps the previous one as
@@ -84,9 +86,10 @@ enum PairAction {
 
 #[derive(clap::Args, Debug)]
 struct PairShowArgs {
-    /// Path to the client TOML config holding the service.
-    #[arg(short, long, default_value = "client.toml")]
-    config: PathBuf,
+    /// Path to the client TOML config holding the service. Defaults to
+    /// `client.toml` next to the binary, then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
     /// Service name to pair. Defaults to the only published service.
     #[arg(short, long)]
     service: Option<String>,
@@ -126,9 +129,10 @@ struct PairDecodeArgs {
 
 #[derive(clap::Args, Debug)]
 struct PeersArgs {
-    /// Path to TOML config file.
-    #[arg(short, long, default_value = "client.toml")]
-    config: PathBuf,
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
 
     /// Only show this group (default: every joined group).
     #[arg(long)]
@@ -145,9 +149,10 @@ struct PeersArgs {
 
 #[derive(clap::Args, Debug)]
 struct RunArgs {
-    /// Path to TOML config file.
-    #[arg(short, long, default_value = "client.toml")]
-    config: PathBuf,
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
 
     /// Print client status as JSON and exit.
     ///
@@ -199,6 +204,32 @@ struct AuthArgs {
     action: AuthAction,
 }
 
+#[derive(clap::Args, Debug)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigAction {
+    /// Write the commented-out config template to the default location.
+    ///
+    /// Idempotent: an existing file is left alone unless `--force` is given,
+    /// so an installer can call this on every upgrade.
+    Init(ConfigInitArgs),
+    /// Print the config file `run` would use.
+    Path,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigInitArgs {
+    /// Destination file; defaults to `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+    /// Overwrite an existing file.
+    #[arg(long)]
+    force: bool,
+}
 #[derive(Subcommand, Debug)]
 enum AuthAction {
     /// Print sign-in state (never the raw token).
@@ -247,7 +278,7 @@ async fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
     // Dispatch to subcommand, or default to `run` when none is given.
     match cli.command.unwrap_or(Command::Run(RunArgs {
-        config: PathBuf::from("client.toml"),
+        config: None,
         status: false,
         status_timeout_secs: 10,
     })) {
@@ -255,7 +286,13 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             run_id(args).await?;
         }
         Command::Run(args) => {
-            run_client(args).await?;
+            // `run` is the only subcommand that can report "config not ready"
+            // as an exit code rather than an error, so the autostart launcher
+            // can tell "configure me" apart from "I crashed".
+            return run_client(args).await;
+        }
+        Command::Config(args) => {
+            run_config(args)?;
         }
         Command::Pair(args) => {
             run_pair(args)?;
@@ -298,12 +335,12 @@ fn run_pair(args: PairArgs) -> Result<()> {
 /// Build a payload from the config's control-plane fields and one published
 /// service, then render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
-    let cfg = RootConfig::load(&args.config)
-        .with_context(|| format!("load config {}", args.config.display()))?;
+    let (config_path, cfg) =
+        load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
     if cfg.is_server() {
         anyhow::bail!(
             "config {} defines [[group]]; a pairing payload describes a service this client publishes",
-            args.config.display()
+            config_path.display()
         );
     }
     let srv = cfg.server_node_id.clone().ok_or_else(|| {
@@ -446,13 +483,88 @@ async fn run_id(args: IdArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_client(cli: RunArgs) -> Result<()> {
-    let cfg = RootConfig::load(&cli.config)
-        .with_context(|| format!("load config {}", cli.config.display()))?;
+/// Why the client could not load its config.
+enum LoadError {
+    /// No `--config`, and none of the search locations exists.
+    Missing(anyhow::Error),
+    /// The file exists but does not parse or validate.
+    Config(ConfigError),
+}
+
+impl LoadError {
+    /// The config is simply not written yet, so a supervisor should retry
+    /// rather than treat it as a crash.
+    fn is_not_ready(&self) -> bool {
+        match self {
+            LoadError::Missing(_) => true,
+            LoadError::Config(e) => e.is_not_ready(),
+        }
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Missing(e) => write!(f, "{e:#}"),
+            LoadError::Config(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Resolve the config path (see `meshly_core_client::config`) and load it.
+fn load_client_config(
+    explicit: Option<&std::path::Path>,
+) -> Result<(PathBuf, RootConfig), LoadError> {
+    let path = meshly_core_client::config::resolve(explicit).map_err(LoadError::Missing)?;
+    let cfg = RootConfig::load(&path).map_err(LoadError::Config)?;
+    Ok((path, cfg))
+}
+
+/// `meshly-core-client config init` / `config path`.
+fn run_config(args: ConfigArgs) -> Result<()> {
+    match args.action {
+        ConfigAction::Path => {
+            let path = meshly_core_client::config::resolve(None)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        ConfigAction::Init(args) => {
+            let path = match args.path {
+                Some(path) => path,
+                None => meshly_core_client::config::default_path()
+                    .context("could not determine the user config directory")?,
+            };
+            if meshly_core_client::config::write_template(&path, args.force)? {
+                println!("wrote {}", path.display());
+                println!("uncomment what you need, then run: meshly-core-client run");
+            } else {
+                println!(
+                    "{} already exists; left unchanged (--force overwrites)",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_client(cli: RunArgs) -> Result<ExitCode> {
+    let (config_path, cfg) = match load_client_config(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) if e.is_not_ready() => {
+            eprintln!("meshly-core-client: {e}");
+            eprintln!(
+                "meshly-core-client: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
+                 an autostart supervisor retries, interactive use: `meshly-core-client config init`"
+            );
+            return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
+        }
+        Err(e) => return Err(anyhow!("{e}")),
+    };
     if cfg.is_server() {
         anyhow::bail!(
             "config {} defines [[group]]; refusing to start as client",
-            cli.config.display()
+            config_path.display()
         );
     }
 
@@ -504,13 +616,13 @@ async fn run_client(cli: RunArgs) -> Result<()> {
                 "engine stopped before a status was available ({status_err:#})"
             )));
         }
-        return outcome;
+        return outcome.map(|()| ExitCode::SUCCESS);
     }
 
     tokio::select! {
         res = &mut engine => {
             // The engine only returns early on a startup error.
-            return join_engine(res);
+            return join_engine(res).map(|()| ExitCode::SUCCESS);
         }
         _ = tokio::signal::ctrl_c() => {
             info!("ctrl-c received; shutting down");
@@ -518,7 +630,7 @@ async fn run_client(cli: RunArgs) -> Result<()> {
     }
 
     cancel.cancel();
-    join_engine(engine.await)
+    join_engine(engine.await).map(|()| ExitCode::SUCCESS)
 }
 
 async fn run_login(args: LoginArgs) -> Result<()> {
@@ -767,12 +879,12 @@ async fn collect_snapshot(
 
 /// `meshly-core-client peers`: list same-group peers and their services.
 async fn run_peers(args: PeersArgs) -> Result<()> {
-    let cfg = RootConfig::load(&args.config)
-        .with_context(|| format!("load config {}", args.config.display()))?;
+    let (config_path, cfg) =
+        load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
     if cfg.is_server() {
         anyhow::bail!(
             "config {} defines [[group]] / [groups]; refusing to start as client",
-            args.config.display()
+            config_path.display()
         );
     }
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;

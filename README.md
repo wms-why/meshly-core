@@ -72,6 +72,21 @@ Binaries land in `target/release/`:
    curl http://127.0.0.1:19090/    # Should hit host-A's local 18081
    ```
 
+### Config lookup
+
+`-c` is optional. Without it the client looks for `client.toml` in this order:
+
+1. next to the binary (a config that travels with the executable)
+2. `<config_dir>/meshly/client.toml` — `~/.config/meshly/client.toml` on Linux,
+   `~/Library/Application Support/meshly/client.toml` on macOS,
+   `%APPDATA%\meshly\client.toml` on Windows
+
+`meshly-core-client config init` writes a fully commented template to the
+second location (never overwriting an existing file), and `config path` prints
+the file that would be used. A file that is still the untouched template makes
+`run` exit **78** (`EX_CONFIG`) instead of starting a client that does nothing;
+the packaged autostart launcher retries on exactly that code.
+
 ## SSH forwarding
 
 SSH works out of the box as a plain `[[expose]]` TCP service, but

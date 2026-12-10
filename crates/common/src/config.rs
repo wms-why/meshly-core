@@ -1132,6 +1132,29 @@ pub enum ConfigError {
     Validate(String),
 }
 
+impl ConfigError {
+    /// The config is not *wrong*, just not filled in yet: the file is missing,
+    /// or it is the shipped template with every section commented out.
+    ///
+    /// The client maps this to [`EXIT_CONFIG_NOT_READY`], the code its
+    /// autostart supervisor retries on, instead of treating it as a failure.
+    pub fn is_not_ready(&self) -> bool {
+        match self {
+            // Autostart may start before `config init` ran, and the packaged
+            // template is the first config many installs ever see.
+            ConfigError::Io { .. } => true,
+            ConfigError::Validate(msg) => msg.starts_with("config defines no "),
+            ConfigError::Parse(_) => false,
+        }
+    }
+}
+
+/// Exit code for "the config is not usable yet"; the same value `sysexits.h`
+/// gives `EX_CONFIG`. Supervisors (the generated autostart launcher) retry on
+/// it instead of giving up, so a not-yet-written config never looks like a
+/// crash.
+pub const EXIT_CONFIG_NOT_READY: u8 = 78;
+
 impl RootConfig {
     /// Load a `RootConfig` from a TOML file and validate it.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
