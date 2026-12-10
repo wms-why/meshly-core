@@ -53,6 +53,7 @@ pub const MAX_PAYLOAD_BYTES: usize = 1024;
 /// `M` survives ~15% damage, which covers a photographed screen at an angle.
 /// `L` would produce a smaller code but is too fragile for the one use this
 /// has: a person pointing a camera at another screen.
+#[cfg(feature = "pair-image")]
 const ERROR_CORRECTION: qrcode::EcLevel = qrcode::EcLevel::M;
 
 /// Everything a consumer needs to open a tunnel to one service.
@@ -102,8 +103,10 @@ pub enum PairError {
     TooLarge { len: usize, max: usize },
     #[error("no QR code could be decoded from the image")]
     NoQr,
+    #[cfg(feature = "pair-image")]
     #[error(transparent)]
     Qr(#[from] qrcode::types::QrError),
+    #[cfg(feature = "pair-image")]
     #[error(transparent)]
     Image(#[from] image::ImageError),
 }
@@ -200,6 +203,7 @@ impl PairingPayload {
     /// SVG rather than PNG because it scales to any display density, carries no
     /// decode dependency on the consumer side, and is small enough to inline in
     /// a web page — which is exactly how the DSH plugin shows it.
+    #[cfg(feature = "pair-image")]
     pub fn to_svg(&self) -> Result<String, PairError> {
         let text = self.encode()?;
         let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
@@ -211,6 +215,7 @@ impl PairingPayload {
     }
 
     /// Render this payload as half-block Unicode, for terminals.
+    #[cfg(feature = "pair-image")]
     pub fn to_ansi(&self) -> Result<String, PairError> {
         let text = self.encode()?;
         let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
@@ -222,6 +227,7 @@ impl PairingPayload {
 
     /// Render this payload as a raster image, for callers that cannot use SVG —
     /// a camera preview, a PNG written next to a log, an encode→decode test.
+    #[cfg(feature = "pair-image")]
     pub fn to_image(&self) -> Result<image::DynamicImage, PairError> {
         let text = self.encode()?;
         let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
@@ -270,6 +276,7 @@ pub fn decode(text: &str) -> Result<PairingPayload, PairError> {
 }
 
 /// Decode a pairing payload out of a PNG or JPEG image.
+#[cfg(feature = "pair-image")]
 pub fn decode_image(bytes: &[u8]) -> Result<PairingPayload, PairError> {
     let img = image::load_from_memory(bytes)?;
     let luma = img.to_luma8();
@@ -427,6 +434,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "pair-image")]
     #[test]
     fn renders_svg_and_ansi() {
         let payload = sample();
@@ -435,6 +443,7 @@ mod tests {
         assert!(payload.to_ansi().unwrap().contains('█'));
     }
 
+    #[cfg(feature = "pair-image")]
     #[test]
     fn decoding_an_image_without_a_qr_fails_cleanly() {
         // A 32x32 white PNG: valid image, no code in it.
@@ -452,6 +461,7 @@ mod tests {
 
     /// The whole point of the feature: render a code, then read it back the way
     /// a camera would. Anything shorter than this leaves the scan path unproven.
+    #[cfg(feature = "pair-image")]
     #[test]
     fn rendered_code_decodes_back_to_the_same_payload() {
         let payload = sample();
@@ -467,6 +477,7 @@ mod tests {
     }
 
     /// A foreign QR in the image must be rejected, not half-accepted.
+    #[cfg(feature = "pair-image")]
     #[test]
     fn a_foreign_code_in_the_image_is_rejected() {
         let foreign = qrcode::QrCode::with_error_correction_level(

@@ -47,7 +47,9 @@ pub use control_client::{CLIENT_HEARTBEAT_INTERVAL, GroupControl, PublishOutcome
 pub use control_client::{
     Registration, ServiceRegistration, discover, register_with_server, subscribe_on,
 };
-pub use pair::{PairError, PairingPayload, decode, decode_image};
+pub use pair::{PairError, PairingPayload, decode};
+#[cfg(feature = "pair-image")]
+pub use pair::decode_image;
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
     PeerStatus, PublisherState, PublisherStatus, RuntimeSnapshot, RuntimeStatus,

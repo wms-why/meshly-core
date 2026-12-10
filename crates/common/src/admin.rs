@@ -58,15 +58,9 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Errors from signing, verifying, or key parsing.
+/// Errors from signing and verifying admin requests.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AdminAuthError {
-    #[error("signing key must be 64 hex characters (32-byte Ed25519 seed)")]
-    InvalidSigningKeyHex,
-    #[error("verifying key must be 64 hex characters (32-byte Ed25519 public key)")]
-    InvalidVerifyingKeyHex,
-    #[error("invalid Ed25519 key: {0}")]
-    InvalidKey(String),
     #[error("signature must be 128 hex characters")]
     InvalidSignatureHex,
     #[error("invalid Ed25519 signature")]
@@ -83,26 +77,11 @@ pub enum AdminAuthError {
     InvalidServerNodeId,
 }
 
-/// Parse a 64-char lowercase-or-uppercase hex Ed25519 verifying key.
-pub fn parse_verifying_key_hex(hex_str: &str) -> Result<VerifyingKey, AdminAuthError> {
-    let bytes = decode_32(hex_str).ok_or(AdminAuthError::InvalidVerifyingKeyHex)?;
-    VerifyingKey::from_bytes(&bytes).map_err(|e| AdminAuthError::InvalidKey(e.to_string()))
-}
-
-/// Parse a 64-char hex Ed25519 signing seed.
-pub fn parse_signing_key_hex(hex_str: &str) -> Result<SigningKey, AdminAuthError> {
-    let bytes = decode_32(hex_str).ok_or(AdminAuthError::InvalidSigningKeyHex)?;
-    Ok(SigningKey::from_bytes(&bytes))
-}
-
-fn decode_32(hex_str: &str) -> Option<[u8; 32]> {
-    let trimmed = hex_str.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bytes = hex::decode(trimmed).ok()?;
-    bytes.try_into().ok()
-}
+// Key parsing lives in the unconditional `auth` module (`server.toml`
+// validation needs it without the admin contract, so `admin` depends on
+// `server-config` and not the other way round). Re-exported here so
+// `meshly_core_common::admin::parse_*_key_hex` stays the import path.
+pub use crate::auth::{Ed25519KeyError, parse_signing_key_hex, parse_verifying_key_hex};
 
 /// Whether a nonce is acceptable: 1..=64 printable ASCII, no whitespace.
 pub fn validate_nonce(nonce: &str) -> Result<(), AdminAuthError> {
@@ -480,11 +459,11 @@ mod tests {
         assert!(parse_verifying_key_hex(&format!("{}zz", "0".repeat(62))).is_err());
         assert_eq!(
             parse_verifying_key_hex("abc"),
-            Err(AdminAuthError::InvalidVerifyingKeyHex)
+            Err(Ed25519KeyError::InvalidVerifyingKeyHex)
         );
         assert_eq!(
             parse_signing_key_hex("not-hex"),
-            Err(AdminAuthError::InvalidSigningKeyHex)
+            Err(Ed25519KeyError::InvalidSigningKeyHex)
         );
         let key = test_key();
         let (method, path, ts, nonce, body) = pinned_inputs();

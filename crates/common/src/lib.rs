@@ -4,6 +4,7 @@
 //! depend on this library to avoid duplication of protocol definitions,
 //! frame encoding, tunnel bridging logic, and configuration schema.
 
+#[cfg(feature = "admin")]
 pub mod admin;
 pub mod alpn;
 pub mod auth;
@@ -12,19 +13,22 @@ pub mod endpoint;
 pub mod group;
 pub mod handshake;
 pub mod identity;
+#[cfg(feature = "license")]
 pub mod license;
 pub mod net;
 pub mod policy;
 pub mod protocol;
 pub mod tunnel;
+#[cfg(feature = "update")]
 pub mod update;
 pub mod uuid;
 
 pub use alpn::{AlpnError, alpn_control, alpn_data, alpn_for_service, validate_service_name};
 pub use config::{
-    ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, GroupConfig, LoggingConfig,
-    ReconnectConfig, ServerConfig,
+    ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, LoggingConfig, ReconnectConfig,
 };
+#[cfg(feature = "server-config")]
+pub use config::{GroupConfig, ServerConfig};
 pub use endpoint::parse_endpoint_id;
 pub use group::{
     GroupError, SCOPE_KEY_PREFIX, canonical_message, derive_data_key, derive_scope_key,
@@ -36,6 +40,7 @@ pub use handshake::{
     HandshakeError, ServeContext, ServerHandshake, any_secret_matches, client_hmac_handshake,
     relay_allowed, relay_open_handshake, server_handshake,
 };
+#[cfg(feature = "license")]
 pub use license::{
     CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEY,
     LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState,
@@ -64,6 +69,7 @@ pub use protocol::{
 pub use tunnel::{
     BiStream, BridgeStats, RateLimitHandle, bridge, bridge_split, copy_throttled, new_handle,
 };
+#[cfg(feature = "update")]
 pub use update::{
     Arch, Binary, Channel, DEFAULT_BASE_URL_LATEST, DEFAULT_BASE_URL_VERSION, InstallReport,
     MINISIGN_PUBLIC_KEY, Os, UpdateOptions, UpdatePlan, asset_name, check, current_asset,

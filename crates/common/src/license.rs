@@ -701,6 +701,9 @@ mod tests {
         );
     }
 
+    // Compares against `common::update`, so it only builds when that feature is
+    // on: `license` alone must compile.
+    #[cfg(feature = "update")]
     #[test]
     fn a_different_key_does_not_verify() {
         let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();

@@ -837,7 +837,7 @@ impl ServerConfig {
                 ));
             }
             if let Some(key) = &auth.public_key {
-                crate::admin::parse_verifying_key_hex(key)
+                crate::auth::parse_verifying_key_hex(key)
                     .map_err(|err| v(format!("[auth].public_key {key:?}: {err}")))?;
             }
             if let Some(issuer) = &auth.issuer
@@ -884,7 +884,7 @@ impl ServerConfig {
                 }
             }
             if let Some(public_key) = &admin.public_key {
-                crate::admin::parse_verifying_key_hex(public_key)
+                crate::auth::parse_verifying_key_hex(public_key)
                     .map_err(|err| v(format!("[admin].public_key {public_key:?}: {err}")))?;
             }
             for entry in &admin.trusted_cidrs {
