@@ -85,12 +85,12 @@ pub fn key_file_candidates() -> Result<Vec<PathBuf>> {
 /// `<base>/meshly/<file>`, carrying a pre-0.1.4 `<base>/meshly-core/<file>`
 /// over to it when the new location does not have one yet.
 ///
-/// The move matters for `identity.key`: that file is this host's NodeID, so
-/// starting to look in a new directory without carrying the old file across
-/// would mint a fresh identity and silently break every pair, group and peer
-/// that knows the old one. The legacy file is moved, never copied over an
-/// existing one, and if the move fails its own path is returned so the caller
-/// keeps the same key either way.
+/// The key *is* the NodeID, so starting to look in a new directory without
+/// carrying the old file across would mint a fresh identity and silently break
+/// every pair, group and peer that knows the old one. The legacy file is moved
+/// (never over an existing new one) and a pointer is left behind for binaries
+/// that still look there; if the move fails its own path is returned so the
+/// caller keeps the same key either way.
 ///
 /// An explicit `--identity` / `--auth-file` path never goes through here.
 pub fn adopt_legacy_file(base: &Path, file_name: &str) -> PathBuf {
@@ -108,6 +108,7 @@ pub fn adopt_legacy_file(base: &Path, file_name: &str) -> PathBuf {
         restrict_dir(dir);
         if std::fs::rename(&legacy, &new).is_ok() {
             restrict_file(&new);
+            leave_legacy_pointer(&legacy, &new);
             tracing::info!(
                 from = %legacy.display(), to = %new.display(),
                 "moved identity-era state out of the legacy meshly-core directory"
@@ -116,6 +117,22 @@ pub fn adopt_legacy_file(base: &Path, file_name: &str) -> PathBuf {
         }
     }
     legacy
+}
+
+/// Keep a binary from before the move pointing at the same key. Without this a
+/// 0.1.3 client that starts after the move finds `<config_dir>/meshly-core/`
+/// empty and quietly mints a second identity — a different NodeID than the one
+/// every peer and pairing knows, with no error anywhere.
+fn leave_legacy_pointer(legacy: &Path, new: &Path) {
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(new, legacy).is_ok() {
+        return;
+    }
+    // Windows without developer mode cannot create symlinks; an identical copy
+    // keeps both binaries on one identity, which is what matters here.
+    if std::fs::copy(new, legacy).is_ok() {
+        restrict_file(legacy);
+    }
 }
 
 fn config_base() -> Result<PathBuf> {
@@ -371,7 +388,8 @@ mod tests {
     }
 
     /// A pre-0.1.4 key is moved into `meshly/`, not shadowed by a fresh key:
-    /// the file *is* the NodeID, so a split here would break every pair.
+    /// the file *is* the NodeID, so a split here would break every pair. A
+    /// pointer stays behind so a 0.1.3 binary starting later still finds it.
     #[test]
     fn adopt_legacy_file_moves_an_existing_identity() {
         let base = temp_base("adopt");
@@ -383,7 +401,15 @@ mod tests {
 
         assert_eq!(adopted, base.join("meshly").join("identity.key"));
         assert_eq!(std::fs::read(&adopted).unwrap(), [7u8; 32]);
-        assert!(!legacy.exists(), "the legacy file must be moved, not copied");
+        assert_eq!(
+            std::fs::read(&legacy).unwrap(),
+            [7u8; 32],
+            "the legacy path must still resolve to the same key"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&legacy).unwrap().is_dir(),
+            "the legacy path is a link/copy, not a directory"
+        );
 
         std::fs::remove_dir_all(&base).ok();
     }
