@@ -799,12 +799,17 @@ pub fn node_id(identity_path: Option<&Path>) -> Result<String> {
 /// Read-only commands (`auth status`) must not create or rewrite
 /// `identity.key`; when no key exists the caller gets `None`.
 pub fn existing_node_id(identity_path: Option<&Path>) -> Option<String> {
-    let path = identity_path
-        .map(Path::to_path_buf)
-        .or_else(|| dirs::config_dir().map(|base| base.join("meshly-core").join("identity.key")))?;
-    if !path.exists() {
-        return None;
-    }
+    let path = match identity_path {
+        // Explicit paths are never created here: `auth status` must stay read-only.
+        Some(path) if path.is_file() => path.to_path_buf(),
+        Some(_) => return None,
+        // No moving here either, so a pre-0.1.4 key still in `meshly-core/` is
+        // used as-is rather than adopted.
+        None => meshly_core_common::key_file_candidates()
+            .ok()?
+            .into_iter()
+            .find(|path| path.is_file())?,
+    };
     load_identity(Some(&path)).ok().map(|(_, id)| id)
 }
 

@@ -3,7 +3,7 @@
 //! Every helper here binds an endpoint with an explicit `identity_path` inside a
 //! `tempfile::tempdir()`. Never call `meshly_core_common::load_or_generate()`
 //! (the no-arg variant) from a test: that touches the developer's real
-//! `<config_dir>/meshly-core/identity.key`.
+//! `<config_dir>/meshly/identity.key`.
 //!
 //! The `identity_path` argument is documentation — the endpoint uses an
 //! in-memory `SecretKey` — but passing a path inside a tempdir is the canonical

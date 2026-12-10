@@ -38,7 +38,7 @@ pub use server::{
 #[serde(deny_unknown_fields)]
 pub struct CommonConfig {
     /// Path to the persisted Iroh identity key. If `None`, the default
-    /// location `<config_dir>/meshly-core/identity.key` is used.
+    /// location `<config_dir>/meshly/identity.key` is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_path: Option<PathBuf>,
     #[serde(default)]

@@ -25,9 +25,12 @@ use crate::policy::PolicyEngine;
 /// the *log* and `--status` snapshot move to `expiring_soon` / `expired`.
 pub const LICENSE_MONITOR_INTERVAL_SECS: u64 = 3_600;
 
-/// `<config_dir>/meshly-core/identity.key`, next to the licence default.
+/// `<config_dir>/meshly/identity.key`, where the server keeps its identity when
+/// `--identity` is omitted. The licence file itself stays next to the server
+/// state at `<config_dir>/meshly-core/license.json`.
 pub fn default_identity_path() -> Result<PathBuf, LicenseError> {
-    default_license_path().map(|p| p.with_file_name("identity.key"))
+    meshly_core_common::default_key_file_path()
+        .map_err(|e| LicenseError::Io(e.to_string()))
 }
 
 /// The server's NodeID **if and only if** an identity key already exists.
@@ -36,12 +39,16 @@ pub fn default_identity_path() -> Result<PathBuf, LicenseError> {
 /// rewrite `identity.key`. When no key exists the caller passes `None`, which
 /// skips the node-binding check for that invocation only.
 pub fn load_existing_node_id(identity_path: Option<&Path>) -> Option<iroh::EndpointId> {
-    let path = identity_path
-        .map(Path::to_path_buf)
-        .or_else(|| default_identity_path().ok())?;
-    if !path.exists() {
-        return None;
-    }
+    let path = match identity_path {
+        Some(path) if path.is_file() => path.to_path_buf(),
+        Some(_) => return None,
+        // Read-only: a pre-0.1.4 key still in `meshly-core/` is used where it is
+        // rather than moved.
+        None => meshly_core_common::key_file_candidates()
+            .ok()?
+            .into_iter()
+            .find(|path| path.is_file())?,
+    };
     meshly_core_common::load_or_generate_at(&path)
         .ok()
         .map(|(key, _)| key.public())

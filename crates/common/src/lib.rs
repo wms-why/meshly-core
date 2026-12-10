@@ -35,7 +35,10 @@ pub use group::{
     has_derived_scope_prefix, is_derived_scope_key, redact_scope_key, validate_group_name,
     validate_group_password,
 };
-pub use identity::{IdentityPaths, canonical_node_id, load_or_generate, load_or_generate_at};
+pub use identity::{
+    CONFIG_DIR_NAME, IdentityPaths, adopt_legacy_file, canonical_node_id, default_key_file,
+    default_key_file_path, key_file_candidates, load_or_generate, load_or_generate_at,
+};
 pub use handshake::{
     HandshakeError, ServeContext, ServerHandshake, any_secret_matches, client_hmac_handshake,
     relay_allowed, relay_open_handshake, server_handshake,

@@ -179,10 +179,10 @@ struct LoginArgs {
     /// Web control plane base URL.
     #[arg(long, default_value = meshly_core_client::auth::DEFAULT_WEB_URL)]
     web_url: String,
-    /// Identity key file; defaults to `<config_dir>/meshly-core/identity.key`.
+    /// Identity key file; defaults to `<config_dir>/meshly/identity.key`.
     #[arg(long)]
     identity: Option<PathBuf>,
-    /// Credential destination; defaults to `<config_dir>/meshly-core/auth.json`.
+    /// Credential destination; defaults to `<config_dir>/meshly/auth.json`.
     #[arg(long)]
     auth_file: Option<PathBuf>,
     /// Print the URL but do not try to open a browser.
@@ -250,7 +250,7 @@ struct AuthStatusArgs {
 
 #[derive(clap::Args, Debug)]
 struct IdArgs {
-    /// Path to identity key file. If omitted, uses `<config_dir>/meshly-core/identity.key`.
+    /// Path to identity key file. If omitted, uses `<config_dir>/meshly/identity.key`.
     #[arg(short, long)]
     identity: Option<PathBuf>,
 

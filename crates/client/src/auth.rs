@@ -1,7 +1,7 @@
 //! Client-side managed auth: local credential storage, `login`/`logout`, and
 //! browser loopback handoff.
 //!
-//! Secrets never enter TOML. The token lives in `<config_dir>/meshly-core/auth.json`
+//! Secrets never enter TOML. The token lives in `<config_dir>/meshly/auth.json`
 //! (`0600`, atomic write) or in `MESHLY_AUTH_TOKEN`. `AuthCredential::File` is
 //! re-read on every control reconnect, so running `login` while the engine is
 //! already connected hot-recovers without a restart.
@@ -133,12 +133,14 @@ impl StoredAuth {
     }
 }
 
-/// `<config_dir>/meshly-core/auth.json`, next to `identity.key`.
+/// `<config_dir>/meshly/auth.json`, next to `identity.key`.
+///
+/// A token stored in `<config_dir>/meshly-core/auth.json` by 0.1.3 or earlier is
+/// adopted (moved) rather than ignored, so an upgrade does not silently sign the
+/// user out.
 pub fn default_auth_path() -> Result<PathBuf> {
-    let base = dirs::config_dir()
-        .context("could not determine the user config directory")?
-        .join("meshly-core");
-    Ok(base.join("auth.json"))
+    let base = dirs::config_dir().context("could not determine the user config directory")?;
+    Ok(meshly_core_common::adopt_legacy_file(&base, "auth.json"))
 }
 
 /// Atomically write `auth.json` with `0600` permissions.
