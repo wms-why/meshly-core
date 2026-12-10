@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tracing::{debug, info, warn};
 
@@ -109,35 +109,50 @@ impl SshHandler {
             "ssh: incoming connection"
         );
 
-        // The handshake owns the first bi-stream; subsequent streams on
-        // the same connection are authenticated by association, which
-        // matches how `[[expose]]` behaves.
-        let (send, recv) = conn.accept_bi().await?;
-        let ctx = ServeContext {
-            service,
-            accepted_secrets: &self.spec.accepted_secrets,
-            server_node_id: self.spec.server_node_id,
-            // v1 has no public SSH: `AuthRelay` is always denied here.
-            public: false,
-        };
-        let (recv, send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
-            ServerHandshake::Authenticated { recv, send } => (recv, send),
-            ServerHandshake::Rejected(why) => {
-                debug!(service, why, "ssh: handshake rejected");
-                return Ok(());
-            }
-        };
-        debug!(service, "ssh: auth ok, bridging to sshd");
-
-        let backend = dial_backend(self.spec.local_addr, BACKEND_CONNECT_TIMEOUT).await?;
-        let stats = bridge(backend, BiStream::new(recv, send)).await?;
-        debug!(
-            service,
-            bytes = stats.a_to_b + stats.b_to_a,
-            "ssh: tunnel closed"
-        );
-        Ok(())
+        // One connection may carry several streams (the server pools
+        // provider connections), so each stream is authenticated on its own.
+        let spec = self.spec.clone();
+        let service = self.spec.name.clone();
+        crate::provider::accept_streams(conn, &service, move |conn, send, recv| {
+            let spec = spec.clone();
+            async move { serve_stream(spec, conn, send, recv).await }
+        })
+        .await
     }
+}
+
+/// Authenticate and bridge exactly one bi-stream to the local `sshd`.
+async fn serve_stream(
+    spec: Arc<SshSpec>,
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+) -> Result<()> {
+    let service = spec.name.as_str();
+    let ctx = ServeContext {
+        service,
+        accepted_secrets: &spec.accepted_secrets,
+        server_node_id: spec.server_node_id,
+        // v1 has no public SSH: `AuthRelay` is always denied here.
+        public: false,
+    };
+    let (recv, send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
+        ServerHandshake::Authenticated { recv, send } => (recv, send),
+        ServerHandshake::Rejected(why) => {
+            debug!(service, why, "ssh: handshake rejected");
+            return Ok(());
+        }
+    };
+    debug!(service, "ssh: auth ok, bridging to sshd");
+
+    let backend = dial_backend(spec.local_addr, BACKEND_CONNECT_TIMEOUT).await?;
+    let stats = bridge(backend, BiStream::new(recv, send)).await?;
+    debug!(
+        service,
+        bytes = stats.a_to_b + stats.b_to_a,
+        "ssh: tunnel closed"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

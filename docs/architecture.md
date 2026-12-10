@@ -98,13 +98,14 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   bi-stream, then bridges raw bytes between a local TCP listener and the QUIC
   stream.
 - **Relay path**: the consumer dials the server on `meshly-core/data`, sends
-  `DataOpen { target_service, target_provider }`; the server dials the provider
-  on `meshly-core/<service>` and hands both split pairs to
-  `common::tunnel::bridge_split`, which copies the request direction unthrottled
-  and the reply direction through the token bucket.
+  `DataOpen { target_service, target_provider }`; the server opens a bi-stream
+to the provider on `meshly-core/<service>` — reusing a pooled connection when
+the provider advertised `"multi-stream"`, dialing fresh otherwise — and hands
+  both split pairs to `common::tunnel::bridge_split`, which copies the request
+  direction unthrottled and the reply direction through the token bucket.
 - **Public HTTP path (v1)**: a visitor requests `https://{uuid}.{base_domain}/…`;
-  `server/src/http.rs` resolves the uuid, dials the provider on
-  `meshly-core/<service>`, writes `AuthRelay` as the first frame, and hands the
+  `server/src/http.rs` resolves the uuid, opens a provider bi-stream through the
+  same `ProviderConnPool`, writes `AuthRelay` as the first frame, and hands the
   bi-stream to a hyper HTTP/1.1 client. The provider accepts `AuthRelay` only
   from its configured `server_node_id` and only for a service that carries
   `uuid`. No meshly client, no HMAC secret, no group token on the visitor side.
@@ -114,7 +115,7 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   capability and answer `Discover` (0x1B) with the caller's own-group
   peer/service snapshot (see "Groups" below).
 
-## Dialling: one connection per stream (today)
+## Dialling: consumer per stream, server per pool
 
 There is **one `Router::accept(meshly-core/<name>, handler)` per `[[expose]]`**
 entry, and the consumer side dials **per forwarded stream**, not per
@@ -130,14 +131,73 @@ entry, and the consumer side dials **per forwarded stream**, not per
   `common::handshake::client_hmac_handshake`.
 - `consume::dial_relay(state, provider_id)` — dials the server on
   `alpn_data()` and sends `DataOpen`.
-- `server::http` dials the provider once per **visitor request** on the same
-  ALPN and runs `common::handshake::relay_open_handshake` (`AuthRelay`, no
-  secret) instead of the HMAC handshake.
 
-So all three paths currently pay a QUIC connection setup per stream; there is
-no long-lived shared data connection to reuse. `[[consume]]`'s long-lived
-state is the control session and the local TCP listener, not a data
-connection.
+`[[consume]]`'s long-lived state is the control session and the local TCP
+listener, not a data connection. The **server** side is pooled
+(`server::pool::ProviderConnPool`): the relay and the public HTTP ingress share
+one cached QUIC connection per `(provider NodeID, service)` instead of dialing
+the provider per forwarded stream. That is safe only because the provider now
+serves many bi-streams per connection, which it advertises at `Hello` time.
+
+### Capability negotiation
+
+`Hello.capabilities` is an additive, optional list (empty lists are not
+serialized, and old servers ignore the field because `Hello` has no
+`deny_unknown_fields`). A client that serves many data streams per connection
+sends `"multi-stream"`; the server records
+`Session.supports_multi_stream` and exposes it as
+`ServerState::provider_supports_multi_stream(provider)`.
+
+- **Advertised** → `ProviderConnPool::open_bi(.., multi_stream = true, ..)`
+  caches and reuses the connection, with one bi-stream per relayed consumer or
+  public request.
+- **Not advertised** (legacy client) → the pool dials a fresh connection per
+  stream and never caches it, because a legacy provider handler accepts exactly
+  one `accept_bi()` per connection.
+
+Both paths are wire-compatible in both directions: an old server ignores the
+capability and keeps dialing per stream, and a new server talking to an old
+client gets no capability and does the same.
+
+### Provider handlers
+
+All three provider handlers (`expose::ExposeHandler`,
+`static_http::StaticHandler`, `ssh::SshHandler`) run
+`client::provider::accept_streams`, which accepts every bi-stream of a
+connection concurrently (bounded by `MAX_STREAMS_PER_CONN`, with the permit
+acquired before `accept_bi()` for backpressure) and runs
+`common::handshake::server_handshake` on each one independently. A rejected or
+failed stream logs and drops **only that stream**: tearing down the connection
+would poison every other consumer sharing it.
+
+### `ProviderConnPool`
+
+- Keyed by `(EndpointId, service)`, default idle TTL 120 s, 4096 entries and a
+  30 s sweep (`DEFAULT_IDLE_TTL`, `DEFAULT_MAX_ENTRIES`,
+  `DEFAULT_SWEEP_INTERVAL`).
+- Single-flight per key: the map stores
+  `Arc<tokio::sync::Mutex<Option<PoolEntry>>>` and no `DashMap` guard is held
+  across an `.await`. Concurrent misses for one key wait for a single dial; a
+  cached healthy connection is reused without holding the mutex during
+  `open_bi()`. A brand-new slot is locked *before* it is inserted, so
+  `sweep()` / `evict_oldest_idle()` (which treat a lockable empty slot as
+  garbage) can never detach the slot a caller is about to fill; every
+  re-attach also checks the slot is still the one in the map.
+- A dead or rejected cached connection is cleared only if it is still the same
+  connection (`stable_id`), then redialed — a fresher connection dialed by a
+  concurrent task is never clobbered.
+- `open_bi()` reports whether the stream came from a cached connection
+  (`PooledStream::reused`). A half-open connection cannot be detected by
+  `open_bi()` — QUIC stream opening is local while credits exist — so the
+  `AuthRelay` caller invalidates it (`invalidate`, also `stable_id`-guarded) and
+  retries once on a fresh dial. An `AuthErr` is never retried.
+- `ServerState` owns the shared `Arc<ProviderConnPool>`
+  (`set_conn_pool`), so session drop, heartbeat expiry, admin kick, group
+  teardown and node revocation evict that provider's entries.
+
+`server::http` keeps the `Connection` inside its `ProviderTunnel` and moves it
+into the task that drives the HTTP/1.1 connection, so the provider connection
+lives for the whole response body — not just until `forward()` returns.
 
 ## Service tables and the shared name namespace
 

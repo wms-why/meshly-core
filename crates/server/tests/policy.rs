@@ -108,6 +108,10 @@ async fn spawn_server(
         .await
         .unwrap();
     policy.set_publish_allowlist(allowlist);
+    let pool = Arc::new(meshly_core_server::pool::ProviderConnPool::new(
+        endpoint.clone(),
+    ));
+    state.set_conn_pool(pool.clone());
     let router = Router::builder(endpoint.clone())
         .accept(
             alpn_control(),
@@ -126,6 +130,7 @@ async fn spawn_server(
                 default_reply_bps,
                 policy,
                 audit,
+                pool,
             },
         )
         .spawn();
@@ -160,6 +165,7 @@ async fn hello(
         client_info: "policy-test/0.1".into(),
         node_label: node_label.map(str::to_string),
         auth_token: None,
+        capabilities: Vec::new(),
     })
     .write_to(&mut send)
     .await

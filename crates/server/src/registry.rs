@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 use crate::policy::{
     PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
 };
+use crate::pool::ProviderConnPool;
 
 /// Display prefix used for ad-hoc groups, whose real name is a derived,
 /// effectively unguessable `scope_key`. Logs and `--status` show
@@ -91,6 +92,11 @@ pub struct ServerState {
     /// `published.len() == publish_max_endpoints - 1` and both insert. Never
     /// held across an `.await`.
     publish_lock: std::sync::Mutex<()>,
+    /// Pooled server → provider connections, shared with the relay and the
+    /// public HTTP ingress. Attached once at startup by `main.rs` (and by
+    /// tests that want pool eviction); `None` means no pooling is wired, in
+    /// which case eviction calls are no-ops.
+    conn_pool: RwLock<Option<Arc<ProviderConnPool>>>,
 }
 
 /// Why a group's credentials were revoked.
@@ -288,16 +294,25 @@ pub struct Session {
     /// Cancelled by the admin plane (kick / rotation / delete / revocation) to
     /// close this QUIC control connection immediately.
     pub cancel: CancellationToken,
+    /// Whether the client advertised [`CAPABILITY_MULTI_STREAM`] in `Hello`.
+    ///
+    /// Legacy clients omit it, which is why this defaults to `false`: their
+    /// provider handlers accept one data stream per connection, so the server
+    /// must not pool them.
+    ///
+    /// [`CAPABILITY_MULTI_STREAM`]: meshly_core_common::protocol::CAPABILITY_MULTI_STREAM
+    pub supports_multi_stream: bool,
 }
 
 impl Session {
-    fn new(node_label: String, caps: CapabilitySet) -> Self {
+    fn new(node_label: String, caps: CapabilitySet, supports_multi_stream: bool) -> Self {
         Self {
             last_heartbeat: Instant::now(),
             node_label,
             auth: None,
             caps,
             cancel: CancellationToken::new(),
+            supports_multi_stream,
         }
     }
 }
@@ -371,7 +386,72 @@ impl ServerState {
             revoked_nodes: DashMap::new(),
             revoked_tokens: DashMap::new(),
             publish_lock: std::sync::Mutex::new(()),
+            conn_pool: RwLock::new(None),
         })
+    }
+
+    /// Attach the shared provider connection pool.
+    ///
+    /// Called once at startup by the server binary, and by tests that assert
+    /// pool eviction on session lifecycle events.
+    pub fn set_conn_pool(&self, pool: Arc<ProviderConnPool>) {
+        match self.conn_pool.write() {
+            Ok(mut slot) => *slot = Some(pool),
+            Err(p) => *p.into_inner() = Some(pool),
+        }
+    }
+
+    /// The attached provider connection pool, if any.
+    pub fn conn_pool(&self) -> Option<Arc<ProviderConnPool>> {
+        match self.conn_pool.read() {
+            Ok(slot) => slot.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Whether `provider` currently holds at least one live session that
+    /// advertised `multi-stream` in `Hello`.
+    ///
+    /// The server only pools a provider's connections when this is `true`:
+    /// a legacy provider accepts a single bi-stream per connection, so a
+    /// shared connection would leave every consumer after the first hanging.
+    pub fn provider_supports_multi_stream(&self, provider: EndpointId) -> bool {
+        let Ok(inner) = self.inner.read() else {
+            return false;
+        };
+        inner.groups.values().any(|group| {
+            group
+                .sessions
+                .get(&provider)
+                .is_some_and(|s| s.supports_multi_stream)
+        })
+    }
+
+    /// Whether `provider` holds any live session, in any group.
+    fn provider_has_session(&self, provider: EndpointId) -> bool {
+        let Ok(inner) = self.inner.read() else {
+            return true;
+        };
+        inner
+            .groups
+            .values()
+            .any(|group| group.sessions.contains_key(&provider))
+    }
+
+    /// Drop every pooled connection for `provider` when it has no session
+    /// left. Called from every path that removes a session.
+    fn evict_pool_if_offline(&self, provider: EndpointId) {
+        if self.provider_has_session(provider) {
+            return;
+        }
+        self.evict_pool(provider);
+    }
+
+    /// Drop every pooled connection for `provider`, unconditionally.
+    fn evict_pool(&self, provider: EndpointId) {
+        if let Some(pool) = self.conn_pool() {
+            pool.evict_provider(provider);
+        }
     }
 
     /// Look up a group by `scope_key`, falling back to its display name.
@@ -433,10 +513,11 @@ impl ServerState {
         caps: CapabilitySet,
         policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
-        self.accept_session_with_auth(scope_key, node, node_label, caps, None, policy)
+        self.accept_session_with_auth(scope_key, node, node_label, caps, None, false, policy)
     }
 
-    /// [`ServerState::accept_session`] with the verified entitlement.
+    /// [`ServerState::accept_session`] with the verified entitlement and the
+    /// provider capabilities advertised in `Hello`.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_session_with_auth(
         &self,
@@ -445,6 +526,7 @@ impl ServerState {
         node_label: String,
         caps: CapabilitySet,
         auth: Option<SessionAuth>,
+        supports_multi_stream: bool,
         policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
         let mut inner = self.inner.write().map_err(|_| SessionReject {
@@ -483,7 +565,7 @@ impl ServerState {
             if is_new_session {
                 decide_new_session(policy, &inner, scope_key, node, &caps)?;
             }
-            group.touch_session_with_caps_auth(node, node_label, caps, auth);
+            group.touch_session_with_caps_auth(node, node_label, caps, auth, supports_multi_stream);
             return Ok(group.clone());
         }
 
@@ -527,7 +609,7 @@ impl ServerState {
             adhoc_display_name(scope_key),
             GroupKind::Adhoc,
         );
-        group.touch_session_with_caps_auth(node, node_label, caps, auth);
+        group.touch_session_with_caps_auth(node, node_label, caps, auth, supports_multi_stream);
         inner.groups.insert(scope_key.to_string(), group.clone());
         tracing::info!(
             group = %group.display_name(),
@@ -760,6 +842,10 @@ impl ServerState {
             }
         }
         if kicked > 0 {
+            // `drop_session` evicted when this was the node's last session;
+            // repeat after the whole loop in case a scoped kick removed only
+            // some of them.
+            self.evict_pool_if_offline(node);
             tracing::warn!(
                 node = %canonical_node_id(&node),
                 kicked,
@@ -835,6 +921,9 @@ impl ServerState {
                 revoked_at: Instant::now(),
             },
         );
+        // A revoked node must not keep a pooled tunnel to a provider: cut the
+        // cache unconditionally, even if a session is still winding down.
+        self.evict_pool(node);
         tracing::warn!(node = %canonical_node_id(&node), reason, "node revoked");
     }
 
@@ -923,6 +1012,7 @@ impl ServerState {
 
     /// Cancel every session and drop every public endpoint of a removed group.
     fn teardown_group(&self, group: &Arc<Group>) {
+        let nodes: Vec<EndpointId> = group.sessions.iter().map(|e| *e.key()).collect();
         for session in group.sessions.iter() {
             session.value().cancel.cancel();
         }
@@ -930,6 +1020,10 @@ impl ServerState {
         group.services.clear();
         self.published
             .retain(|_, entry| entry.scope_key != group.scope_key);
+        // A removed group can be a node's last foothold on this server.
+        for node in nodes {
+            self.evict_pool_if_offline(node);
+        }
     }
 
     /// Cancel every live session of a group without removing the group.
@@ -1172,6 +1266,12 @@ impl ServerState {
                     "garbage-collected public endpoint from dropped session");
             }
         }
+
+        // A provider that is now offline must not keep pooled tunnels: its next
+        // reconnect dials fresh anyway, and a stale connection would make every
+        // relayed stream wait out a dial timeout. This also covers heartbeat
+        // expiry, which funnels through here.
+        self.evict_pool_if_offline(client_id);
 
         if group.kind() != GroupKind::Adhoc {
             return;
@@ -1465,25 +1565,27 @@ impl Group {
         node_label: String,
         caps: CapabilitySet,
     ) {
-        self.touch_session_with_caps_auth(client_id, node_label, caps, None);
+        self.touch_session_with_caps_auth(client_id, node_label, caps, None, false);
     }
 
-    /// Insert/update a session including its verified entitlement.
+    /// Insert/update a session including its verified entitlement and the
+    /// provider capabilities it advertised.
     pub fn touch_session_with_caps_auth(
         &self,
         client_id: EndpointId,
         node_label: String,
         caps: CapabilitySet,
         auth: Option<SessionAuth>,
+        supports_multi_stream: bool,
     ) {
-        let mut entry = self
-            .sessions
-            .entry(client_id)
-            .or_insert_with(|| Session::new(node_label.clone(), caps.clone()));
+        let mut entry = self.sessions.entry(client_id).or_insert_with(|| {
+            Session::new(node_label.clone(), caps.clone(), supports_multi_stream)
+        });
         entry.last_heartbeat = Instant::now();
         entry.node_label = node_label;
         entry.caps = caps;
         entry.auth = auth;
+        entry.supports_multi_stream = supports_multi_stream;
     }
 
     /// Refresh an existing session's heartbeat timestamp.

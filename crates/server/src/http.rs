@@ -98,18 +98,20 @@ use hyper::header::{
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::EndpointId;
+use iroh::endpoint::Connection;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::policy::PolicyEngine;
+use crate::pool::{PooledStream, ProviderConnPool};
 use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
+use meshly_core_common::handshake::{HandshakeError, relay_open_handshake};
 use meshly_core_common::net::IpCidr;
 use meshly_core_common::tunnel::BiStream;
 use meshly_core_common::uuid::validate_public_uuid;
@@ -321,8 +323,10 @@ impl Limits {
 // ---------------------------------------------------------------------------
 
 pub struct HttpIngress {
-    endpoint: Endpoint,
     state: Arc<ServerState>,
+    /// Shared server → provider pool (also attached to `state`), so a public
+    /// request reuses the provider connection a relay stream just opened.
+    pool: Arc<ProviderConnPool>,
     /// Lowercase base domain; no scheme, port or trailing dot.
     base_domain: String,
     /// `https` when the listener terminates TLS, `http` otherwise. Used for
@@ -349,8 +353,8 @@ pub struct HttpIngress {
 /// `policy` is shared with the control/relay gating points; the ingress reads
 /// it per request so policy updates apply immediately.
 pub async fn run(
-    endpoint: Endpoint,
     state: Arc<ServerState>,
+    pool: Arc<ProviderConnPool>,
     cfg: HttpConfig,
     policies: Vec<PublishPolicyConfig>,
     policy: Arc<PolicyEngine>,
@@ -406,8 +410,8 @@ pub async fn run(
         );
     }
     let ingress = Arc::new(HttpIngress {
-        endpoint,
         state,
+        pool,
         base_domain: base_domain.clone(),
         scheme: if tls.is_some() { "https" } else { "http" },
         limits,
@@ -708,7 +712,17 @@ impl HttpIngress {
             }
         };
 
-        let io = TokioIo::new(BiStream::new(tunnel.recv, tunnel.send));
+        // Move the QUIC connection into the task that drives the HTTP/1.1
+        // connection: that task owns the response body (`ForwardBody` keeps
+        // its handle and aborts it on drop), so the provider connection must
+        // outlive `forward()` itself. Dropping it here would tear down a
+        // non-pooled tunnel mid-response.
+        let ProviderTunnel {
+            conn: keepalive,
+            send,
+            recv,
+        } = tunnel;
+        let io = TokioIo::new(BiStream::new(recv, send));
         let (mut sender, conn) =
             match tokio::time::timeout(PROVIDER_TIMEOUT, hyper::client::conn::http1::handshake(io))
                 .await
@@ -730,6 +744,7 @@ impl HttpIngress {
                 }
             };
         let conn_task = tokio::spawn(async move {
+            let _keepalive = keepalive;
             let _ = conn.await;
         });
 
@@ -792,38 +807,88 @@ impl HttpIngress {
         Response::from_parts(resp_parts, BoxBody::new(body))
     }
 
-    /// Dial the provider and run the `AuthRelay` handshake.
-    async fn open_tunnel(&self, provider: EndpointId, service: &str) -> Result<Tunnel> {
-        let alpn = alpn_for_service(service)?;
-        let conn = tokio::time::timeout(
-            PROVIDER_TIMEOUT,
-            self.endpoint.connect(EndpointAddr::new(provider), &alpn),
-        )
-        .await
-        .context("provider connect timed out")?
-        .context("provider connect failed")?;
+    /// Dial the provider (or reuse a pooled connection) and run the
+    /// `AuthRelay` handshake.
+    async fn open_tunnel(&self, provider: EndpointId, service: &str) -> Result<ProviderTunnel> {
+        // A provider that advertised `multi-stream` is pooled: one QUIC
+        // connection serves every visitor, with one bi-stream per request.
+        // Legacy providers keep the one-connection-per-request behaviour.
+        let multi_stream = self.state.provider_supports_multi_stream(provider);
+        open_relay_tunnel(&self.pool, provider, service, multi_stream).await
+    }
+}
 
-        let (mut send, mut recv) = tokio::time::timeout(PROVIDER_TIMEOUT, conn.open_bi())
-            .await
-            .context("open_bi to provider timed out")?
-            .context("open_bi to provider failed")?;
+/// One provider bi-stream that has completed the `AuthRelay` handshake.
+///
+/// The `Connection` is kept (not just the stream) so a pooled connection stays
+/// alive for the whole request: the caller moves it into the task that drives
+/// the HTTP/1.1 connection, which outlives the request head and owns the
+/// response body.
+#[derive(Debug)]
+pub struct ProviderTunnel {
+    pub conn: Connection,
+    pub send: iroh::endpoint::SendStream,
+    pub recv: iroh::endpoint::RecvStream,
+}
+
+/// Open a provider bi-stream and run the `AuthRelay` handshake on it.
+///
+/// A pooled connection can be half-open: QUIC `open_bi()` is local once stream
+/// credits exist, so a dead connection only fails here, during the handshake.
+/// When that happens on a **reused** connection this invalidates it and retries
+/// exactly once on a fresh dial. An `AuthErr` is never retried — the provider
+/// refused on purpose, and a second connection would be refused the same way —
+/// and neither is a failure on a connection that was just dialed.
+///
+/// Public so the cross-crate suites can drive the retry policy without spinning
+/// up the whole TCP/TLS ingress.
+pub async fn open_relay_tunnel(
+    pool: &ProviderConnPool,
+    provider: EndpointId,
+    service: &str,
+    multi_stream: bool,
+) -> Result<ProviderTunnel> {
+    let mut stream = pool
+        .open_bi(provider, service, multi_stream, PROVIDER_TIMEOUT)
+        .await
+        .context("provider tunnel")?;
+    let mut retried = false;
+
+    loop {
+        let PooledStream {
+            conn,
+            mut send,
+            mut recv,
+            reused,
+        } = stream;
 
         // First frame: tell the provider this is a server relay, not an HMAC
         // consumer, then wait for its answer under the provider timeout. The
         // exchange itself lives in `common::handshake`, so the frame order can
         // never drift from the provider's half; its `HandshakeError` already
         // names what went wrong (refusal code, timeout, unexpected frame).
-        meshly_core_common::handshake::relay_open_handshake(&mut send, &mut recv, PROVIDER_TIMEOUT)
-            .await
-            .context("provider relay handshake failed")?;
-
-        Ok(Tunnel { send, recv })
+        match relay_open_handshake(&mut send, &mut recv, PROVIDER_TIMEOUT).await {
+            Ok(()) => return Ok(ProviderTunnel { conn, send, recv }),
+            Err(e) => {
+                let transport_fault =
+                    matches!(e, HandshakeError::Io(_) | HandshakeError::ConnectionLost(_));
+                if reused && transport_fault && !retried {
+                    warn!(
+                        provider = %provider.fmt_short(), service, err = %e,
+                        "public ingress: pooled provider connection is dead; invalidating and redialing once"
+                    );
+                    retried = true;
+                    pool.invalidate(provider, service, &conn).await;
+                    stream = pool
+                        .open_bi(provider, service, multi_stream, PROVIDER_TIMEOUT)
+                        .await
+                        .context("provider tunnel retry")?;
+                    continue;
+                }
+                return Err(anyhow::Error::new(e).context("provider relay handshake failed"));
+            }
+        }
     }
-}
-
-struct Tunnel {
-    send: iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
 }
 
 struct Route {

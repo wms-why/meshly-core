@@ -76,16 +76,27 @@ drop.
 
 ### `AuthRelay` on the tunnel
 
-The ingress dials the provider on `meshly-core/<service>` and writes
-`AuthRelay` (tag `0x07`, empty payload) as the first frame instead of the HMAC
-`AuthHello`. The provider accepts it only when:
+The ingress opens a bi-stream to the provider on `meshly-core/<service>`
+through the shared `server::pool::ProviderConnPool` (one cached connection per
+provider+service when the provider advertised `"multi-stream"`, a fresh
+dial per request otherwise) and writes `AuthRelay` (tag `0x07`, empty payload)
+as the first frame instead of the HMAC `AuthHello`. The provider accepts it only
+when:
 
 - `conn.remote_id()` equals the configured `server_node_id`, **and**
 - the service carries a `uuid`.
 
-Otherwise it answers `AuthErr` (`AUTH_ERR_RELAY_DENIED`) and closes. `[[ssh]]`
-never accepts `AuthRelay`. There is no meshly client, no HMAC secret, and no
-group token on the visitor side.
+Otherwise it answers `AuthErr` (`AUTH_ERR_RELAY_DENIED`) and closes **that
+stream**; a rejected request never closes a shared provider connection.
+`[[ssh]]` never accepts `AuthRelay`. There is no meshly client, no HMAC secret,
+and no group token on the visitor side.
+
+The handshake is also where a half-open pooled connection finally fails: QUIC
+stream opening is local while credits exist, so `open_bi()` can succeed on a
+connection that is already gone. When the handshake fails with an I/O or
+connection-lost error on a *reused* connection, the ingress invalidates that
+entry and retries once on a fresh dial. An `AuthErr` is never retried — the
+provider refused on purpose.
 
 ## Limits and rate limiting
 

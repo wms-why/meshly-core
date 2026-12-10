@@ -29,8 +29,8 @@ use tracing::{debug, info, warn};
 use meshly_core_common::alpn::alpn_control;
 use meshly_core_common::auth::decode_unverified_claims;
 use meshly_core_common::protocol::{
-    CAPABILITY_DISCOVER, Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo, Register,
-    RegisterOk, Subscribe, SubscribeOk,
+    CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, Discover, DiscoverOk, Frame, Hello, HelloOk,
+    PeerInfo, Register, RegisterOk, Subscribe, SubscribeOk,
 };
 
 use crate::status::{self, AuthStatus, ControlState, RuntimeStatus};
@@ -152,13 +152,16 @@ pub async fn register_with_server(
         .await
         .context("connect to server control plane")?;
 
-    // 1. Hello.
+    // 1. Hello. `multi-stream` says this client's provider handlers serve
+    //    many data streams per QUIC connection, so the server may pool the
+    //    connection instead of dialing one per relayed stream.
     let (mut send, mut recv) = conn.open_bi().await?;
     Frame::Hello(Hello {
         group_token: registration.scope_key.clone(),
         client_info: registration.client_info.clone(),
         node_label: registration.node_label.clone(),
         auth_token: auth_token.map(str::to_string),
+        capabilities: vec![CAPABILITY_MULTI_STREAM.to_string()],
     })
     .write_to(&mut send)
     .await?;

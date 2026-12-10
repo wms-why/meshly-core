@@ -332,7 +332,7 @@ Control-plane tags (`0x10..=0x1F`):
 
 | Tag | Constant | Purpose |
 | --- | --- | --- |
-| `0x10` | `CONTROL_HELLO` | group token, client info, node label, optional entitlement token |
+| `0x10` | `CONTROL_HELLO` | group token, client info, node label, optional entitlement token, optional provider capabilities |
 | `0x11` | `CONTROL_HELLO_OK` | session id, capabilities (`"discover"`), `authenticated` |
 | `0x12` | `CONTROL_REGISTER` | register one service (`name`, `kind`, `requires_service_secret`) |
 | `0x13` | `CONTROL_REGISTER_OK` | registration accepted |
@@ -350,13 +350,37 @@ Control-plane tags (`0x10..=0x1F`):
 Adding a tag means: a `Frame` variant, an `encode_payload` arm, a `decode` arm,
 and an entry in `frame_round_trip_all_variants` in `common/src/protocol.rs`.
 
+### Provider capabilities (`Hello.capabilities`)
+
+`Hello` carries an optional `capabilities` list. It is additive and
+bidirectional-compatible by construction:
+
+- An old server ignores it — `Hello` has no `deny_unknown_fields`.
+- An old client omits it, and an empty list is never serialized
+  (`skip_serializing_if = "Vec::is_empty"`), so a legacy `Hello` payload keeps
+  exactly the bytes it always had.
+
+`"multi-stream"` (`CAPABILITY_MULTI_STREAM`) means the provider's handlers run
+`client::provider::accept_streams`: up to `MAX_STREAMS_PER_CONN` bi-streams are
+served concurrently per QUIC connection, each with its own
+`server_handshake`. The server records the advertised set on
+`Session.supports_multi_stream` and reads it through
+`ServerState::provider_supports_multi_stream(provider)`.
+
+`server::pool::ProviderConnPool` only caches connections for providers that
+advertised the capability; for a legacy session it dials a fresh connection per
+stream and never stores it, because those handlers accept exactly one
+`accept_bi()` per connection. Old server + new client and new server + old
+client both degrade to per-stream dials, so no negotiation failure can hang a
+relay or a public request.
+
 ### ALPN scheme
 
 | ALPN | Path | Owner |
 | --- | --- | --- |
 | `meshly-core/control` | client → server | control plane |
 | `meshly-core/data` | client → server | relay fallback (`DataOpen`) |
-| `meshly-core/<svc>` | client ↔ client | direct P2P, and the server → provider dial for public HTTP |
+| `meshly-core/<svc>` | client ↔ client | direct P2P, plus the server → provider dial for the relay and public HTTP (pooled when the provider advertises `"multi-stream"`) |
 
 `<svc>` must match `[a-z0-9-]{1,32}` and must not be reserved (`control`,
 `data`, `status`, `reload`, `admin`, `metrics`, `ping`). Validation lives in
@@ -390,6 +414,11 @@ provider handlers (`expose`, `static_http`, `ssh`) call it; the consumer half is
 `common::handshake::client_hmac_handshake` and the server's own relay leg is
 `common::handshake::relay_open_handshake`. One module owns the frame order, so
 `AuthHello`/`AuthRelay` can never drift between the two ends.
+
+Every bi-stream is authenticated on its own, including streams on a pooled
+server → provider connection. A refused stream (bad proof, `AuthRelay` denied,
+unexpected first frame) answers `AuthErr` and shuts down **that stream only**;
+the connection stays open for the other consumers sharing it.
 
 `AuthErr` codes (`0x04` payload / `AuthErr` frame):
 

@@ -65,6 +65,11 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
         clock_skew_secs: 300,
     });
 
+    let pool = Arc::new(meshly_core_server::pool::ProviderConnPool::new(
+        server.clone(),
+    ));
+    state.set_conn_pool(pool.clone());
+
     let router = Router::builder(server.clone())
         .accept(
             alpn_control(),
@@ -88,6 +93,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
                 default_reply_bps: None,
                 policy: policy.clone(),
                 audit: AuditLog::new(),
+                pool,
             },
         )
         .spawn();

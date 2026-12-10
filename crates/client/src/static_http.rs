@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
@@ -66,50 +66,66 @@ impl StaticHandler {
         info!(service = %self.spec.name, remote = %conn.remote_id().fmt_short(),
             "static: incoming connection");
 
-        // 1. Accept the first stream and run the shared handshake. This
-        //    accepts both the HMAC path (group consumers) and, when the
-        //    service is public, the server relay path (`AuthRelay`) — the
-        //    latter is what makes https://{uuid}.{domain} work without a
-        //    shared secret.
-        let (send, recv) = conn.accept_bi().await?;
-        let ctx = ServeContext {
-            service: &self.spec.name,
-            accepted_secrets: &self.spec.accepted_secrets,
-            server_node_id: self.spec.server_node_id,
-            public: self.spec.public,
-        };
-        let (recv, mut send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
-            ServerHandshake::Authenticated { recv, send } => (recv, send),
-            ServerHandshake::Rejected(why) => {
-                debug!(service = %self.spec.name, why, "static: handshake rejected");
-                return Ok(());
-            }
-        };
-        debug!(service = %self.spec.name, "static: auth ok");
+        // A pooled server→provider connection carries several visitors, so
+        // each bi-stream runs its own handshake and its own HTTP loop.
+        let spec = self.spec.clone();
+        let service = self.spec.name.clone();
+        crate::provider::accept_streams(conn, &service, move |conn, send, recv| {
+            let spec = spec.clone();
+            async move { serve_stream(spec, conn, send, recv).await }
+        })
+        .await
+    }
+}
 
-        // 2. Serve HTTP requests on this bi-stream until the peer closes.
-        //    HTTP/1.1 keeps the connection open by default; we loop serving
-        //    requests until EOF.
-        // Wrap the recv half in a BufReader so the per-byte parser
-        // amortises syscalls: each `fill_buf` returns whatever is
-        // already buffered, and `consume` advances without losing data.
-        let mut recv = BufReader::new(recv);
-        loop {
-            match serve_one(&self.spec, &mut send, &mut recv).await {
-                Ok(true) => continue, // served successfully, keep going
-                Ok(false) => break,   // peer closed; stop
-                Err(e) => {
-                    warn!(service = %self.spec.name, err = %e,
-                        "static: serve_one failed; closing stream");
-                    break;
-                }
+/// Authenticate and serve HTTP/1.1 on exactly one bi-stream.
+async fn serve_stream(
+    spec: Arc<StaticSpec>,
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+) -> Result<()> {
+    // 1. Run the shared handshake. This accepts both the HMAC path (group
+    //    consumers) and, when the service is public, the server relay path
+    //    (`AuthRelay`) — the latter is what makes https://{uuid}.{domain}
+    //    work without a shared secret.
+    let ctx = ServeContext {
+        service: &spec.name,
+        accepted_secrets: &spec.accepted_secrets,
+        server_node_id: spec.server_node_id,
+        public: spec.public,
+    };
+    let (recv, mut send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
+        ServerHandshake::Authenticated { recv, send } => (recv, send),
+        ServerHandshake::Rejected(why) => {
+            debug!(service = %spec.name, why, "static: handshake rejected");
+            return Ok(());
+        }
+    };
+    debug!(service = %spec.name, "static: auth ok");
+
+    // 2. Serve HTTP requests on this bi-stream until the peer closes.
+    //    HTTP/1.1 keeps the connection open by default; we loop serving
+    //    requests until EOF.
+    // Wrap the recv half in a BufReader so the per-byte parser
+    // amortises syscalls: each `fill_buf` returns whatever is
+    // already buffered, and `consume` advances without losing data.
+    let mut recv = BufReader::new(recv);
+    loop {
+        match serve_one(&spec, &mut send, &mut recv).await {
+            Ok(true) => continue, // served successfully, keep going
+            Ok(false) => break,   // peer closed; stop
+            Err(e) => {
+                warn!(service = %spec.name, err = %e,
+                    "static: serve_one failed; closing stream");
+                break;
             }
         }
-
-        let _ = send.shutdown().await;
-        info!(service = %self.spec.name, "static: stream closed");
-        Ok(())
     }
+
+    let _ = send.shutdown().await;
+    info!(service = %spec.name, "static: stream closed");
+    Ok(())
 }
 
 /// Result of `serve_one`:

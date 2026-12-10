@@ -2090,6 +2090,7 @@ dependencies = [
 name = "meshly-core-e2e"
 version = "0.1.2"
 dependencies = [
+ "anyhow",
  "iroh",
  "meshly-core-client",
  "meshly-core-common",
