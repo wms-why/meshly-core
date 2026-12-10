@@ -1,4 +1,4 @@
-//! P6 client auth CLI: token login, status, logout, and handoff exchange.
+//! Managed-auth client CLI: token login, status, logout, and handoff exchange.
 //!
 //! These tests never touch the user's real `auth.json`: every command is
 //! given an explicit `--auth-file` under a `tempdir`.

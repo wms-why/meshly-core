@@ -1,7 +1,7 @@
 //! Offline verification of web-issued entitlement tokens.
 //!
-//! Contract shared with `meshly-web/src/features/mesh/entitlement-token.ts`
-//! (P5): a compact three-segment token
+//! Contract shared with `meshly-web/src/features/mesh/entitlement-token.ts`:
+//! a compact JWS, i.e. three base64url segments
 //!
 //! ```text
 //! base64url_nopad({"alg":"EdDSA","typ":"meshly-entitlement","v":1})

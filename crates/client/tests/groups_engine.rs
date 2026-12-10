@@ -1,4 +1,4 @@
-//! P1.7 end-to-end engine tests.
+//! Node-group end-to-end engine tests.
 //!
 //! These run the real [`meshly_core_client::run`] engine against a real
 //! `ControlHandler`/`ServerState` (or a scripted old server), over a shared

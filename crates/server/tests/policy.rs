@@ -1,4 +1,4 @@
-//! P2 policy integration tests: the three gating points, publish admission,
+//! Local-policy integration tests: the three gating points, publish admission,
 //! quotas, audit counters, and backward compatibility.
 //!
 //! The server binary has no `[lib]` target, so the private modules are
@@ -169,7 +169,7 @@ async fn hello(
     node_label: Option<&str>,
 ) -> (Connection, Result<HelloOk, (u16, String)>) {
     let conn = endpoint
-        .connect(server.addr(), b"meshly-core/control")
+        .connect(server.addr(), &alpn_control())
         .await
         .expect("connect control plane");
     let (mut send, mut recv) = conn.open_bi().await.expect("open hello stream");

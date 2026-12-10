@@ -174,7 +174,7 @@ struct Policy {
 
 struct Limits {
     global: Arc<Semaphore>,
-    /// Live policy, read per request so a P3/P4 `PolicyEngine::replace`
+    /// Live policy, read per request so a `PolicyEngine::replace`
     /// immediately changes the per-uuid ceiling. Never frozen at startup.
     policy: Arc<PolicyEngine>,
     per_uuid: DashMap<String, Arc<Semaphore>>,

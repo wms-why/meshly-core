@@ -131,7 +131,7 @@ pub async fn run(
     run_with_auth(config, crate::auth::AuthCredential::None, cancel, events).await
 }
 
-/// [`run`] with an explicit P6 credential source.
+/// [`run`] with an explicit managed-auth credential source.
 ///
 /// `AuthCredential::File` is re-read before every control reconnect, so a
 /// `login` performed while the engine is running is picked up without a

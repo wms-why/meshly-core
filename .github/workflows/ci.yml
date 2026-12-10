@@ -21,6 +21,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # Architectural gates (AGENTS.md R1-R3). Runs before the slow jobs so a
+      # stray ALPN literal or phase tag fails in seconds instead of minutes.
+      - name: architectural gates
+        run: ./scripts/check-arch.sh
       - run: cargo test --workspace
       # AGENTS.md documents this exact form: test targets carry pre-existing
       # dead-code warnings, so `--all-targets` is not part of the gate.

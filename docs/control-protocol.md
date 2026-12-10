@@ -1,9 +1,17 @@
-# meshly-core admin control protocol (v1)
+# meshly-core control protocols (v1)
 
-Status: implemented in P4 (`crates/common/src/admin.rs`,
-`crates/server/src/admin.rs`, `crates/server/src/ctl.rs`). This file is the
-normative wire contract for the web control plane (`meshly-web`, TypeScript)
-and any custom client.
+This file covers the two control planes meshly-core speaks:
+
+- **Part A — the admin (HTTPS) control plane**, sections 1–6 below: inbound
+  HTTPS from the web control plane to the server.
+- **Part B — the QUIC control plane**, section 7: the frames, tags, ALPNs and
+  data-plane authentication used by every meshly client and server. Read this
+  part when you add a frame, an ALPN, or debug a tunnel that never opens.
+
+Status of Part A: implemented in `crates/common/src/admin.rs`,
+`crates/server/src/admin.rs`, `crates/server/src/ctl.rs`. It is the normative
+wire contract for the web control plane (`meshly-web`, TypeScript) and any
+custom client.
 
 The admin plane is **inbound HTTPS from the control plane to the server**
 (decision 7). The web never sits on the data path: if it disappears, groups,
@@ -287,3 +295,115 @@ meshly-core-server ctl \
 file containing it. `ctl` prints the response body verbatim (pure JSON on
 stdout), exits `0` on `2xx` and `1` otherwise, and never requires a
 `server.toml` when `--socket`/`--url` is given.
+
+## 7. The QUIC control plane (Part B)
+
+Every meshly client connects to the server on a QUIC connection whose ALPN is
+`meshly-core/control`; the data plane rides separate connections (see
+"ALPN scheme" below). Frames are identical on both planes and are defined in
+`common::protocol`.
+
+### Framing
+
+```text
+[tag: u8][len: u16 LE][payload: len bytes]
+MAX_FRAME_PAYLOAD = 32 KiB        # 32768
+```
+
+`len` counts payload bytes only. A payload over the cap is a decode error, not a
+truncation. **After `AuthOk` on a data-plane stream, that stream carries raw
+bytes — no framing at all.** Only the first frame(s) of a stream are framed.
+
+### Tags
+
+Data-plane tags (`0x01..=0x0F`):
+
+| Tag | Constant | Direction | Purpose |
+| --- | --- | --- | --- |
+| `0x01` | `DATA_AUTH_NONCE` | provider → consumer | server/provider-issued nonce |
+| `0x02` | `DATA_AUTH_PROOF` | consumer → provider | HMAC proof over `service ‖ nonce` |
+| `0x03` | `DATA_AUTH_OK` | provider → consumer | authenticated, raw bytes follow |
+| `0x04` | `DATA_AUTH_ERR` | provider → consumer | rejection, payload is an `AuthErr` code |
+| `0x05` | `DATA_OPEN` | consumer → server | relay handshake: `{ target_service, target_provider }` |
+| `0x06` | `DATA_AUTH_HELLO` | consumer → provider | trigger the provider's `accept_bi()` before the nonce |
+| `0x07` | `DATA_AUTH_RELAY` | server → provider | relayed public-HTTP peer; empty payload, replaces `AuthHello` |
+
+Control-plane tags (`0x10..=0x1F`):
+
+| Tag | Constant | Purpose |
+| --- | --- | --- |
+| `0x10` | `CONTROL_HELLO` | group token, client info, node label, optional entitlement token |
+| `0x11` | `CONTROL_HELLO_OK` | session id, capabilities (`"discover"`), `authenticated` |
+| `0x12` | `CONTROL_REGISTER` | register one service (`name`, `kind`, `requires_service_secret`) |
+| `0x13` | `CONTROL_REGISTER_OK` | registration accepted |
+| `0x14` | `CONTROL_SUBSCRIBE` | resolve a service name to a provider NodeID |
+| `0x15` | `CONTROL_SUBSCRIBE_OK` | canonical 64-hex provider NodeID |
+| `0x16` | `CONTROL_HEARTBEAT` | both directions |
+| `0x17` | `CONTROL_PUBLISH` | publish a registered service at a public uuid |
+| `0x18` | `CONTROL_PUBLISH_OK` | accepted, carries the public URL |
+| `0x19` | `CONTROL_UNPUBLISH` | revoke one published service |
+| `0x1A` | `CONTROL_UNPUBLISH_OK` | revoke accepted |
+| `0x1B` | `CONTROL_DISCOVER` | this group's online peers and their services |
+| `0x1C` | `CONTROL_DISCOVER_OK` | the group snapshot answering a `Discover` |
+| `0x1F` | `CONTROL_ERROR` | `{ code, message }` |
+
+Adding a tag means: a `Frame` variant, an `encode_payload` arm, a `decode` arm,
+and an entry in `frame_round_trip_all_variants` in `common/src/protocol.rs`.
+
+### ALPN scheme
+
+| ALPN | Path | Owner |
+| --- | --- | --- |
+| `meshly-core/control` | client → server | control plane |
+| `meshly-core/data` | client → server | relay fallback (`DataOpen`) |
+| `meshly-core/<svc>` | client ↔ client | direct P2P, and the server → provider dial for public HTTP |
+
+`<svc>` must match `[a-z0-9-]{1,32}` and must not be reserved (`control`,
+`data`, `status`, `reload`, `admin`, `metrics`, `ping`). Validation lives in
+`common::alpn::validate_service_name`; the only place the `meshly-core/` bytes
+are constructed is `crates/common/src/alpn.rs`. Everything else calls
+`alpn_control()`, `alpn_data()` or `alpn_for_service(<svc>)` — a hardcoded
+literal is a CI error (`scripts/check-arch.sh`, rule R3).
+
+### Data-plane authentication
+
+Two first frames are accepted on a fresh bi-stream:
+
+- **`AuthHello`** (`0x06`) → the HMAC exchange. Required for every group
+  consumer, on the direct path and on the relay path.
+- **`AuthRelay`** (`0x07`) → the server relaying a public HTTP request.
+  Accepted only when `conn.remote_id()` equals the configured
+  `server_node_id` **and** the service has a `uuid`; otherwise the provider
+  answers `AuthErr` (`AUTH_ERR_RELAY_DENIED`) and closes. `[[ssh]]` never
+  accepts it.
+
+The HMAC is:
+
+```text
+HMAC_SHA256(key = shared_secret, msg = service_name ‖ nonce)
+```
+
+It is always **service-bound**, so a proof for service A cannot be replayed
+against service B. Comparison is constant-time (`subtle::ConstantTimeEq`).
+`client::handshake::server_handshake` implements both paths and all three
+provider handlers (`expose`, `static_http`, `ssh`) call it.
+
+`AuthErr` codes (`0x04` payload / `AuthErr` frame):
+
+| Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `AUTH_ERR_OK` | accepted |
+| `1` | `AUTH_ERR_BAD_PROOF` | generic bad HMAC proof |
+| `2` | `AUTH_ERR_NO_NONCE` | nonce missing or already consumed |
+| `3` | `AUTH_ERR_TIMEOUT` | provider timed out waiting for the proof |
+| `4` | `AUTH_ERR_SHUTDOWN` | provider is shutting down |
+| `5` | `AUTH_ERR_WRONG_SERVICE` | service name in the proof does not match the bound ALPN |
+| `6` | `AUTH_ERR_RELAY_DENIED` | `AuthRelay` from a non-server NodeID, or for a non-public service |
+| `7` | `AUTH_ERR_AUTH_REQUIRED` | the session must authenticate first (managed auth) |
+| `8` | `AUTH_ERR_CAPABILITY_DENIED` | policy does not grant the capability |
+
+Control-plane errors use `CONTROL_ERROR` with a `u16` code (`6` auth required,
+`7` capability denied, `8` quota exceeded, `9` scope revoked, `10` ad-hoc/group
+rejected); see `crates/common/src/protocol.rs` for the full list and
+[`policy-and-licensing.md`](policy-and-licensing.md) for which gate produces
+which.

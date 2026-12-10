@@ -2,9 +2,9 @@
 //!
 //! One [`PolicyEngine`] is shared by the three gating points
 //! ([`crate::control::ControlHandler`] twice and [`crate::relay::RelayHandler`]
-//! once). P2 only loads the local `[policy]` section; P3 (licence) and P4
-//! (remote bundle) will swap the document in place, which is why the engine is
-//! an `Arc<RwLock<Policy>>` rather than a value threaded through call sites.
+//! once). The base document starts as the local `[policy]` section and a
+//! licence or a remote bundle swaps it in place, which is why the engine is an
+//! `Arc<RwLock<Policy>>` rather than a value threaded through call sites.
 //!
 //! The engine answers three shapes of question:
 //!
@@ -40,7 +40,7 @@ pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Read-mostly policy holder.
 ///
-/// It keeps the **base** policy (local TOML today, remote bundle in P4), the
+/// It keeps the **base** policy (local TOML or a remote bundle), the
 /// **licence**, and whether the operator expressed an explicit capability set,
 /// and derives the effective policy from all three on every read.
 ///
@@ -56,12 +56,13 @@ pub struct PolicyEngine {
     /// limits; under `"allowlist"` they are the admission key. Shared so a
     /// remote policy bundle and `--status` see the same rows.
     publish_allowlist: RwLock<Vec<PublishPolicyConfig>>,
-    /// `true` when the base capability set is an explicit operator/P4 choice,
+    /// `true` when the base capability set is an explicit operator choice,
     /// including an explicit set equal to the Free defaults (which must then
     /// **not** be elevated by a licence).
     explicit_capabilities: AtomicBool,
     clock: ClockFn,
-    /// P6 entitlement enforcement. `Off` by default, so an upgrade never
+    /// Managed-auth entitlement enforcement. `Off` by default, so an upgrade
+    /// never
     /// starts gating relay/publish without an explicit `[auth]` section.
     auth: RwLock<ServerAuthConfig>,
 }
@@ -113,8 +114,9 @@ impl std::fmt::Debug for PolicyEngine {
 /// The identity a decision is evaluated for.
 #[derive(Debug, Clone)]
 pub struct SessionCtx {
-    /// The session's NodeID; used by P3/P4 for per-principal licences and by
-    /// audit callers. P2 gating itself only needs the capability snapshot.
+    /// The session's NodeID; used for per-principal licences and by
+    /// audit callers. The gating decision itself only needs the capability
+    /// snapshot.
     #[allow(dead_code)]
     pub node_id: EndpointId,
     /// The session's group scope key. Never logged whole.
@@ -122,7 +124,7 @@ pub struct SessionCtx {
     pub scope_key: String,
     /// The capability snapshot handed out when the session was accepted.
     pub caps: CapabilitySet,
-    /// P6 verified entitlement, when the client presented a valid token.
+    /// Verified entitlement, when the client presented a valid token.
     pub auth: Option<SessionAuth>,
     /// Whether `auth.jti` is in the server's revocation table. The caller
     /// checks it so this module does not need `ServerState`.
@@ -327,8 +329,8 @@ impl PolicyEngine {
         self.license_state().snapshot()
     }
 
-    /// Replace the licence state (startup, `license install`, P4 updates).
-    #[allow(dead_code)] // exercised by tests today; P4 swaps it at runtime
+    /// Replace the licence state (startup, `license install`, admin updates).
+    #[allow(dead_code)] // exercised by tests today; the admin path swaps it live
     pub fn set_license(&self, license: LicenseState) {
         match self.license.write() {
             Ok(mut guard) => *guard = license,
@@ -354,12 +356,12 @@ impl PolicyEngine {
         changed
     }
 
-    /// Replace the **base** policy (P4 remote bundle). The licence is
+    /// Replace the **base** policy (remote bundle). The licence is
     /// untouched, and the effective policy is recomputed from both.
     ///
     /// A remote bundle is authoritative, so its capability set becomes
     /// explicit: the licence can intersect it but never widen it.
-    #[allow(dead_code)] // used by tests now, by the P4 policy source later
+    #[allow(dead_code)] // used by tests now, by the remote policy source later
     pub fn replace(&self, policy: Policy) {
         match self.base.write() {
             Ok(mut guard) => *guard = policy,
@@ -407,7 +409,7 @@ impl PolicyEngine {
             return Decision::Deny(DenyReason::QuotaExceeded);
         }
 
-        // P6: managed relay/publish need a valid, unexpired, unrevoked token
+        // Managed auth: relay/publish need a valid, unexpired, unrevoked token
         // whose scopes contain the capability. `Mesh` never enters this block.
         if cap != Capability::Mesh
             && self.auth_required()
@@ -498,8 +500,8 @@ impl PolicyEngine {
     /// ceiling. A `local_requested` of 0 is treated as 1 to avoid a semaphore
     /// that admits nothing (the config validators reject 0 anyway).
     ///
-    /// The public ingress calls this on every request, so a P3/P4 policy
-    /// update applies to the next request without a restart.
+    /// The public ingress calls this on every request, so a licence or admin
+    /// policy update applies to the next request without a restart.
     pub fn effective_publish_max_conns(&self, local_requested: u32) -> u32 {
         let requested = if local_requested == 0 {
             1
@@ -908,7 +910,7 @@ mod tests {
         assert!(!current.capabilities.contains(Capability::Publish));
     }
 
-    // -- P3 licence -------------------------------------------------------
+    // -- offline licence --------------------------------------------------
 
     fn license_payload(
         mode: ServerMode,

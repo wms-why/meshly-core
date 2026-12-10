@@ -141,7 +141,7 @@ async fn real_main() -> Result<ExitCode> {
     let groups_policy = cfg.groups_policy.clone().unwrap_or_default();
     let state = registry::ServerState::new(&cfg.groups, &groups_policy, &rate_overrides);
 
-    // P2 policy: local `[policy]` when present, Free standalone otherwise.
+    // Local policy: `[policy]` when present, Free standalone otherwise.
     let policy_doc = match cfg.policy.as_ref() {
         Some(local) => local.to_policy().context("resolve [policy]")?,
         None => meshly_core_common::policy::Policy::default_free(),
@@ -152,7 +152,7 @@ async fn real_main() -> Result<ExitCode> {
         publish_admission = ?policy_doc.publish_admission,
         "policy loaded"
     );
-    // P3 licence: loaded before the policy engine so the very first decision
+    // Offline licence: loaded before the policy engine so the very first decision
     // already sees the effective (base ⊓ licence) policy. A missing, expired
     // or invalid licence is never fatal: the server runs Free standalone.
     let (license_state, license_path) =
@@ -170,9 +170,9 @@ async fn real_main() -> Result<ExitCode> {
         policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
     policy.set_publish_allowlist(cfg.publish.clone());
 
-    // P6: resolve `[auth]` once. `mode = "off"` (the default) keeps the
-    // pre-P6 behaviour, but a configured key still lets Gate 1 report
-    // `authenticated` for an optional token.
+    // Managed auth: resolve `[auth]` once. `mode = "off"` (the default) keeps
+    // the unauthenticated behaviour, but a configured key still lets Gate 1
+    // report `authenticated` for an optional token.
     if let Some(auth) = &cfg.auth {
         let verifying_key = match auth.public_key.as_ref() {
             Some(hex) => Some(
@@ -194,7 +194,8 @@ async fn real_main() -> Result<ExitCode> {
         );
     }
 
-    // P4: restore the last managed bundle before anything can connect. No TTL
+    // Remote bundle: restore the last applied one before anything can connect.
+    // No TTL
     // and no expiry: the file is authoritative until a newer `rev` arrives.
     // Local admin and the persisted bundle are on by default (Free capability
     // `admin`), even without an `[admin]` section. An explicit section must
@@ -352,7 +353,7 @@ async fn real_main() -> Result<ExitCode> {
         Duration::from_secs(license::LICENSE_MONITOR_INTERVAL_SECS),
     ));
 
-    // P4 admin control plane (local socket / loopback + managed remote).
+    // Admin control plane (local socket / loopback + managed remote).
     let admin_cancel = tokio_util::sync::CancellationToken::new();
     let admin_tasks = match (&admin_listeners, &policy_store) {
         (Some(listeners), Some(store)) => {

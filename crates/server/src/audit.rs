@@ -1,7 +1,8 @@
 //! In-memory audit log and denial counters.
 //!
-//! P2 records policy denials; P3 adds retention, P4 exposes the log over the
-//! admin API (`GET /admin/v1/audit?since=<cursor>`). The shape is therefore
+//! Policy denials are recorded here; the retention window comes from the
+//! effective policy, and the admin API exposes the log
+//! (`GET /admin/v1/audit?since=<cursor>`). The shape is therefore
 //! deliberately pull-friendly: every event has a monotonic `seq`, and
 //! [`AuditLog::events_since`] answers "everything after this cursor".
 //!
@@ -215,7 +216,7 @@ impl AuditLog {
 
     /// Every retained event with `seq > cursor`, oldest first.
     ///
-    /// This is the P4 `GET /admin/v1/audit?since=<cursor>` primitive. An
+    /// This is the `GET /admin/v1/audit?since=<cursor>` primitive. An
     /// unknown/stale cursor simply yields the whole buffer, which is a
     /// superset — safe for a puller that replays by `seq`.
     pub fn events_since(&self, cursor: u64) -> Vec<AuditEvent> {

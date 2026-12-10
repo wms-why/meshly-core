@@ -59,7 +59,7 @@ pub struct ControlHandler {
     pub config: ControlConfig,
     /// Capability/quota decisions for gates 1 and 2.
     pub policy: Arc<PolicyEngine>,
-    /// Denial counters for `--status` / the P4 admin snapshot.
+    /// Denial counters for `--status` / the admin snapshot.
     pub audit: Arc<AuditLog>,
 }
 
@@ -114,7 +114,8 @@ impl ControlHandler {
         // operations later.
         let caps = self.policy.session_caps();
 
-        // P6 Gate 1: a bad/expired/revoked/foreign token never rejects the
+        // Gate 1, managed auth: a bad/expired/revoked/foreign token never rejects
+        // the
         // Hello — it just leaves the session unauthenticated (mesh-only under
         // `[auth] required`). Never log the token itself.
         let auth_cfg = self.policy.auth_config();

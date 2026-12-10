@@ -9,7 +9,7 @@
 //! Group lifecycle ([`GroupKind`]):
 //!
 //! - `Static` — from a `[[group]]` row; lives for the process lifetime.
-//! - `Managed` — reserved for the P4 Admin API; persistent.
+//! - `Managed` — created by the admin API; persistent.
 //! - `Adhoc` — created on the first `Hello` for an unknown `scope_key` when
 //!   `[groups].allow_adhoc = true`, and atomically reclaimed when its last
 //!   session drops.
@@ -66,7 +66,7 @@ pub struct ServerState {
     /// `Arc<AtomicU64>` rate handle the writer reads each refill.
     relay_rates: DashMap<u64, Arc<AtomicU64>>,
     /// Per-consumer reply-rate overrides. Starts from `[[relay.rate_override]]`
-    /// and is updated live by the P4 admin `set_relay_rate` command.
+    /// and is updated live by the admin `set_relay_rate` command.
     relay_rate_overrides: DashMap<EndpointId, u64>,
     /// Public HTTP endpoints, keyed by uuid. **Global**, not per group:
     /// a uuid is a DNS label on one base domain, so two groups must not
@@ -80,10 +80,10 @@ pub struct ServerState {
     /// `allow_adhoc = true`, so a rotated password cannot silently re-create
     /// an orphaned group for clients still holding the old one.
     revoked_scopes: DashMap<String, RevocationEntry>,
-    /// Revoked nodes (P4 admin). Checked before admitting a session and before
+    /// Revoked nodes (admin API). Checked before admitting a session and before
     /// relaying, and enforced until `expires_at` (if any).
     revoked_nodes: DashMap<EndpointId, RevocationRecord>,
-    /// Revoked legacy tokens by `scope_key` (P4 admin).
+    /// Revoked legacy tokens by `scope_key` (admin API).
     revoked_tokens: DashMap<String, RevocationRecord>,
     /// Serialises the "count published endpoints, decide, then insert" step.
     ///
@@ -97,7 +97,7 @@ pub struct ServerState {
 #[derive(Debug, Clone)]
 pub struct RevocationEntry {
     pub reason: String,
-    /// When the revocation happened. Kept for the P4 Admin API, which will
+    /// When the revocation happened. Kept for the admin API, which will
     /// report rotation history.
     #[allow(dead_code)]
     pub revoked_at: Instant,
@@ -149,8 +149,8 @@ pub struct PublishedEndpoint {
 pub enum GroupKind {
     /// Pre-registered with a `[[group]]` row.
     Static,
-    /// Registered by the P4 Admin API and persisted there.
-    #[allow(dead_code)] // constructed by the admin path in a later phase
+    /// Registered by the admin API and persisted there.
+    #[allow(dead_code)] // constructed by the admin path
     Managed,
     /// Created on demand for an unknown `scope_key`.
     Adhoc,
@@ -219,7 +219,7 @@ pub struct Group {
     /// The identifier clients present in `Hello.group_token`. Unique.
     pub scope_key: String,
     /// Human-readable name for logs and `--status`. For ad-hoc groups this is
-    /// a redacted prefix, never the full key. Interior-mutable so the P4 admin
+    /// a redacted prefix, never the full key. Interior-mutable so the admin
     /// can promote an ad-hoc group to managed and rename it in place.
     display_name: RwLock<String>,
     /// Lifecycle kind. Interior-mutable for the same reason.
@@ -276,7 +276,7 @@ pub struct Session {
     /// The `Hello.node_label`, or the client's `client_info` when it did not
     /// send one. Never a secret.
     pub node_label: String,
-    /// The verified P6 entitlement, when the client presented a valid token.
+    /// The verified entitlement, when the client presented a valid token.
     /// `None` means unauthenticated: mesh-only under `[auth] required`.
     pub auth: Option<SessionAuth>,
     /// The capability snapshot taken when the session was admitted.
@@ -436,7 +436,7 @@ impl ServerState {
         self.accept_session_with_auth(scope_key, node, node_label, caps, None, policy)
     }
 
-    /// [`ServerState::accept_session`] with the P6 verified entitlement.
+    /// [`ServerState::accept_session`] with the verified entitlement.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_session_with_auth(
         &self,
@@ -539,9 +539,9 @@ impl ServerState {
     /// Revoke a `scope_key`. Subsequent `Hello`s are rejected with
     /// `CONTROL_ERR_SCOPE_REVOKED`, even when ad-hoc creation is enabled.
     ///
-    /// Existing sessions are **not** kicked here; the caller (P4 Admin) is
+    /// Existing sessions are **not** kicked here; the caller (the admin API) is
     /// expected to drop them via [`ServerState::drop_session`].
-    #[allow(dead_code)] // P4 Admin API writes this table
+    #[allow(dead_code)] // admin API writes this table
     pub fn revoke_scope(&self, scope_key: &str, reason: &str) {
         self.revoked_scopes.insert(
             scope_key.to_string(),
@@ -558,7 +558,7 @@ impl ServerState {
     }
 
     /// Whether `scope_key` was revoked.
-    #[allow(dead_code)] // P4 Admin API / tests
+    #[allow(dead_code)] // admin API / tests
     pub fn is_scope_revoked(&self, scope_key: &str) -> bool {
         self.revoked_scopes.contains_key(scope_key)
     }
@@ -623,7 +623,7 @@ impl ServerState {
     }
 
     // -------------------------------------------------------------------
-    // P4 Admin: dynamic groups, revocations, and imperative commands
+    // Admin API: dynamic groups, revocations, and imperative commands
     // -------------------------------------------------------------------
 
     /// Insert or update a managed group.
@@ -857,9 +857,9 @@ impl ServerState {
 
     /// Whether `token_id` is currently revoked (expired entries are swept).
     ///
-    /// P6 entitlement-token verification can query this directly without
+    /// Entitlement-token verification can query this directly without
     /// reaching into the revocation map.
-    #[allow(dead_code)] // consumed by P6 token verification
+    #[allow(dead_code)] // consumed by entitlement-token verification
     pub fn is_token_revoked(&self, token_id: &str) -> bool {
         self.revoked_token_reason(token_id).is_some()
     }
@@ -1279,7 +1279,7 @@ impl ServerState {
         out
     }
 
-    /// The verified P6 entitlement stored for one live session.
+    /// The verified entitlement stored for one live session.
     pub fn session_auth(&self, scope_key: &str, node: EndpointId) -> Option<SessionAuth> {
         let group = self.group_by_scope_key(scope_key)?;
         group.sessions.get(&node).and_then(|s| s.auth.clone())
@@ -1468,7 +1468,7 @@ impl Group {
         self.touch_session_with_caps_auth(client_id, node_label, caps, None);
     }
 
-    /// Insert/update a session including its P6 entitlement.
+    /// Insert/update a session including its verified entitlement.
     pub fn touch_session_with_caps_auth(
         &self,
         client_id: EndpointId,
@@ -1525,7 +1525,7 @@ impl Group {
 /// Runs while holding the group-map write lock, so `active` cannot grow before
 /// the caller inserts the session — the quota check and the insert are
 /// atomic with respect to other `Hello`s. The decision itself still goes
-/// through `PolicyEngine::decide`, so P3/P4 rules run here too.
+/// through `PolicyEngine::decide`, so licence and bundle rules run here too.
 fn decide_new_session(
     policy: &PolicyEngine,
     inner: &ServerStateInner,

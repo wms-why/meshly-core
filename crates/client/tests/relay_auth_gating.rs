@@ -1,5 +1,6 @@
-//! P6 end-to-end: a real `RelayHandler` refusing an unauthenticated consumer
-//! must surface `RelayPolicyError` from `dial_stream` immediately, not retry.
+//! Managed-auth end-to-end: a real `RelayHandler` refusing an unauthenticated
+//! consumer must surface `RelayPolicyError` from `dial_stream` immediately, not
+//! retry.
 
 mod common;
 

@@ -580,8 +580,9 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     // generated key, so both reads see the same identity.
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
 
-    // P6: env token wins, else the saved file. Missing auth is never fatal:
-    // direct P2P mesh keeps working; only managed relay/publish are gated.
+    // Managed auth: env token wins, else the saved file. Missing auth is
+    // never fatal: direct P2P mesh keeps working; only managed relay/publish
+    // are gated.
     let auth = match std::env::var(meshly_core_client::auth::AUTH_TOKEN_ENV) {
         Ok(token) if !token.trim().is_empty() => meshly_core_client::AuthCredential::Bearer(token),
         _ => meshly_core_client::AuthCredential::File(meshly_core_client::default_auth_path()?),

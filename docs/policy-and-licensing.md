@@ -1,0 +1,283 @@
+# Policy, licensing, and entitlement auth
+
+How meshly-core decides *whether* something may happen: the capability
+vocabulary, the three gating points, the wire denial codes, the offline
+licence, the admin control plane, and managed (entitlement-token) auth.
+
+The feature-gating spec this implements is `docs/open-core-feature-gating.md`
+in the meshly umbrella checkout. The admin HTTPS wire contract is
+[`control-protocol.md`](control-protocol.md).
+
+## Capability catalog and gating points
+
+`common::policy` is the single vocabulary for feature gating; `server::policy`
+evaluates it. Three kinds of thing, never conflated:
+
+- **Capability** — may this happen at all? `common::policy::Capability`.
+- **Quota** — how much? `QuotaTable`, `None` = ∞. Free/Pro standalone are
+  unlimited; only managed installs set numbers.
+- **Policy data** — which data is allowed? `PublishAdmission` + the
+  `[[publish]]` rows. Never licence-gated.
+
+### The seven capabilities (`meshly.core.*`)
+
+| Short | Canonical | Free standalone |
+| --- | --- | --- |
+| `mesh` | `meshly.core.mesh` | on, **never disableable** |
+| `relay` | `meshly.core.relay` | on |
+| `publish` | `meshly.core.publish` | on |
+| `admin` | `meshly.core.admin` | on (local) |
+| `admin-remote` | `meshly.core.admin-remote` | off |
+| `metrics` | `meshly.core.metrics` | off |
+| `audit-export` | `meshly.core.audit-export` | off |
+
+Config accepts both spellings (`capabilities = ["mesh", "meshly.core.relay"]`);
+serialization always uses the canonical one. An unknown name fails
+`validate_server` rather than silently gating nothing.
+
+### The three gating points
+
+Register every new capability at exactly one of these — there is no fourth
+place, and none of them may drop the control session:
+
+1. **`server::control::ControlHandler::run_session`** — gate 1. Computes the
+   session's capability snapshot (`PolicyEngine::session_caps`) and enforces
+   `max_sessions` atomically inside `ServerState::accept_session`. A missing
+   `relay`/`publish` **never** rejects `Hello`.
+2. **`server::control::ControlHandler::handle_publish`** — gate 2. `publish`
+   capability, `publish_max_endpoints` (idempotent re-publish is exempt), then
+   `check_publish_admission`.
+3. **`server::relay::RelayHandler::accept_loop`** — gate 3. After
+   `verify_relay_target`, `relay` capability (denial answers `AuthErr` on that
+   stream only), then `effective_relay_bps` clamps the reply rate — including a
+   local `0`/unlimited override and even when `[relay].enabled` is false.
+
+> **Rule:** every new capability must be added to `common::policy::Capability`
+> *and* enforced at one of the documented gating points.
+
+Denials map to stable wire codes (`server::policy`): `NotAuthenticated` → 6/7,
+`NotLicensed`/`NotEntitled`/`PolicyDenied` → 7/8, `QuotaExceeded` → 8/9
+(`ControlError`/`AuthErr`). Every denial is recorded by
+`server::audit::AuditLog` with a redacted scope key and an 8-char uuid prefix.
+
+### Config
+
+```toml
+[policy]
+capabilities = ["mesh", "relay", "publish", "admin"]  # optional; default = Free set
+
+[policy.publish]
+admission = "open"        # "open" (default) | "allowlist"
+
+[policy.quotas]           # optional; omitted = unlimited
+# max_sessions           = 100
+# publish_max_endpoints  = 10
+# publish_max_conns      = 64
+# relay_bytes_per_sec    = 1048576
+# audit_retention_days   = 0
+```
+
+`[policy]` is server-only and must sit **outside** `[[publish]]`: TOML gives
+the top-level `publish` key to the `[[publish]]` array-of-tables, which is why
+admission lives under `[policy.publish]`. There is deliberately no `max_groups`
+and no Free quota ceiling.
+
+## Offline licence
+
+`common::license` owns the format; `server::license` is the server's plumbing.
+A licence is a **detached minisign pair**:
+
+```text
+<config_dir>/meshly-core/license.json          # exact UTF-8 JSON payload
+<config_dir>/meshly-core/license.json.minisig  # minisign -S -m license.json
+```
+
+- **Two independent keys.** Licences use `LICENSE_PUBLIC_KEY` /
+  `MESHLY_LICENSE_PUBKEY`; releases use `update::MINISIGN_PUBLIC_KEY` /
+  `MESHLY_UPDATE_PUBKEY`. Neither key may authorise the other's documents. The
+  embedded licence key is empty until an offline keypair exists — that is
+  expected.
+- **Fail closed.** Unlike `update.rs` (which warns and installs unsigned when no
+  key is set), a licence with **no** public key fails with
+  `LicenseError::NoPublicKey`. Never make a missing key mean "trust anything".
+- **Mode is not a config switch.** `ServerMode` (`standalone` | `managed`) is
+  derived only from a verified, active payload. There is deliberately no `mode`
+  key in `[license]`; `deny_unknown_fields` rejects one.
+- **Payload** (`LicensePayload`, `LICENSE_SCHEMA_VERSION = 1`): `license_id`,
+  `subject`, `plan`, `mode`, `capabilities`, `quotas`, `issued_at`/`expires_at`
+  (Unix seconds), optional `node_ids` (empty = any node; entries accept hex or
+  base32 through `parse_endpoint_id`). `issued_at` may lead `now` by at most
+  `CLOCK_SKEW_SECS` (300).
+- **States** (`LicenseState`): `None`, `Valid`, `ExpiringSoon` (within
+  `EXPIRY_WARNING_SECS` = 30 days), `Expired`, `Invalid { error }`. Nothing
+  about a bad licence stops the server: it runs Free standalone and reports the
+  reason. `days_remaining()` is the single rounding rule — **rounded up**, so
+  any positive remainder reports at least `1` day, and both the log and
+  `--status` call it.
+- **Ceiling.** The four core capabilities (`mesh`, `relay`, `publish`, `admin`)
+  are never locked; `admin-remote`, `metrics`, `audit-export` require an active
+  licence, and `admin-remote` additionally requires `managed` mode.
+  `PolicyEngine` derives `effective = base ⊓ licence` on every read
+  (`license_ceiling`, `effective_policy`). Explicitness is a real flag
+  (`PolicyEngine::new_with_explicit_caps`, set by `main` from
+  `[policy].capabilities.is_some()` and forced `true` by `replace()`), **not** a
+  guess from comparing against the Free defaults: an explicit Free set stays
+  Free under a Pro licence. Explicit narrowing denies with `PolicyDenied`, while
+  a missing/expired licence denies with `NotLicensed`.
+- **Quotas** intersect both ways: `base.quotas.clamp_to(licence ceiling)` with
+  an active licence, `base.quotas.clamp_to(free_ceiling())` without. A licence
+  with `audit_retention_days = 0` gets the 30-day default.
+- **Expiry is enforced at read time.** `PolicyEngine::license_state()`
+  re-classifies a payload-bearing licence against the engine clock on every
+  read, so the first `decide()`/`effective_mode()` after `expires_at` already
+  downgrades — no monitor lag. `refresh_license_at(now)` updates the stored
+  state and reports transitions for logging; `monitor_license` calls it hourly
+  (`LICENSE_MONITOR_INTERVAL_SECS`). Tests inject a clock with
+  `PolicyEngine::with_clock`. **Existing sessions are never dropped** — only new
+  capability grants change.
+- **Install is verify-before-write.** `install_license` verifies payload +
+  signature (and rejects an already-expired licence) before the atomic `0600`
+  write of both files; a bad input leaves the old licence intact.
+
+### CLI
+
+Flags are unchanged; `license` is an optional subcommand:
+
+```text
+meshly-core-server license install <license.json> [--signature|--sig <file>] [--path|--license-path <dst>]
+meshly-core-server license status [--path|--license-path <file>]
+meshly-core-server --status          # JSON gains "license": LicenseSnapshot
+```
+
+Both subcommands print **pure JSON** on stdout (no tracing subscriber is
+installed, so `| jq` works) and exit `0` for `none`/`valid`/`expiring_soon`,
+`1` for `expired`/`invalid`. Neither requires `server.toml`: a missing default
+`server.toml` means "no config", and only an explicitly passed `-c` must load.
+They are read-only with respect to identity — `identity.key` is used for node
+binding only if it already exists, never generated. Precedence for the licence
+file is `--path` > `[license].path` > `<config_dir>/meshly-core/license.json`.
+`--status` and `license status` report the snapshot: `state`, effective
+`mode`/`plan`, `days_remaining`, `warning`, licensed `capabilities`,
+`node_bound`, and `error` for `Invalid`.
+
+## Admin control plane
+
+`common::admin` owns the wire contract; `server::admin` serves it;
+`server::ctl` is the reference client; [`control-protocol.md`](control-protocol.md)
+is normative.
+
+### Two bindings, one router
+
+- **Local** (Free, capability `admin`): Unix socket (`0600`, default
+  `<state_dir>/admin.sock`) and/or loopback TCP (`[admin].local_listen`, must be
+  loopback). Unauthenticated by design. It is on **by default even when
+  `[admin]` is omitted**, and so is restoring `<state_dir>/policy.json`; only
+  `local_enabled = false` turns it off.
+- **Remote** (managed-only): `[admin].listen` + mandatory `tls_cert`/`tls_key` +
+  `public_key`. Startup refuses it unless the licence is `mode = "managed"` and
+  grants `admin-remote`; every request re-checks, so an expired managed licence
+  answers `403 not_licensed` immediately.
+- `[admin]` is server-only; client configs reject it.
+
+### Ed25519 request signing
+
+Headers `X-Meshly-Timestamp`, `X-Meshly-Nonce`, `X-Meshly-Signature`; the signed
+message is
+`{METHOD}\n{PATH_AND_QUERY}\n{TS}\n{NONCE}\n{SHA256(body) hex}\n{SERVER_NODE_ID_HEX}`.
+±300 s window, nonce replay cache (2× window), `verify_strict`. The key is the
+web's public key (`[admin].public_key`); the server stores no shared secret.
+`common::admin::tests::pinned_cross_language_vector` pins a signature that
+`meshly-web` (`@noble/ed25519`) must reproduce.
+
+### v1 endpoints and gating
+
+| Endpoint | Gate |
+| --- | --- |
+| `POST /admin/v1/policy` | admin / admin-remote |
+| `GET /admin/v1/snapshot` | admin / admin-remote |
+| `GET /admin/v1/audit?since=` | **`audit-export`** (Free `403 not_licensed`, Pro/Managed `200`) |
+| `POST /admin/v1/command` | admin / admin-remote |
+| `POST /admin/v1/groups`, `DELETE .../<scope>` | admin / admin-remote |
+| `POST /admin/v1/revocations` | admin / admin-remote |
+
+Errors: `400`, `401`, `403`, `404`, `409 stale_rev`, `413` (1 MiB), `429`.
+Never echo a full scope key, key material, or a stack trace.
+
+### Policy bundle and persistence
+
+`POST /admin/v1/policy` takes `AdminPolicyBundle` (`policy`, optional
+`publish_allowlist`, `groups`, `revoked_scopes`). `policy.validate()` runs
+first; `rev` must be **strictly** greater than current (else `409` with
+`current_rev`/`received_rev`). Applying replaces the engine base with
+`PolicySource::Remote`, swaps the live allowlist
+(`PolicyEngine::publish_allowlist`, no restart), upserts managed groups, records
+revocations last and kicks their sessions, then atomically writes
+`<state_dir>/policy.json` (`0600`, temp + fsync + rename). Startup loads that
+file before serving. **No TTL, no expiry** on the bundle; only a revocation's
+`expires_at` is clock-checked.
+
+### Dynamic registry
+
+- `upsert_managed_group` refuses to overwrite a `Static` group.
+- `delete_managed_group` only deletes `Managed`, cancels sessions, clears
+  services **and** every `published` entry for the scope (no dangling uuid), and
+  optionally revokes the scope.
+- `rotate_group_scope` revokes the old key, tears down its
+  sessions/services/published entries, and creates the new managed group
+  atomically.
+- `unpublish_by_uuid` resolves the owner via `PublishedEndpoint.scope_key`,
+  never the display name.
+- `revoked_nodes` / `revoked_tokens` are checked in `accept_session` (node
+  first) and in `verify_relay_target`; revoking a node also kicks it.
+- Every `Session` carries a `CancellationToken`; `kick_node`/`kick_scope`/
+  deletion cancel it and the control loop's `select!` closes the connection.
+- `relay_rate_overrides` is a `DashMap`; `set_relay_rate` updates a live
+  `stream_id` handle and future per-consumer overrides.
+
+### `ctl`
+
+`meshly-core-server ctl [--socket|--url|--signing-key|--server-id|--ca-cert]
+<snapshot|audit|policy apply|group add|group delete|kick|unpublish|
+rotate-group|set-relay-rate|revoke>` prints the response body verbatim and
+exits 0 on 2xx / 1 otherwise. Dispatched before tracing init, like `license`.
+
+## Managed auth (entitlement tokens)
+
+`common::auth` verifies the web control plane's **entitlement token**;
+`client::auth` obtains and stores it. There is no server-to-web call and no
+shared session database: the server holds only the Ed25519 public key.
+
+- **Token shape.** Compact JWS `header.payload.signature`, base64url without
+  padding, header `{"alg":"EdDSA","typ":"meshly-entitlement","v":1}`. Claims are
+  `iss`, `sub`, `jti`, `node` (canonical 64-hex NodeID), `scopes` (`meshly.core.*`;
+  unknown scopes are ignored), `plan`, `iat`, `exp`. The signature covers
+  `header.payload` byte-for-byte. `common::auth` has a pinned cross-language
+  vector that `meshly-web`'s vitest pins too — changing either side breaks both
+  tests on purpose.
+- **Verification is offline and order-stable.** header → signature → claims →
+  node binding → issuer → `iat`/`exp` with a `clock_skew_secs` grace. Errors are
+  `EntitlementError`; the pinned test key is the RFC 8032 seed also used by the
+  admin control-plane vector, public key
+  `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
+- **Protocol.** `Hello.auth_token: Option<String>` (manual redacted `Debug`) and
+  `HelloOk.authenticated: Option<bool>` (`None` = old server).
+- **Gate 1 never rejects.** The session is always accepted; a missing,
+  malformed, expired, wrong-node, or revoked token leaves it unauthenticated and
+  logs only that fact — never the token. `PolicyEngine::decide` then denies
+  `relay`/`publish` under `mode = "required"`: `NotAuthenticated` → 6/7,
+  `NotEntitled` → 7/8. `mesh` is never gated, so direct P2P keeps working
+  without a licence or a token. Revocation is checked by `jti` through
+  `ServerState::is_token_revoked` at every gate.
+- **Server config** (`[auth]`, server-only): `mode = "off" | "required"`,
+  `public_key` (required for `required`), `issuer`, `clock_skew_secs`.
+  `--status` reports `"auth": {mode, issuer, configured}` (never the key).
+- **Client credential.** `MESHLY_AUTH_TOKEN` wins, else
+  `<config_dir>/meshly-core/auth.json` (`0600`, atomic). `login` runs a loopback
+  browser handoff (`/login?client=meshly-client&callback_port=<n>` →
+  `/auth/handoff/start` → local `/auth/callback` →
+  `/api/auth/handoff/exchange` → `/api/mesh/token`); `login --token` accepts one
+  out-of-band and validates node binding + expiry before writing. `logout`
+  removes the file; `auth status [--json]` prints `signed_in`, plan, scopes,
+  expiry, and a warning when the credential is bound to another node — never the
+  token. A relay refusal with code 6/7 is **not retried**: `dial_stream`
+  surfaces it and stops the consumer instead of looping on the same credentials.

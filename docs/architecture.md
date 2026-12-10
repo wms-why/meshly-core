@@ -1,0 +1,244 @@
+# meshly-core architecture
+
+Reference for the workspace layout, the embedding API, the three data paths,
+the service tables, node groups, and the iroh API surface this crate is
+written against. Agent-facing rules live in [`AGENTS.md`](../AGENTS.md); the
+wire contract lives in [`control-protocol.md`](control-protocol.md).
+
+## Workspace crates
+
+| Crate | Path | Role |
+| --- | --- | --- |
+| `meshly-core-common` | `crates/common` | Wire protocol, config schema, groups, policy vocabulary, licence format, admin contract, entitlement verification, iroh tunnel helpers, self-update engine. No sockets, no tokio runtime of its own. |
+| `meshly-core-server` | `crates/server` | Binary `meshly-core-server`: control-plane registry, data-plane relay fallback, public HTTP ingress, admin plane, audit log. |
+| `meshly-core-client` | `crates/client` | Library `meshly_core_client` **and** binary `meshly-core-client`: provider + consumer engine, pairing, self-update CLI. |
+
+Release artifacts land in `target/release/` (gitignored here; the desktop app
+commits its own copy under `binaries/`). Sample configs live in `examples/`.
+
+## Binaries
+
+- `meshly-core-server` — control-plane registry + data-plane relay fallback.
+- `meshly-core-client run -c <toml>` — provider and consumer in one process;
+  `[[expose]]` / `[[static]]` / `[[ssh]]` vs `[[consume]]` / `[[ssh_forward]]`
+  may coexist.
+- `meshly-core-client id` — print or generate this host's iroh NodeID.
+- `meshly-core-client uuid` — print a fresh canonical v4 uuid for a public
+  endpoint. Writes nothing; paste it into `uuid` on an `[[expose]]` /
+  `[[static]]` entry.
+- `meshly-core-client pair` — emit a pairing QR (legacy group token +
+  per-service secret) for one published service, or read one back.
+- `meshly-core-client peers -c <toml> [--group NAME]` — run the engine briefly
+  and print each joined group's discovered peers and services. Never prints
+  passwords, `data_key`s, or full scope keys.
+
+## Library target and the embedding API
+
+`crates/client` builds two targets: the `meshly_core_client` library
+(`src/lib.rs`) and the `meshly-core-client` binary (`src/main.rs`). **The
+binary is a thin CLI over the library** — argument parsing, tracing setup, TOML
+loading, exit codes. Nothing else. New engine behaviour goes in the library,
+never in `main.rs`.
+
+GUI clients embed the engine in-process instead of spawning the binary:
+
+```rust
+pub async fn run(config: RootConfig, cancel: CancellationToken,
+                 events: mpsc::Sender<ClientEvent>) -> Result<()>;
+```
+
+- Runs on the caller's tokio runtime; no nested runtime, no process exit, no
+  global tracing subscriber. The embedder owns logging.
+- Takes the config by value (no TOML parsing inside), and returns once `cancel`
+  fires with every task it spawned joined and the endpoint closed.
+- Events are pushed with `try_send` on a bounded channel, so a slow reader
+  loses events rather than stalling the engine. `ClientEvent::Phase` is
+  lifecycle; `ClientEvent::Status` carries a full `RuntimeSnapshot` and is
+  emitted once per actual change (`RuntimeStatus::changed()`), never on a
+  timer.
+- Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
+  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus` /
+  `PublisherState` / `PublisherStatus`,
+  `pair::{decode, decode_image, PairingPayload, PairError}`, and `node_id` /
+  `node_id_hex` / `node_id_base32` / `node_id_to_base32` / `load_identity`
+  (identical output to `meshly-core-client id` and `id --base32`, and it
+  persists a generated key).
+- **`RuntimeSnapshot` grows.** It gained `publishers` and then `groups`
+  (per-group control state + discovered peers). `control` is an aggregate for
+  embedders that predate multi-group support: `Registered` only when every
+  joined group is registered. A future field is another source-level break for
+  an embedder building the struct with an exhaustive literal.
+  `RuntimeSnapshot: Default` exists so callers can write `..Default::default()`
+  — use it rather than pinning every field. (`meshly-desktop` constructed a
+  literal at the time of writing; it pins a `rev`, so it must adopt
+  `..Default::default()` when it bumps.)
+
+## Architecture in 60 seconds
+
+- **Direct path**: the consumer dials the provider on ALPN
+  `meshly-core/<service>`, runs the HMAC nonce handshake on the first
+  bi-stream, then bridges raw bytes between a local TCP listener and the QUIC
+  stream.
+- **Relay path**: the consumer dials the server on `meshly-core/data`, sends
+  `DataOpen { target_service, target_provider }`; the server dials the provider
+  on `meshly-core/<service>` and copies both directions.
+- **Public HTTP path (v1)**: a visitor requests `https://{uuid}.{base_domain}/…`;
+  `server/src/http.rs` resolves the uuid, dials the provider on
+  `meshly-core/<service>`, writes `AuthRelay` as the first frame, and hands the
+  bi-stream to a hyper HTTP/1.1 client. The provider accepts `AuthRelay` only
+  from its configured `server_node_id` and only for a service that carries
+  `uuid`. No meshly client, no HMAC secret, no group token on the visitor side.
+  See [`public-http.md`](public-http.md).
+- **Discovery**: client → server `Hello` + `Subscribe`; the server replies with
+  the provider's NodeID. Group-aware servers also advertise the `"discover"`
+  capability and answer `Discover` (0x1B) with the caller's own-group
+  peer/service snapshot (see "Groups" below).
+
+## Dialling: one connection per stream (today)
+
+There is **one `Router::accept(meshly-core/<name>, handler)` per `[[expose]]`**
+entry, and the consumer side dials **per forwarded stream**, not per
+`[[consume]]`: every accepted local TCP connection calls
+`client::consume::dial_stream`, which retries with exponential backoff.
+
+- `consume::dial_stream(state)` — the entry point used by the local accept
+  loop. Tries `dial_direct` first when `prefer_direct`, then `dial_relay`;
+  invalidates the cached provider NodeID on a provider auth error and surfaces
+  a non-retryable relay refusal instead of looping.
+- `consume::dial_direct(state, provider_id)` — dials the provider on
+  `alpn_for_service(<service>)` and runs the HMAC handshake.
+- `consume::dial_relay(state, provider_id)` — dials the server on
+  `alpn_data()` and sends `DataOpen`.
+- `server::http` dials the provider once per **visitor request** on the same
+  ALPN, with `AuthRelay` instead of the HMAC handshake.
+
+So all three paths currently pay a QUIC connection setup per stream; there is
+no long-lived shared data connection to reuse. `[[consume]]`'s long-lived
+state is the control session and the local TCP listener, not a data
+connection.
+
+## Service tables and the shared name namespace
+
+Five client-side tables differ only in what they mean to humans and UIs; the
+wire protocol is identical for all of them (ALPN, HMAC handshake, raw byte
+bridge):
+
+| Table | Side | Handler / path |
+| --- | --- | --- |
+| `[[expose]]` | provider | `expose::ExposeHandler` |
+| `[[static]]` | provider | `static_http::StaticHandler` (HTTP/1.1) |
+| `[[ssh]]` | provider | `ssh::SshHandler` |
+| `[[consume]]` | consumer | `consume::ConsumeState` (kind `"tcp"`) |
+| `[[ssh_forward]]` | consumer | `consume::ConsumeState` (kind `"ssh"`) |
+
+- **All five share one name namespace.** Two tables may not declare the same
+  name — both would claim the same ALPN, and a `[[consume]]` naming a service
+  this client publishes would resolve ambiguously. `validate_client` enforces
+  this in one pass.
+- **`kind` is advisory wire metadata.** `Register` carries
+  `kind: Option<"tcp"|"static"|"ssh">` and `requires_service_secret`, which the
+  server only echoes back in `Discover` results so a UI can render the service
+  type. Routing never depends on it; an old client that omits both decodes as
+  `kind = None` (reported as `"tcp"`). The consumer side is surfaced in
+  `--status` under `runtime.consumers.<name>.kind`.
+- The consumer side is deliberately kind-agnostic: `[[ssh_forward]]` and
+  `[[consume]]` build the *same* `ConsumeState`. Don't fork the dial/bridge
+  path for SSH — that duplicates the relay fallback and the provider-cache
+  invalidation.
+- `[[ssh_forward]].local_bind` may use port `0` (ephemeral); the resolved
+  address is written to `runtime.consumers.<name>.local_addr`.
+- The provider handshake lives in `client::handshake` and all three handlers
+  (`expose`, `static_http`, `ssh`) use it. Don't inline another copy.
+- `[[expose]]` and `[[static]]` accept an optional `uuid`. It is **not** a name:
+  it does not occupy the shared service-name namespace, and an entry without it
+  stays group-only. `[[ssh]]` has no `uuid` (v1 does not publish SSH).
+
+## Groups
+
+A **node group** is defined by `name` + `password`. From that pair the
+`common::group` module derives two domain-separated keys:
+
+| Key | HMAC key | Seen by | Used for |
+| --- | --- | --- | --- |
+| `scope_key` | `b"meshly/group-scope-v1"` | client **and server** | `Hello.group_token`; the server's hash key for a group |
+| `data_key` | `b"meshly/group-data-v1"` | client only | default HMAC secret on the P2P data plane |
+
+- **Canonical input encoding is length-prefixed**, so `("a:b", "c")` and
+  `("a", "b:c")` derive different keys. Do not "simplify" it to a
+  delimiter-joined string. Pinned test vectors in `common/src/group.rs` are the
+  cross-language contract with `meshly-web`; change both together.
+- `scope_key` is `"g1:" || 64 lowercase hex`. A legacy `group_token` must
+  **not** start with `g1:`, so the two key spaces cannot collide.
+- **Zero knowledge:** the server only ever receives `scope_key`. Never log a
+  password, a `data_key`, or (outside a 10-char prefix) a `scope_key`.
+  `GroupConfig` / `JoinGroupConfig` / every provider table have redacting
+  `Debug` impls — keep them that way when adding fields.
+
+### Config
+
+- Client: `[[join]] name/password`, at most one legacy top-level `group_token`,
+  mutually exclusive with `[[join]]`. Joining `N` groups starts `N` control
+  loops on **one** iroh `Endpoint` (one NodeID), so a failure in one group never
+  touches another.
+- Provider tables (`[[expose]]`, `[[static]]`, `[[ssh]]`) take
+  `groups: Vec<String>`; consumer tables (`[[consume]]`, `[[ssh_forward]]`) take
+  `group: Option<String>`. Single-group configs may omit both. Multi-group
+  configs must specify them: `groups = ["*"]` is "every joined group" and may
+  not be mixed with concrete names.
+- `shared_secret` is `Option<String>` on all five tables. Absent means "use the
+  group `data_key`" — **except** with a legacy `group_token`, where it stays
+  required (there is no `data_key`). When present it *replaces* the group keys:
+  only that secret is accepted.
+- Server: `[groups] allow_adhoc / max_adhoc_groups` (default `false` / `0` =
+  unlimited). `[[group]]` takes `password` or the legacy `group_token`, never
+  both. A server may have zero `[[group]]` rows when `allow_adhoc = true`.
+  Validation enforces `!groups.is_empty() || allow_adhoc`.
+
+### Runtime
+
+- `registry::ServerState` indexes groups by `scope_key` (O(1) `Hello`).
+  `GroupKind` is `Static` / `Managed` / `Adhoc`; ad-hoc groups are created in
+  `accept_session` and reclaimed in `drop_session`, both under the same group-map
+  write lock — that is what makes create-vs-reclaim race-free. An ad-hoc group's
+  `display_name` is `adhoc:<first 10 chars>`.
+- `revoked_scopes` is checked **before** ad-hoc creation: a rotated scope key is
+  refused with `CONTROL_ERR_SCOPE_REVOKED` (9) even when `allow_adhoc = true`,
+  so a stale client cannot fall into a ghost group. `revoke_scope` does not kick
+  live sessions; drop them explicitly.
+- `Discover` (0x1B) / `DiscoverOk` (0x1C) return only the caller's group:
+  canonical NodeIDs, labels, service names/kinds/`requires_service_secret`.
+  Never `public_uuid`, passwords, or another group.
+- A client sends `Discover` **only** when `HelloOk.capabilities` contains
+  `"discover"`. That is the whole old-server compatibility story: an old server
+  would answer `UnknownTag` and drop the session.
+- Relay authorisation is `ServerState::verify_relay_target(consumer, provider,
+  service)`: allowed only when one group has an active session for the consumer
+  **and** `service` registered by exactly `provider`. Never reintroduce a "first
+  service with this name in any group" lookup.
+
+### Canonical NodeID encoding
+
+`common::identity::canonical_node_id` (64-char lowercase hex) is the only form
+emitted: `--status`, `DiscoverOk`, `SubscribeOk`, pairing. Base32 remains
+input-compatible through `common::parse_endpoint_id`.
+
+## Iroh 1.0 API notes
+
+- `Endpoint::builder(presets::N0).secret_key(k).bind().await?` — the builder
+  takes a `Preset`, not zero args.
+- `SecretKey::generate()` takes no arguments; `to_bytes() -> [u8; 32]`,
+  `from_bytes(&[u8; 32]) -> Self`.
+- `Endpoint::connect(addr, &alpn) -> Connection`;
+  `Connection::open_bi()` / `accept_bi() -> (SendStream, RecvStream)`.
+- `SendStream` / `RecvStream` (at `iroh::endpoint::*`) implement `AsyncWrite` /
+  `AsyncRead` respectively but **not** both — use the `BiStream` wrapper in
+  `common::tunnel` when a value must satisfy `AsyncRead + AsyncWrite` (e.g. for
+  `bridge()`).
+- `ProtocolHandler::accept` returns `Result<(), AcceptError>`, and
+  `AcceptError::from_err<T: std::error::Error>` is what you want.
+  **`anyhow::Error` does not implement `std::error::Error`**: use
+  `AcceptError::from_boxed(e.into())` via
+  `let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();`.
+- `EndpointId = PublicKey`. `Display` yields 64-char lowercase hex at iroh 1.x
+  (it used to be z-base32 — do not write that in new docs); `FromStr` parses hex
+  or unpadded RFC 4648 base32. `Endpoint` itself is at `iroh::Endpoint`.

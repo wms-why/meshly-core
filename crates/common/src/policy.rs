@@ -4,7 +4,7 @@
 //! *evaluates* policy; clients only carry whatever capability snapshot the
 //! server handed them, and the web/desktop front ends render it. Adding a new
 //! switch starts here, in [`Capability`], and must be enforced at one of the
-//! three documented gating points (see `meshly-core/AGENTS.md`).
+//! three documented gating points (see `docs/policy-and-licensing.md`).
 //!
 //! Three distinct things live here, and they are deliberately not the same
 //! kind of thing (see `docs/open-core-feature-gating.md` §1):
@@ -16,8 +16,8 @@
 //! | [`PublishAdmission`] | *which data is allowed?* | no — it is a security posture |
 //!
 //! The document itself ([`Policy`]) is plain serde data so the exact same
-//! shape can arrive from a local TOML `[policy]` section (P2), an offline
-//! licence (P3), or an inbound HTTPS policy bundle (P4).
+//! shape can arrive from a local TOML `[policy]` section, an offline licence,
+//! or an inbound HTTPS policy bundle from the web console.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -286,8 +286,8 @@ pub struct QuotaTable {
 
 impl QuotaTable {
     /// The unlimited ceiling used by Free/Pro standalone installs: every cap
-    /// is ∞ and audit retention is 0. P3/P4 clamp a requested table against a
-    /// ceiling without the call sites changing.
+    /// is ∞ and audit retention is 0. A licence or a remote bundle clamps a
+    /// requested table against a ceiling without the call sites changing.
     pub fn free_ceiling() -> Self {
         Self::default()
     }
@@ -348,12 +348,12 @@ pub enum PublishAdmission {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicySource {
-    /// A local TOML `[policy]` section (P2).
+    /// A local TOML `[policy]` section.
     #[default]
     Local,
-    /// An offline licence file (P3).
+    /// An offline licence file.
     License,
-    /// An inbound HTTPS bundle from the web console (P4).
+    /// An inbound HTTPS bundle from the web console.
     Remote,
 }
 
@@ -394,7 +394,7 @@ impl Policy {
 
     /// Validate the document's shape/version.
     ///
-    /// P4 remote bundles call this before applying a policy: a bundle built
+    /// Remote bundles call this before applying a policy: a bundle built
     /// for a newer schema must be rejected, never guessed at. Local `[policy]`
     /// always produces the current schema, so this is cheap there.
     pub fn validate(&self) -> Result<(), PolicyError> {
@@ -422,20 +422,20 @@ impl Default for Policy {
 // Decisions
 // ---------------------------------------------------------------------------
 
-/// Why a decision was a denial. Stable strings so counters and P4 JSON stay
-/// greppable.
+/// Why a decision was a denial. Stable strings so counters and the admin JSON
+/// stay greppable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyReason {
-    /// The licence does not cover this server (P3).
+    /// The licence does not cover this server.
     NotLicensed,
-    /// The principal is licensed but not entitled to this capability (P6).
+    /// The principal is licensed but not entitled to this capability.
     NotEntitled,
     /// A numeric quota is exhausted.
     QuotaExceeded,
     /// The configured policy (local/remote) says no.
     PolicyDenied,
-    /// No authenticated session/identity (P6).
+    /// No authenticated session/identity under managed auth.
     NotAuthenticated,
 }
 
