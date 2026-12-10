@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod client;
+#[cfg(feature = "server-config")]
 pub mod server;
 
 pub use client::{
     ClientConfig, ConsumeConfig, ExposeConfig, JoinGroupConfig, ReconnectConfig, SshExposeConfig,
     SshForwardConfig, StaticConfig,
 };
+#[cfg(feature = "server-config")]
 pub use server::{
     AdminConfig, AuthConfig, AuthMode, GroupConfig, GroupsPolicyConfig, HeartbeatConfig,
     HttpConfig, LicenseConfig, PolicyConfig, PublishPolicyConfig, PublishPolicySection, QuotaConfig,

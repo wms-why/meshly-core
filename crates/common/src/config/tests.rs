@@ -5,7 +5,9 @@
 //! tests read the real files rather than literal copies, so a new example is
 //! covered the moment it lands.
 
-use super::{ClientConfig, ServerConfig};
+use super::ClientConfig;
+#[cfg(feature = "server-config")]
+use super::ServerConfig;
 
 /// Repository root: `CARGO_MANIFEST_DIR` is `crates/common`.
 fn repo_path(rel: &str) -> std::path::PathBuf {
@@ -83,6 +85,7 @@ fn every_example_client_toml_validates() {
     }
 }
 
+#[cfg(feature = "server-config")]
 #[test]
 fn example_server_toml_parses_and_validates() {
     let text = read("examples/server.toml");
@@ -94,6 +97,7 @@ fn example_server_toml_parses_and_validates() {
         .expect("examples/server.toml must validate");
 }
 
+#[cfg(feature = "server-config")]
 #[test]
 fn deploy_server_toml_example_parses_and_validates() {
     let text = read("deploy/server.toml.example");
@@ -109,6 +113,7 @@ fn deploy_server_toml_example_parses_and_validates() {
 
 /// The two roles are disjoint for real files, not just for hand-written
 /// snippets: a client example is not a `ServerConfig` and vice versa.
+#[cfg(feature = "server-config")]
 #[test]
 fn shipped_examples_are_rejected_by_the_other_role() {
     for name in client_examples() {

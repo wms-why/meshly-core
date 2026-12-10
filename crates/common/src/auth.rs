@@ -193,10 +193,50 @@ pub fn verify_entitlement_token(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Hex Ed25519 keys
+// ---------------------------------------------------------------------------
+
+/// Why a hex-encoded Ed25519 key could not be parsed.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum Ed25519KeyError {
+    #[error("signing key must be 64 hex characters (32-byte Ed25519 seed)")]
+    InvalidSigningKeyHex,
+    #[error("verifying key must be 64 hex characters (32-byte Ed25519 public key)")]
+    InvalidVerifyingKeyHex,
+    #[error("invalid Ed25519 key: {0}")]
+    InvalidKey(String),
+}
+
+// These two live here, not in `admin`, because `server.toml` validation needs
+// them without the admin client contract: the feature dependency runs one way
+// (`admin` -> `server-config`), so `server-config` may not call into `admin`.
+// `admin` re-exports both, so `admin::parse_*_key_hex` is unchanged.
+
+/// Parse a 64-char lowercase-or-uppercase hex Ed25519 verifying key.
+pub fn parse_verifying_key_hex(hex_str: &str) -> Result<VerifyingKey, Ed25519KeyError> {
+    let bytes = decode_32(hex_str).ok_or(Ed25519KeyError::InvalidVerifyingKeyHex)?;
+    VerifyingKey::from_bytes(&bytes).map_err(|e| Ed25519KeyError::InvalidKey(e.to_string()))
+}
+
+/// Parse a 64-char hex Ed25519 signing seed.
+pub fn parse_signing_key_hex(hex_str: &str) -> Result<SigningKey, Ed25519KeyError> {
+    let bytes = decode_32(hex_str).ok_or(Ed25519KeyError::InvalidSigningKeyHex)?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn decode_32(hex_str: &str) -> Option<[u8; 32]> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = hex::decode(trimmed).ok()?;
+    bytes.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::parse_signing_key_hex;
 
     const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
     const PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -207,8 +247,25 @@ mod tests {
         iroh::PublicKey::from_bytes(&[0u8; 32]).unwrap()
     }
 
+    /// Hex Ed25519 keys, decoded here rather than through `crate::admin` so
+    /// these tests also run under `--no-default-features` (no `admin`).
+    fn key_bytes(hex_str: &str) -> [u8; 32] {
+        hex::decode(hex_str.trim())
+            .expect("hex key")
+            .try_into()
+            .expect("32-byte key")
+    }
+
+    fn signing_key(hex_str: &str) -> SigningKey {
+        SigningKey::from_bytes(&key_bytes(hex_str))
+    }
+
+    fn verifying_key(hex_str: &str) -> VerifyingKey {
+        VerifyingKey::from_bytes(&key_bytes(hex_str)).expect("valid Ed25519 public key")
+    }
+
     fn key() -> VerifyingKey {
-        crate::admin::parse_verifying_key_hex(PUBLIC).unwrap()
+        verifying_key(PUBLIC)
     }
 
     #[test]
@@ -232,7 +289,7 @@ mod tests {
 
     #[test]
     fn round_trips_signing_and_unknown_scopes_are_ignored() {
-        let signing = parse_signing_key_hex(SEED).unwrap();
+        let signing = signing_key(SEED);
         let claims = decode_unverified_claims(TOKEN).unwrap();
         assert_eq!(sign_entitlement_token(&signing, &claims), TOKEN);
 
@@ -246,7 +303,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_key_tampering_node_and_issuer() {
-        let other = parse_signing_key_hex(&"11".repeat(32)).unwrap();
+        let other = signing_key(&"11".repeat(32));
         let claims = decode_unverified_claims(TOKEN).unwrap();
 
         assert_eq!(
@@ -301,7 +358,7 @@ mod tests {
             Err(EntitlementError::MalformedToken)
         );
 
-        let signing = parse_signing_key_hex(SEED).unwrap();
+        let signing = signing_key(SEED);
         let claims = decode_unverified_claims(TOKEN).unwrap();
         let token = sign_entitlement_token(&signing, &claims);
         let (_, payload, sig) = {
@@ -339,7 +396,7 @@ mod tests {
 
     #[test]
     fn invalid_claims_are_rejected_after_a_valid_signature() {
-        let signing = parse_signing_key_hex(SEED).unwrap();
+        let signing = signing_key(SEED);
         let mut claims = decode_unverified_claims(TOKEN).unwrap();
         claims.jti = " ".into();
         let token = sign_entitlement_token(&signing, &claims);

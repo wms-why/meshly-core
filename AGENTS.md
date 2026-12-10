@@ -19,11 +19,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 ./scripts/check-arch.sh            # R1-R3 gates (CI runs this first)
 ```
 
-CI (`.github/workflows/ci.yml`) runs `check-arch.sh`, `cargo test` and
-`cargo clippy --all-targets` on Linux, plus `cargo check --all-targets` on
-Windows and macOS — keep the cross-target jobs, because a `#[cfg(windows)]`
-path is invisible on Linux. Sample configs live in `examples/`; release
-artifacts in `target/release/` (gitignored — the desktop app commits its own).
+CI (`.github/workflows/ci.yml`) runs `check-arch.sh`, `cargo test`, the R5
+feature matrix and `cargo clippy --all-targets` on Linux, plus `cargo check
+--all-targets` on Windows and macOS — keep the cross-target jobs, because a
+`#[cfg(windows)]` path is invisible on Linux.
 
 ## Architectural rules
 
@@ -44,11 +43,12 @@ only place a `meshly-core/` ALPN is constructed. Everywhere else calls
 A hardcoded literal is a CI error. Do not change the bytes themselves.
 
 **R4 — zero warnings across all targets.** `cargo clippy --workspace
---all-targets -- -D warnings` is a CI gate: unit tests, integration tests and
-binaries all have to be clean, so no suite may leave dead scaffolding behind.
+--all-targets -- -D warnings` is a CI gate: tests and binaries included.
 
-**R5 — the Cargo feature matrix stays green.** `--no-default-features` and the
-embedder feature subsets must compile cleanly and stay wired into CI.
+**R5 — the Cargo feature matrix stays green.** CI runs `cargo check` with
+`--no-default-features` on `meshly-core-common`, each `common` feature alone,
+and `meshly-core-client` with `pair-image`/`cli` — plus clippy on that set;
+embedders take `default-features = false`, new deps go behind their feature.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's

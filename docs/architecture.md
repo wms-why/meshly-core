@@ -89,7 +89,8 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
 - Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
   `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus` /
   `PublisherState` / `PublisherStatus`,
-  `pair::{decode, decode_image, PairingPayload, PairError}`, and `node_id` /
+  `pair::{decode, decode_image, PairingPayload, PairError}` (`decode_image`
+  and the QR renderers live behind `pair-image`), and `node_id` /
   `node_id_hex` / `node_id_base32` / `node_id_to_base32` / `load_identity`
   (identical output to `meshly-core-client id` and `id --base32`, and it
   persists a generated key).
@@ -102,6 +103,61 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   — use it rather than pinning every field. (`meshly-desktop` constructed a
   literal at the time of writing; it pins a `rev`, so it must adopt
   `..Default::default()` when it bumps.)
+
+### Cargo features
+
+Both library crates default to everything on, so `cargo build --workspace` and
+`cargo test --workspace` keep building the CLIs, the server and the tools. An
+embedder turns the defaults off and names only what it needs.
+
+| Crate | Feature | What it adds |
+| --- | --- | --- |
+| `meshly-core-common` | `update` | self-update engine: `reqwest`, `rustls`, `semver`, `minisign-verify`, `flate2`, `tar`, `tempfile`, Windows `zip` |
+| | `license` | offline licence file parsing/verification (`minisign-verify`, `tempfile`) |
+| | `server-config` | `config::server` (`ServerConfig`, `GroupConfig`); validates admin keys through the unconditional `auth` helpers |
+| | `admin` | admin request signing and verification — implies `server-config`, because the policy bundle carries `PublishPolicyConfig` |
+| `meshly-core-client` | `cli` | the binary surface: `clap`, `tracing-subscriber`, browser sign-in (`reqwest`, `rustls`), `meshly-core-common/update`, and `pair-image` |
+| | `pair-image` | QR rendering/scanning: `qrcode`, `rqrr`, `image` |
+
+Features form one acyclic graph: `admin` → `server-config` → base. Nothing
+below `admin` may call into it, which is why the hex Ed25519 key parsers
+(`parse_verifying_key_hex`, `parse_signing_key_hex`, and `Ed25519KeyError`) live
+in the unconditional `auth` module and are merely re-exported from `admin` —
+`ServerConfig::validate` checks `[admin].public_key` without the admin contract.
+Every one of the four `common` features also compiles on its own, with no
+sibling feature forced on (CI checks each of them individually).
+
+Defaults: `meshly-core-common` = `["update", "license", "admin",
+"server-config"]`, `meshly-core-client` = `["cli", "pair-image"]`. The
+`meshly-core-client` binary declares `required-features = ["cli"]`, and the
+CLI-only integration suites do the same, so `--no-default-features --all-targets`
+is a real gate rather than a target list that silently skips compilation.
+
+What stays unconditional is exactly what an embedder needs: `ClientConfig`,
+the engine (`run`, `ClientEvent`, `RuntimeSnapshot`), the pairing *payload*
+format (`PairingPayload`, `decode`, `PairError`) and the credential store
+(`AuthCredential`, `StoredAuth`, `load_auth_file`, `save_auth_file`,
+`remove_auth_file`, `login_with_token`) plus the hex Ed25519 key parsers
+(`auth::parse_verifying_key_hex`, `auth::parse_signing_key_hex`).
+`to_svg` / `to_ansi` / `to_image` /
+`decode_image` and `PairError::{Qr, Image}` need `pair-image`; the browser
+login handoff needs `cli`.
+
+So an embedder depends on the crates like this:
+
+```toml
+# GUI embedder that renders or scans pairing QR images (the desktop app).
+meshly-core-client = { version = "0.1", default-features = false, features = ["pair-image"] }
+meshly-core-common = { version = "0.1", default-features = false }
+
+# Headless embedder: text pairing only.
+meshly-core-client = { version = "0.1", default-features = false }
+```
+
+`cargo tree -p meshly-core-client --no-default-features` therefore shows no
+`clap`, `tracing-subscriber`, `semver`, `tar`, `minisign-verify`, `qrcode`,
+`rqrr` or `image`; `crates/server` keeps the `meshly-core-common` defaults, so
+it is unaffected.
 
 ## Architecture in 60 seconds
 

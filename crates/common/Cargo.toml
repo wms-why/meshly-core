@@ -7,6 +7,32 @@ license.workspace = true
 authors.workspace = true
 description = "Shared types and utilities for meshly-core (identity, ALPN, protocol, tunnel, config)"
 
+# Embedders (the desktop app) take `default-features = false`: the protocol,
+# config and identity surface needs none of the server-ops crates. Everything
+# behind a feature is only reachable from the CLI, the update engine or the
+# server, so keeping the defaults on preserves `cargo build --workspace`.
+[features]
+default = ["update", "license", "admin", "server-config"]
+# Self-update engine: release lookup, minisign verification, archive extraction.
+update = [
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:semver",
+    "dep:minisign-verify",
+    "dep:flate2",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:zip",
+]
+# Offline licence file parsing and verification.
+license = ["dep:minisign-verify", "dep:tempfile"]
+# Admin request signing/verification (the server's admin socket contract).
+# `admin` needs `server-config`, never the other way round: `server.toml`
+# validates admin keys through the unconditional `auth` helpers.
+admin = ["server-config"]
+# `server.toml` schema.
+server-config = []
+
 [dependencies]
 iroh.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "macros"] }
@@ -27,19 +53,19 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 
-# Self-update engine.
-reqwest.workspace = true
-rustls.workspace = true
-semver.workspace = true
-minisign-verify.workspace = true
-flate2.workspace = true
-tar.workspace = true
-tempfile.workspace = true
+# Self-update engine; all optional so embedders can skip them (`update`).
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
+minisign-verify = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 
 # Windows release archives are `.zip`; nothing else in the workspace reads zip
 # files, so the dependency stays scoped to Windows builds.
 [target.'cfg(windows)'.dependencies]
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

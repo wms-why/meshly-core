@@ -26,10 +26,28 @@ jobs:
       - name: architectural gates
         run: ./scripts/check-arch.sh
       - run: cargo test --workspace
+      # R5: embedders build these crates with `default-features = false`, so the
+      # non-default feature sets have to compile on their own — including every
+      # `common` feature *alone*, because a feature that quietly needs a sibling
+      # (a test reaching into `update`, a config module calling `admin`) only
+      # breaks for whoever enables that one flag. `--all-targets` covers the
+      # unit and integration tests too.
+      - name: feature matrix (R5)
+        run: |
+          cargo check -p meshly-core-common --no-default-features --all-targets
+          cargo check -p meshly-core-common --no-default-features --features update --all-targets
+          cargo check -p meshly-core-common --no-default-features --features license --all-targets
+          cargo check -p meshly-core-common --no-default-features --features server-config --all-targets
+          cargo check -p meshly-core-common --no-default-features --features admin --all-targets
+          cargo check -p meshly-core-client --no-default-features --all-targets
+          cargo check -p meshly-core-client --no-default-features --features pair-image --all-targets
+          cargo check -p meshly-core-client --no-default-features --features cli --all-targets
       # R4: every target — unit tests, integration tests, benches and the
       # binaries — must be clippy-clean. `--all-targets` is what keeps test
       # scaffolding from rotting behind a green `cargo test`.
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The reduced-feature set is clippy-clean too, not just check-clean.
+      - run: cargo clippy -p meshly-core-client --no-default-features --all-targets -- -D warnings
 
   # The release builds every platform, but a `#[cfg(windows)]`-only code path is
   # invisible on Linux and macOS until release day — which is exactly how a

@@ -16,9 +16,53 @@ path = "src/lib.rs"
 [[bin]]
 name = "meshly-core-client"
 path = "src/main.rs"
+# The binary owns the CLI surface (`clap`, tracing setup) and renders pairing
+# QR codes, so it only builds when the `cli` feature is on.
+required-features = ["cli"]
+
+# Integration suites that drive the binary or the self-update engine. Declaring
+# them here keeps `--no-default-features --all-targets` clean instead of
+# compiling a suite whose subject is feature-gated out.
+[[test]]
+name = "auth_cli"
+path = "tests/auth_cli.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_id"
+path = "tests/cli_id.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "config_cli"
+path = "tests/config_cli.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "update"
+path = "tests/update.rs"
+required-features = ["cli"]
+
+# Embedders (the desktop app) take `default-features = false`: the engine, the
+# pairing *payload* format and the credential store need no CLI or QR crates.
+[features]
+default = ["cli", "pair-image"]
+# The `meshly-core-client` binary: argument parsing, logging, browser sign-in
+# and the self-update CLI. `meshly-core-client pair` renders QR images too, so
+# `cli` pulls in `pair-image`.
+cli = [
+    "dep:clap",
+    "dep:tracing-subscriber",
+    "dep:reqwest",
+    "dep:rustls",
+    "meshly-core-common/update",
+    "pair-image",
+]
+# QR rendering/scanning: `pair --svg/--png` and `pair scan <image>`.
+pair-image = ["dep:qrcode", "dep:rqrr", "dep:image"]
 
 [dependencies]
-meshly-core-common.workspace = true
+meshly-core-common = { workspace = true, default-features = false }
 iroh.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -26,9 +70,9 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json = "1"
-clap.workspace = true
+clap = { workspace = true, optional = true }
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
@@ -37,15 +81,15 @@ dirs.workspace = true
 # Unpadded RFC 4648 base32 for `id --base32` / `node_id_base32`; the same
 # encoding iroh's `PublicKey: FromStr` accepts.
 data-encoding = "2"
-qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"] }
-rqrr = { version = "0.11.0", default-features = false, features = ["img"] }
+qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"], optional = true }
+rqrr = { version = "0.11.0", default-features = false, features = ["img"], optional = true }
 base64.workspace = true
 # Atomic `auth.json` persistence.
 tempfile = "3"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
 # Login handoff + entitlement minting (HTTPS web endpoints).
-reqwest.workspace = true
-rustls.workspace = true
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 meshly-core-test-support.workspace = true

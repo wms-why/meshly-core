@@ -8,11 +8,14 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "cli")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "cli")]
 use tracing::info;
 
 use meshly_core_common::auth::{EntitlementClaims, decode_unverified_claims};
@@ -211,9 +214,10 @@ pub fn login_with_token(
 }
 
 // ---------------------------------------------------------------------------
-// Handoff + minting
+// Handoff + minting (the `login` half of the CLI: HTTPS + loopback listener)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "cli")]
 #[derive(Debug, Deserialize)]
 struct MintResponse {
     token: String,
@@ -226,6 +230,7 @@ struct MintResponse {
     user: Option<MintUser>,
 }
 
+#[cfg(feature = "cli")]
 #[derive(Debug, Deserialize)]
 struct MintUser {
     id: Option<String>,
@@ -233,6 +238,7 @@ struct MintUser {
     name: Option<String>,
 }
 
+#[cfg(feature = "cli")]
 fn http_client() -> Result<reqwest::Client> {
     // Match the rest of the tree: ring only, never aws-lc-rs.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -247,6 +253,7 @@ fn http_client() -> Result<reqwest::Client> {
 ///
 /// Split out from the loopback flow so integration tests can drive it against
 /// a local mock server.
+#[cfg(feature = "cli")]
 pub async fn exchange_handoff_for_token(
     base_url: &str,
     handoff_token: &str,
@@ -318,6 +325,7 @@ pub async fn exchange_handoff_for_token(
 }
 
 /// Run the browser loopback handoff and save the resulting credential.
+#[cfg(feature = "cli")]
 pub async fn login_via_browser(
     web_url: &str,
     node_id: &str,
@@ -351,8 +359,10 @@ pub async fn login_via_browser(
     Ok(stored)
 }
 
+#[cfg(feature = "cli")]
 const MAX_STRAY_CALLBACKS: usize = 32;
 
+#[cfg(feature = "cli")]
 async fn wait_for_handoff(
     listener: tokio::net::TcpListener,
     expected_state: &str,
@@ -398,6 +408,7 @@ async fn wait_for_handoff(
     }
 }
 
+#[cfg(feature = "cli")]
 async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
     let reason = if status == 200 { "OK" } else { "Error" };
     let html = format!("<!doctype html><meta charset=utf-8><title>meshly</title><p>{body}");
@@ -409,6 +420,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, status: u16, body: &str) {
     let _ = stream.shutdown().await;
 }
 
+#[cfg(feature = "cli")]
 fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
     query
         .split('&')
@@ -417,6 +429,7 @@ fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+#[cfg(feature = "cli")]
 fn urldecode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -445,6 +458,7 @@ fn urldecode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(feature = "cli")]
 fn open_system_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let cmd = ("open", vec![url]);
@@ -461,7 +475,7 @@ fn open_system_browser(url: &str) {
         .spawn();
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::*;
     use tokio::net::TcpStream;
