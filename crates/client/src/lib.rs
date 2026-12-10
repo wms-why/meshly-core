@@ -16,6 +16,10 @@ pub mod config;
 /// Consumer engine internals, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod consume;
+/// Control-plane sessions, registrations, publishing and the per-group control
+/// loop, needed by the cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod control_client;
 /// Provider handlers, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod expose;
@@ -35,9 +39,11 @@ pub use consume::{
     ConsumeSpec, ConsumeState, ReconnectConfig, RelayPolicyError, dial_stream,
     is_non_retryable_relay_error,
 };
-pub use expose::{GroupControl, PublishOutcome, PublishRequest};
+pub use control_client::{CLIENT_HEARTBEAT_INTERVAL, GroupControl, PublishOutcome, PublishRequest};
 #[doc(hidden)]
-pub use expose::{Registration, ServiceRegistration, register_with_server};
+pub use control_client::{
+    Registration, ServiceRegistration, discover, register_with_server, subscribe_on,
+};
 pub use pair::{PairError, PairingPayload, decode, decode_image};
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
@@ -46,31 +52,24 @@ pub use status::{
 pub use tokio_util::sync::CancellationToken;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh::endpoint::presets;
-use iroh::protocol::Router;
+use iroh::protocol::{Router, RouterBuilder};
 use iroh::{Endpoint, EndpointId};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::auth::decode_unverified_claims;
 use meshly_core_common::config::{GroupCredential, RootConfig};
-use meshly_core_common::protocol::{CAPABILITY_DISCOVER, Frame};
 
-/// How often the client sends a control-plane heartbeat.
-///
-/// Should be strictly less than the server's `heartbeat.timeout_secs`
-/// (default 90s) so the session never times out. 60s leaves comfortable
-/// margin against the default and matches what server.toml ships.
-pub const CLIENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+use control_client::{ControlContext, control_loop};
 
 /// Something the engine wants its embedder to know.
 ///
@@ -177,54 +176,47 @@ pub async fn run_with_address_lookup(
     .await
 }
 
-async fn run_inner(
-    config: RootConfig,
-    auth: crate::auth::AuthCredential,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
-) -> Result<()> {
-    if config.is_server() {
-        anyhow::bail!("config defines [[group]] / [groups]; refusing to start as client");
-    }
+/// Everything the `[[join]]` / legacy-token section contributes to a run.
+struct Groups {
+    /// Joined groups in config order; one control loop per entry.
+    joined: Vec<GroupCredential>,
+    /// The same credentials indexed by group name, for secret derivation.
+    credentials: HashMap<String, GroupCredential>,
+    /// Derived `scope_key` per group, computed once here.
+    scope_keys: HashMap<String, String>,
+    /// Live control-session handle per group, shared with that group's
+    /// consumers.
+    controls: HashMap<String, Arc<GroupControl>>,
+    status: Arc<RuntimeStatus>,
+}
 
-    emit(&events, ClientEvent::Phase(ClientPhase::Starting));
-
-    let (secret_key, node_id) =
-        expose::load_identity_for_client(config.common.identity_path.as_deref())?;
-
-    let server_node_id: EndpointId = config
-        .server_node_id
-        .as_ref()
-        .context("client config missing server_node_id")?
-        .parse()
-        .context("parse server_node_id")?;
-
-    // ---- groups ---------------------------------------------------------
-    let credentials = config.group_credentials();
-    if credentials.is_empty() {
+/// Derive the group credentials and build the state every group needs.
+///
+/// One shared handle per joined group: the control loop owns the live session,
+/// and that group's consumers subscribe over it.
+async fn init_groups(config: &RootConfig) -> Result<Groups> {
+    let joined = config.group_credentials();
+    if joined.is_empty() {
         anyhow::bail!("client config has neither [[join]] nor a legacy group_token");
     }
-    // One shared handle per joined group: the control loop owns the live
-    // session, and that group's consumers subscribe over it.
-    let mut by_name: HashMap<String, Arc<GroupControl>> = HashMap::new();
-    let mut cred_by_name: HashMap<String, GroupCredential> = HashMap::new();
-    for cred in &credentials {
+
+    let mut credentials = HashMap::new();
+    let mut scope_keys = HashMap::new();
+    let mut controls = HashMap::new();
+    for cred in &joined {
         let name = cred.name().to_string();
         let scope_key = cred
             .scope_key()
             .map_err(|e| anyhow::anyhow!("derive scope_key for group {name:?}: {e}"))?;
-        let control = GroupControl::new(&name, &scope_key);
-        by_name.insert(name.clone(), control);
-        cred_by_name.insert(name, cred.clone());
+        controls.insert(name.clone(), GroupControl::new(&name, &scope_key));
+        scope_keys.insert(name.clone(), scope_key);
+        credentials.insert(name, cred.clone());
     }
 
     let status = RuntimeStatus::new(config.consume.iter().map(|c| c.name.clone()));
-    for cred in &credentials {
+    for cred in &joined {
         let name = cred.name().to_string();
-        let scope_key = cred
-            .scope_key()
-            .map_err(|e| anyhow::anyhow!("derive scope_key for group {name:?}: {e}"))?;
+        let scope_key = &scope_keys[&name];
         status
             .describe_group(
                 &name,
@@ -233,10 +225,44 @@ async fn run_inner(
                 } else {
                     "derived"
                 },
-                &meshly_core_common::group::redact_scope_key(&scope_key),
+                &meshly_core_common::group::redact_scope_key(scope_key),
             )
             .await;
     }
+
+    Ok(Groups {
+        joined,
+        credentials,
+        scope_keys,
+        controls,
+        status,
+    })
+}
+
+/// The router plus what each group's control session must register.
+struct Providers {
+    router: Router,
+    /// Services scoped to each group, in config order.
+    registrations: HashMap<String, Vec<ServiceRegistration>>,
+    /// Services that asked for a public uuid, grouped by the one group they
+    /// publish through.
+    publishes: HashMap<String, Vec<PublishRequest>>,
+}
+
+/// Validate and wire every provider table onto the router.
+///
+/// `[[expose]]` / `[[static]]` / `[[ssh]]` each get their own
+/// `ProtocolHandler` on ALPN `meshly-core/<name>`, plus a
+/// `ServiceRegistration` per target group so the control loops register
+/// exactly what the router accepts.
+async fn register_providers(
+    config: &RootConfig,
+    groups: &Groups,
+    endpoint: &Endpoint,
+    server_node_id: EndpointId,
+) -> Result<Providers> {
+    let mut registrations: HashMap<String, Vec<ServiceRegistration>> = HashMap::new();
+    let mut publishes: HashMap<String, Vec<PublishRequest>> = HashMap::new();
 
     // Public endpoints: every `[[expose]]` / `[[static]]` that carries a
     // `uuid`. The uuid is a request, not a grant — the server decides
@@ -246,7 +272,6 @@ async fn run_inner(
     // several groups publishes through the **first** group only; the public
     // HTTP ingress resolves the uuid to whatever provider registered it
     // there.
-    let mut publishes_by_group: HashMap<String, Vec<expose::PublishRequest>> = HashMap::new();
     for (service, uuid, declared_groups) in config
         .expose
         .iter()
@@ -259,52 +284,39 @@ async fn run_inner(
         )
     {
         let Some(uuid) = uuid else { continue };
-        status.describe_publisher(&service, &uuid).await;
+        groups.status.describe_publisher(&service, &uuid).await;
         let target = config.provider_groups(declared_groups);
         let Some(first) = target.first() else {
             continue;
         };
-        publishes_by_group
+        publishes
             .entry(first.clone())
             .or_default()
-            .push(expose::PublishRequest {
+            .push(PublishRequest {
                 service: service.clone(),
                 uuid,
             });
     }
 
-    let mut endpoint_builder = Endpoint::builder(presets::N0).secret_key(secret_key);
-    if let Some(lookup) = address_lookup {
-        endpoint_builder = endpoint_builder.address_lookup(lookup);
-    }
-    let endpoint = endpoint_builder
-        .bind()
-        .await
-        .context("bind Iroh endpoint")?;
-
-    // What each group's control session should register. Built up front so
-    // the router and the control loops agree on the exact same list.
-    let mut registrations: HashMap<String, Vec<expose::ServiceRegistration>> = HashMap::new();
-
     // Build the router with per-service handlers (registered up front).
-    let mut router_builder = Router::builder(endpoint.clone());
     // Register a handler for the control ALPN so the server's heartbeats
     // don't get rejected (which would tear down our connection).
-    router_builder = router_builder.accept(alpn_control(), expose::ControlResponseHandler);
+    let mut router_builder: RouterBuilder = Router::builder(endpoint.clone())
+        .accept(alpn_control(), control_client::ControlResponseHandler);
 
     let provider = |name: &str,
                     declared_groups: &[String],
                     explicit_secret: Option<&str>,
                     kind: &str,
-                    entry: &mut HashMap<String, Vec<expose::ServiceRegistration>>|
+                    entry: &mut HashMap<String, Vec<ServiceRegistration>>|
      -> Vec<Vec<u8>> {
         let target = config.provider_groups(declared_groups);
-        let accepted = accepted_secrets(explicit_secret, &target, &cred_by_name);
+        let accepted = accepted_secrets(explicit_secret, &target, &groups.credentials);
         for group in &target {
             entry
                 .entry(group.clone())
                 .or_default()
-                .push(expose::ServiceRegistration {
+                .push(ServiceRegistration {
                     name: name.to_string(),
                     kind: kind.to_string(),
                     requires_service_secret: explicit_secret.is_some(),
@@ -388,67 +400,91 @@ async fn run_inner(
             "ssh handler registered"
         );
     }
-    let router = router_builder.spawn();
 
-    info!(
-        node_id = %node_id,
-        server = %server_node_id.fmt_short(),
-        groups = credentials.len(),
-        exposes = config.expose.len(),
-        static_services = config.static_services.len(),
-        ssh = config.ssh.len(),
-        consumes = config.consume.len(),
-        ssh_forwards = config.ssh_forward.len(),
-        "meshly-core-client ready"
-    );
+    Ok(Providers {
+        router: router_builder.spawn(),
+        registrations,
+        publishes,
+    })
+}
 
-    emit(
-        &events,
-        ClientEvent::Phase(ClientPhase::EndpointBound {
-            node_id: node_id.clone(),
-        }),
-    );
+/// The fixed inputs every spawn helper needs, so none of them grows a
+/// seven-argument signature.
+struct Engine<'a> {
+    endpoint: &'a Endpoint,
+    server_node_id: EndpointId,
+    auth: &'a crate::auth::AuthCredential,
+    cancel: &'a CancellationToken,
+    events: &'a mpsc::Sender<ClientEvent>,
+}
 
-    // Every task lives in this set so shutdown is a single abort-and-join.
-    let mut tasks: JoinSet<()> = JoinSet::new();
-    // Control loops live outside `tasks`: they get a bounded grace window on
-    // shutdown so a best-effort `Unpublish` can reach the server.
+/// Spawn one independent control loop per joined group.
+///
+/// A revocation, a disconnect, or a bad password in group A must never disturb
+/// group B, which is why each group gets its own loop and its own session.
+fn spawn_control_loops(
+    engine: &Engine<'_>,
+    groups: &Groups,
+    mut registrations: HashMap<String, Vec<ServiceRegistration>>,
+    mut publishes: HashMap<String, Vec<PublishRequest>>,
+) -> JoinSet<()> {
+    // Control loops live outside the consumer `JoinSet`: they get a bounded
+    // grace window on shutdown so a best-effort `Unpublish` can reach the
+    // server.
     let mut control_tasks: JoinSet<()> = JoinSet::new();
-
-    // One independent control loop per joined group. A revocation, a
-    // disconnect, or a bad password in group A must never disturb group B.
-    for cred in &credentials {
+    for cred in &groups.joined {
         let name = cred.name().to_string();
-        let control = by_name
+        let control = groups
+            .controls
             .get(&name)
             .cloned()
             .expect("every credential has a control handle");
         control_tasks.spawn(control_loop(ControlContext {
-            endpoint: endpoint.clone(),
-            server_node_id,
+            endpoint: engine.endpoint.clone(),
+            server_node_id: engine.server_node_id,
             control,
-            registration: expose::Registration {
-                scope_key: cred
-                    .scope_key()
-                    .map_err(|e| anyhow::anyhow!("derive scope_key for group {name:?}: {e}"))?,
+            registration: Registration {
+                scope_key: groups.scope_keys[&name].clone(),
                 client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
                 node_label: node_label_for_this_host(),
                 services: registrations.remove(&name).unwrap_or_default(),
-                publishes: publishes_by_group.remove(&name).unwrap_or_default(),
+                publishes: publishes.remove(&name).unwrap_or_default(),
             },
             group_name: name,
             publish_disabled: Arc::new(AtomicBool::new(false)),
             publish_failures: Arc::new(AtomicU32::new(0)),
-            status: status.clone(),
-            events: events.clone(),
-            cancel: cancel.clone(),
-            auth: auth.clone(),
+            status: groups.status.clone(),
+            events: engine.events.clone(),
+            cancel: engine.cancel.clone(),
+            auth: engine.auth.clone(),
         }));
     }
+    control_tasks
+}
 
-    // Consume services: `[[consume]]` and `[[ssh_forward]]` run the same
-    // machinery; they differ only in keep-alive, kind and the SSH hint.
-    //
+/// One `[[consume]]` / `[[ssh_forward]]` row, normalised.
+///
+/// Both tables run the *same* consumer machinery and differ only in these
+/// knobs; `[[ssh_forward]]` is not a second dial path.
+struct ConsumerEntry<'a> {
+    /// The config table this row came from, for error messages.
+    table: &'static str,
+    name: &'a str,
+    local_bind: SocketAddr,
+    group: Option<&'a str>,
+    shared_secret: Option<&'a str>,
+    keepalive_secs: Option<u64>,
+    /// `"tcp"` / `"ssh"`, advisory metadata only.
+    kind: &'static str,
+    ssh_user: Option<String>,
+}
+
+/// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
+async fn spawn_consumers(
+    config: &RootConfig,
+    engine: &Engine<'_>,
+    groups: &Groups,
+) -> Result<JoinSet<()>> {
     // Clamp user-provided backoff to sane lower bounds. Without this a
     // typo like `initial_backoff_ms = 0` would hot-loop the consume
     // task on a missing provider.
@@ -466,36 +502,70 @@ async fn run_inner(
         prefer_direct: config.reconnect.prefer_direct,
     };
 
-    for c in &config.consume {
-        let group_name = config
-            .consumer_group(c.group.as_deref())
-            .ok_or_else(|| anyhow::anyhow!("consume {:?}: no group resolved", c.name))?;
-        let control = by_name
-            .get(&group_name)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("consume {:?}: unknown group {group_name:?}", c.name))?;
-        let shared_secret =
-            resolve_consumer_secret(&cred_by_name, &group_name, c.shared_secret.as_deref())?;
-        status.describe_consumer(&c.name, "tcp").await;
-        status.set_consumer_group(&c.name, &group_name).await;
-        let state = Arc::new(consume::ConsumeState {
-            spec: consume::ConsumeSpec {
-                name: c.name.clone(),
-                local_bind: c.local_bind,
-                shared_secret,
-            },
-            server_node_id,
-            group: control,
-            endpoint: endpoint.clone(),
-            cached_provider: tokio::sync::Mutex::new(None),
-            reconnect,
-            status: status.clone(),
+    let entries = config
+        .consume
+        .iter()
+        .map(|c| ConsumerEntry {
+            table: "consume",
+            name: &c.name,
+            local_bind: c.local_bind,
+            group: c.group.as_deref(),
+            shared_secret: c.shared_secret.as_deref(),
             keepalive_secs: None,
             kind: "tcp",
             ssh_user: None,
-            cancel: cancel.clone(),
+        })
+        .chain(config.ssh_forward.iter().map(|s| ConsumerEntry {
+            table: "ssh_forward",
+            name: &s.name,
+            local_bind: s.local_bind,
+            group: s.group.as_deref(),
+            shared_secret: s.shared_secret.as_deref(),
+            keepalive_secs: s.keepalive_secs,
+            kind: "ssh",
+            ssh_user: s.user.clone(),
+        }));
+
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    for entry in entries {
+        let group_name = config.consumer_group(entry.group).ok_or_else(|| {
+            anyhow::anyhow!("{} {:?}: no group resolved", entry.table, entry.name)
+        })?;
+        let control = groups.controls.get(&group_name).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} {:?}: unknown group {group_name:?}",
+                entry.table,
+                entry.name
+            )
+        })?;
+        let shared_secret =
+            resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
+        groups
+            .status
+            .describe_consumer(entry.name, entry.kind)
+            .await;
+        groups
+            .status
+            .set_consumer_group(entry.name, &group_name)
+            .await;
+        let state = Arc::new(consume::ConsumeState {
+            spec: consume::ConsumeSpec {
+                name: entry.name.to_string(),
+                local_bind: entry.local_bind,
+                shared_secret,
+            },
+            server_node_id: engine.server_node_id,
+            group: control,
+            endpoint: engine.endpoint.clone(),
+            cached_provider: tokio::sync::Mutex::new(None),
+            reconnect,
+            status: groups.status.clone(),
+            keepalive_secs: entry.keepalive_secs,
+            kind: entry.kind,
+            ssh_user: entry.ssh_user.clone(),
+            cancel: engine.cancel.clone(),
         });
-        let name = c.name.clone();
+        let name = entry.name.to_string();
         tasks.spawn(async move {
             if let Err(e) = consume::run(state).await {
                 warn!(service = %name, err = %e, "consumer task ended");
@@ -503,49 +573,20 @@ async fn run_inner(
         });
     }
 
-    for s in &config.ssh_forward {
-        let group_name = config
-            .consumer_group(s.group.as_deref())
-            .ok_or_else(|| anyhow::anyhow!("ssh_forward {:?}: no group resolved", s.name))?;
-        let control = by_name.get(&group_name).cloned().ok_or_else(|| {
-            anyhow::anyhow!("ssh_forward {:?}: unknown group {group_name:?}", s.name)
-        })?;
-        let shared_secret =
-            resolve_consumer_secret(&cred_by_name, &group_name, s.shared_secret.as_deref())?;
-        status.describe_consumer(&s.name, "ssh").await;
-        status.set_consumer_group(&s.name, &group_name).await;
-        let state = Arc::new(consume::ConsumeState {
-            spec: consume::ConsumeSpec {
-                name: s.name.clone(),
-                local_bind: s.local_bind,
-                shared_secret,
-            },
-            server_node_id,
-            group: control,
-            endpoint: endpoint.clone(),
-            cached_provider: tokio::sync::Mutex::new(None),
-            reconnect,
-            status: status.clone(),
-            keepalive_secs: s.keepalive_secs,
-            kind: "ssh",
-            ssh_user: s.user.clone(),
-            cancel: cancel.clone(),
-        });
-        let name = s.name.clone();
-        tasks.spawn(async move {
-            if let Err(e) = consume::run(state).await {
-                warn!(service = %name, err = %e, "ssh forward task ended");
-            }
-        });
-    }
+    Ok(tasks)
+}
 
-    // One snapshot per actual state change, plus the initial state.
-    tasks.spawn(watch_status(status.clone(), events.clone(), cancel.clone()));
-
-    cancel.cancelled().await;
-    emit(&events, ClientEvent::Phase(ClientPhase::Stopping));
-    info!("shutting down meshly-core-client");
-
+/// Tear the engine down in the one order that does not strand a stream.
+///
+/// Consumers go first (they hold streams on the endpoint), then the control
+/// loops get a bounded window to withdraw public endpoints, and only then does
+/// the router drop the connections.
+async fn shutdown_engine(
+    tasks: &mut JoinSet<()>,
+    control_tasks: &mut JoinSet<()>,
+    router: Router,
+    endpoint: &Endpoint,
+) {
     // Stop listeners and forwarders first: they hold streams on the
     // endpoint, and aborting them closes those streams before the endpoint
     // goes away.
@@ -576,6 +617,89 @@ async fn run_inner(
         warn!(err = %e, "router shutdown failed");
     }
     endpoint.close().await;
+}
+
+async fn run_inner(
+    config: RootConfig,
+    auth: crate::auth::AuthCredential,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
+) -> Result<()> {
+    if config.is_server() {
+        anyhow::bail!("config defines [[group]] / [groups]; refusing to start as client");
+    }
+
+    emit(&events, ClientEvent::Phase(ClientPhase::Starting));
+
+    let (secret_key, node_id) = load_identity_for_client(config.common.identity_path.as_deref())?;
+
+    let server_node_id: EndpointId = config
+        .server_node_id
+        .as_ref()
+        .context("client config missing server_node_id")?
+        .parse()
+        .context("parse server_node_id")?;
+
+    let groups = init_groups(&config).await?;
+
+    let mut endpoint_builder = Endpoint::builder(presets::N0).secret_key(secret_key);
+    if let Some(lookup) = address_lookup {
+        endpoint_builder = endpoint_builder.address_lookup(lookup);
+    }
+    let endpoint = endpoint_builder
+        .bind()
+        .await
+        .context("bind Iroh endpoint")?;
+
+    let Providers {
+        router,
+        registrations,
+        publishes,
+    } = register_providers(&config, &groups, &endpoint, server_node_id).await?;
+
+    info!(
+        node_id = %node_id,
+        server = %server_node_id.fmt_short(),
+        groups = groups.joined.len(),
+        exposes = config.expose.len(),
+        static_services = config.static_services.len(),
+        ssh = config.ssh.len(),
+        consumes = config.consume.len(),
+        ssh_forwards = config.ssh_forward.len(),
+        "meshly-core-client ready"
+    );
+
+    emit(
+        &events,
+        ClientEvent::Phase(ClientPhase::EndpointBound {
+            node_id: node_id.clone(),
+        }),
+    );
+
+    let engine = Engine {
+        endpoint: &endpoint,
+        server_node_id,
+        auth: &auth,
+        cancel: &cancel,
+        events: &events,
+    };
+
+    let mut control_tasks = spawn_control_loops(&engine, &groups, registrations, publishes);
+    let mut tasks = spawn_consumers(&config, &engine, &groups).await?;
+
+    // One snapshot per actual state change, plus the initial state.
+    tasks.spawn(watch_status(
+        groups.status.clone(),
+        events.clone(),
+        cancel.clone(),
+    ));
+
+    cancel.cancelled().await;
+    emit(&events, ClientEvent::Phase(ClientPhase::Stopping));
+    info!("shutting down meshly-core-client");
+
+    shutdown_engine(&mut tasks, &mut control_tasks, router, &endpoint).await;
 
     emit(&events, ClientEvent::Phase(ClientPhase::Stopped));
     Ok(())
@@ -641,7 +765,21 @@ fn node_label_for_this_host() -> Option<String> {
 /// The tuple is `(secret_key, node_id)` where `node_id` is iroh's canonical
 /// string form for the public key (`PublicKey::to_string()`).
 pub fn load_identity(identity_path: Option<&Path>) -> Result<(iroh::SecretKey, String)> {
-    expose::load_identity_for_client(identity_path)
+    load_identity_for_client(identity_path)
+}
+
+/// Identity bootstrap helper for the client (same pattern as the server).
+fn load_identity_for_client(
+    identity_path: Option<&std::path::Path>,
+) -> anyhow::Result<(iroh::SecretKey, String)> {
+    let (key, paths) = match identity_path {
+        Some(p) => meshly_core_common::load_or_generate_at(p)?,
+        None => meshly_core_common::load_or_generate()?,
+    };
+    let node_id = meshly_core_common::canonical_node_id(&key.public());
+    tracing::info!(node_id = %node_id, identity = %paths.key_file.display(),
+        "client identity ready");
+    Ok((key, node_id))
 }
 
 /// This host's NodeID in iroh's canonical string form, which at iroh 1.x is
@@ -697,7 +835,7 @@ pub fn node_id_base32(identity_path: Option<&Path>) -> Result<String> {
 }
 
 /// Push an event without ever blocking the engine.
-fn emit(events: &mpsc::Sender<ClientEvent>, event: ClientEvent) {
+pub(crate) fn emit(events: &mpsc::Sender<ClientEvent>, event: ClientEvent) {
     match events.try_send(event) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -732,388 +870,6 @@ async fn watch_status(
     }
 }
 
-/// Everything one group's control-plane task needs, so it does not borrow
-/// from [`run`].
-struct ControlContext {
-    endpoint: Endpoint,
-    server_node_id: EndpointId,
-    /// Shared handle consumers use to reach this group's session.
-    control: Arc<GroupControl>,
-    registration: expose::Registration,
-    group_name: String,
-    /// Flipped once publishing is given up for this process: immediately on
-    /// an explicit `ControlError` (permanent: not enabled / uuid taken / not
-    /// the owner), or after [`MAX_PUBLISH_TRANSPORT_FAILURES`] consecutive
-    /// transport failures (an old server closes the session when it sees tag
-    /// 0x17, so retrying forever would churn the control connection). A
-    /// single transient EOF does not disable it. A restart of the client
-    /// retries from zero.
-    publish_disabled: Arc<AtomicBool>,
-    /// Consecutive rounds in which at least one `Publish` failed at the
-    /// transport level. Reset by a round with no failures.
-    publish_failures: Arc<AtomicU32>,
-    status: Arc<RuntimeStatus>,
-    events: mpsc::Sender<ClientEvent>,
-    cancel: CancellationToken,
-    auth: crate::auth::AuthCredential,
-}
-
-/// Register once, then keep one group's session alive; reconnect on failure.
-///
-/// Every joined group has its own invocation of this loop and its own
-/// `Connection`, so a revocation or network failure in one group leaves the
-/// others registered and their services reachable.
-async fn control_loop(ctx: ControlContext) {
-    let mut last_auth_token: Option<String> = None;
-    loop {
-        if ctx.cancel.is_cancelled() {
-            return;
-        }
-        ctx.control.set_connection(None).await;
-        ctx.status
-            .set_group_control_state(&ctx.group_name, ControlState::Registering, None)
-            .await;
-
-        // Resolve the token per attempt so `AuthCredential::File` picks up a
-        // `login` that happened while the loop was reconnecting.
-        let auth_token = ctx.auth.resolve();
-        if auth_token != last_auth_token {
-            // A credential change invalidates an earlier auth refusal;
-            // retry Publish so a `login` performed while running recovers.
-            ctx.publish_disabled.store(false, Ordering::Relaxed);
-            last_auth_token = auth_token.clone();
-        }
-        update_auth_status(&ctx, auth_token.as_deref()).await;
-
-        // A refused Publish disables publishing for the rest of this
-        // process. Group registration is unaffected.
-        let mut registration = ctx.registration.clone();
-        if ctx.publish_disabled.load(Ordering::Relaxed) {
-            registration.publishes.clear();
-        }
-
-        let registered = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return,
-            r = expose::register_with_server(
-                &ctx.endpoint,
-                ctx.server_node_id,
-                &registration,
-                auth_token.as_deref(),
-            ) => r,
-        };
-
-        match registered {
-            Ok(session) => {
-                let conn = session.conn.clone();
-                // Consumers can only subscribe once the session is live.
-                ctx.control.set_connection(Some(conn.clone())).await;
-                info!(group = %ctx.group_name, "registered with server");
-                if session.authenticated == Some(false) && auth_token.is_some() {
-                    warn!(
-                        group = %ctx.group_name,
-                        "server did not accept the entitlement token; managed relay/publish may be refused"
-                    );
-                    ctx.status
-                        .set_auth_warning(Some(
-                            "server rejected the entitlement token; managed relay and public publish are unavailable"
-                                .into(),
-                        ))
-                        .await;
-                }
-
-                // Fill the peer snapshot *before* publishing `Registered`, so
-                // the first settled status an embedder (or `--status` /
-                // `peers`) sees already has discovery data. Bounded so a
-                // stalled server cannot delay registration.
-                let discovery = session.supports(CAPABILITY_DISCOVER);
-                if discovery {
-                    let refresh = refresh_peers(&conn, &ctx.group_name, &ctx.status);
-                    if tokio::time::timeout(DISCOVER_FIRST_TIMEOUT, refresh)
-                        .await
-                        .is_err()
-                    {
-                        debug!(
-                            group = %ctx.group_name,
-                            "initial group discovery timed out; continuing"
-                        );
-                    }
-                }
-                ctx.status
-                    .set_group_control_state(&ctx.group_name, ControlState::Registered, None)
-                    .await;
-
-                apply_publish_outcomes(&ctx, &session.outcomes).await;
-                emit(&ctx.events, ClientEvent::Phase(ClientPhase::Registered));
-
-                let published: Vec<String> = ctx
-                    .registration
-                    .publishes
-                    .iter()
-                    .filter(|p| {
-                        session
-                            .outcomes
-                            .iter()
-                            .any(|o| o.service == p.service && o.url.is_some())
-                    })
-                    .map(|p| p.service.clone())
-                    .collect();
-
-                if !discovery {
-                    debug!(
-                        group = %ctx.group_name,
-                        "server did not advertise `discover`; skipping group discovery"
-                    );
-                }
-                keep_session(
-                    conn,
-                    &ctx.group_name,
-                    discovery,
-                    &ctx.status,
-                    &published,
-                    &ctx.cancel,
-                )
-                .await;
-                ctx.control.set_connection(None).await;
-            }
-            Err(e) => {
-                warn!(group = %ctx.group_name, err = %e,
-                    "register with server failed; retry in 5s");
-                let msg = format!("{e:#}");
-                ctx.control.set_connection(None).await;
-                ctx.status
-                    .set_group_control_state(
-                        &ctx.group_name,
-                        ControlState::Reconnecting,
-                        Some(&msg),
-                    )
-                    .await;
-                tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                }
-            }
-        }
-        if ctx.cancel.is_cancelled() {
-            return;
-        }
-    }
-}
-
-/// Publish a sign-in snapshot without ever exposing the token.
-async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
-    let mut auth = crate::status::AuthStatus {
-        signed_in: false,
-        source: ctx.auth.source().map(str::to_string),
-        ..crate::status::AuthStatus::default()
-    };
-    if let Some(token) = token {
-        match decode_unverified_claims(token) {
-            Ok(claims) => {
-                auth.signed_in = true;
-                auth.plan = Some(claims.plan.clone());
-                auth.scopes = claims.scopes.clone();
-                auth.expires_at = Some(claims.exp);
-                auth.user_id = Some(claims.sub.clone());
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                if claims.exp <= now {
-                    auth.warning =
-                        Some("entitlement token expired; run 'meshly-core-client login'".into());
-                }
-            }
-            Err(e) => {
-                auth.warning = Some(format!("stored token is not verifiable here: {e}"));
-            }
-        }
-    } else if !matches!(ctx.auth, crate::auth::AuthCredential::None) {
-        auth.warning =
-            Some("not signed in; managed relay and public publish are unavailable".into());
-    }
-    ctx.status.set_auth(auth).await;
-}
-
-/// Fold one publish round into the status snapshot and the failure budget.
-async fn apply_publish_outcomes(ctx: &ControlContext, outcomes: &[PublishOutcome]) {
-    let any_error = outcomes.iter().any(|o| o.error.is_some());
-    let refused = outcomes.iter().any(|o| o.refused);
-    if any_error {
-        // A server refusal is permanent; a transport error gets a few
-        // reconnect attempts first.
-        let failures = if refused {
-            ctx.publish_failures.load(Ordering::Relaxed)
-        } else {
-            ctx.publish_failures.fetch_add(1, Ordering::Relaxed) + 1
-        };
-        if should_disable_publishing(refused, failures) {
-            ctx.publish_disabled.store(true, Ordering::Relaxed);
-            warn!(
-                group = %ctx.group_name,
-                refused,
-                consecutive_transport_failures = failures,
-                "public publishing disabled for this process; \
-                 group features are unaffected. Restart the client to retry publishing."
-            );
-        }
-    } else if !outcomes.is_empty() {
-        // A clean round resets the transient-failure budget.
-        ctx.publish_failures.store(0, Ordering::Relaxed);
-    }
-    for outcome in outcomes {
-        match (&outcome.url, &outcome.error) {
-            (Some(url), _) => {
-                ctx.status.set_publisher_url(&outcome.service, url).await;
-            }
-            (None, Some(err)) => {
-                // Degradation, not failure: an old server, or a uuid
-                // collision, must not stop the group path.
-                warn!(
-                    group = %ctx.group_name,
-                    service = %outcome.service,
-                    uuid_prefix = %&outcome.uuid[..8.min(outcome.uuid.len())],
-                    err = %err,
-                    "public endpoint unavailable; group access continues"
-                );
-                ctx.status.set_publisher_error(&outcome.service, err).await;
-            }
-            (None, None) => {}
-        }
-    }
-}
-
-/// Hold one registered control session open until it dies or we are cancelled.
-///
-/// Two things must happen concurrently on the same connection: the server
-/// pushes heartbeats to us on bi-streams it opens, and we push heartbeats to
-/// it. iroh does not auto-drain incoming streams, so the drain loop has to run
-/// or the server's writer eventually stalls on flow control.
-async fn keep_session(
-    conn: iroh::endpoint::Connection,
-    group_name: &str,
-    discovery: bool,
-    status: &Arc<RuntimeStatus>,
-    published: &[String],
-    cancel: &CancellationToken,
-) {
-    // The first snapshot was taken by `control_loop` before it reported
-    // `Registered`; only the periodic refreshes happen here.
-
-    let mut drain = {
-        let conn = conn.clone();
-        tokio::spawn(async move {
-            loop {
-                let (_send, mut recv) = match conn.accept_bi().await {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-                let _ = Frame::read_from(&mut recv).await;
-            }
-        })
-    };
-
-    let mut discovery_tick = tokio::time::interval(DISCOVER_INTERVAL);
-    // The first tick completes immediately; the initial refresh above
-    // already covered it.
-    discovery_tick.tick().await;
-
-    // An interval, not a fresh `sleep` inside the loop: a `sleep` recreated
-    // on every iteration would restart whenever discovery fired and the
-    // heartbeat would never make progress.
-    let mut heartbeat_tick = tokio::time::interval(CLIENT_HEARTBEAT_INTERVAL);
-    heartbeat_tick.tick().await;
-
-    // Set when the `select!` below observed the drain task finish. A
-    // `JoinHandle` must not be awaited again after it completed, so the
-    // teardown below only awaits the handle it actually aborted.
-    let mut drain_finished = false;
-    'session: loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break 'session,
-            // The server closed the connection (or the drain task ended
-            // for any reason). Waiting for the next heartbeat tick would
-            // keep reporting a dead session as `Registered` for up to a
-            // minute, so leave at once and reconnect.
-            _ = &mut drain => {
-                debug!(group = %group_name, "control connection closed; will reconnect");
-                drain_finished = true;
-                break 'session;
-            }
-            _ = discovery_tick.tick(), if discovery => {
-                refresh_peers(&conn, group_name, status).await;
-            }
-            _ = heartbeat_tick.tick() => {
-                let (mut send, _recv) = match conn.open_bi().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        debug!(group = %group_name, "control connection closed; will reconnect");
-                        break 'session;
-                    }
-                };
-                if Frame::Heartbeat.write_to(&mut send).await.is_err() {
-                    debug!(group = %group_name, "heartbeat write failed; will reconnect");
-                    break 'session;
-                }
-                let _ = send.shutdown().await;
-                status.record_group_heartbeat(group_name).await;
-            }
-        }
-    }
-
-    // Best-effort withdrawal before dropping the connection. The server
-    // also GCs published endpoints when the session dies, so this only makes
-    // a clean shutdown immediate; a failure is ignored on purpose.
-    if cancel.is_cancelled() && !published.is_empty() {
-        expose::unpublish_all(&conn, published).await;
-    }
-
-    // Nothing may outlive the session: the drain loop holds the connection.
-    if !drain_finished {
-        drain.abort();
-        let _ = drain.await;
-    }
-}
-
-/// Refresh one group's discovered-peer list into the status snapshot.
-async fn refresh_peers(
-    conn: &iroh::endpoint::Connection,
-    group_name: &str,
-    status: &Arc<RuntimeStatus>,
-) {
-    match expose::discover(conn).await {
-        Ok(peers) => {
-            let snapshot = peers.iter().map(status::peer_status).collect();
-            status.set_group_peers(group_name, snapshot).await;
-        }
-        // Discovery is best-effort: a hiccup must not tear the session down.
-        Err(e) => debug!(group = %group_name, err = %e, "group discovery failed"),
-    }
-}
-
-/// How often a group's peer snapshot is refreshed while the session is live.
-const DISCOVER_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Upper bound on the initial discovery round, so a slow server cannot hold
-/// back the `Registered` state (and therefore `--status` / `peers`).
-const DISCOVER_FIRST_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Consecutive transport-level `Publish` failures tolerated before
-/// publishing is disabled for the process.
-const MAX_PUBLISH_TRANSPORT_FAILURES: u32 = 3;
-
-/// Whether a `Publish` round should stop future attempts.
-///
-/// `refused` means the server answered with `ControlError`: that will not
-/// change until the config or the server does, so stop at once. Transport
-/// failures are retried up to the threshold so a blip does not silently
-/// kill a live public endpoint.
-fn should_disable_publishing(refused: bool, consecutive_transport_failures: u32) -> bool {
-    refused || consecutive_transport_failures >= MAX_PUBLISH_TRANSPORT_FAILURES
-}
-
 fn clamp_backoff(field: &'static str, configured: u64, floor: u64) -> u64 {
     if configured < floor {
         warn!(
@@ -1123,24 +879,5 @@ fn clamp_backoff(field: &'static str, configured: u64, floor: u64) -> u64 {
         floor
     } else {
         configured
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn publishing_is_disabled_immediately_on_a_server_refusal() {
-        assert!(should_disable_publishing(true, 0));
-        assert!(should_disable_publishing(true, 1));
-    }
-
-    #[test]
-    fn publishing_tolerates_transient_failures_up_to_the_threshold() {
-        assert!(!should_disable_publishing(false, 0));
-        assert!(!should_disable_publishing(false, 1));
-        assert!(!should_disable_publishing(false, 2));
-        assert!(should_disable_publishing(false, 3));
     }
 }

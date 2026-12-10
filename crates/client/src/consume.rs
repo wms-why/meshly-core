@@ -28,7 +28,7 @@ use meshly_core_common::handshake::{HandshakeError, client_hmac_handshake};
 use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::expose::GroupControl;
+use crate::control_client::GroupControl;
 use crate::status::{ConsumerState, RuntimeStatus};
 
 /// Description of one remote service to consume.

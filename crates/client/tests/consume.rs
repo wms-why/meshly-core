@@ -32,7 +32,8 @@ use meshly_core_common::tunnel::{BiStream, bridge};
 use meshly_core_client::consume::{
     ConsumeSpec, ConsumeState, ReconnectConfig, dial_direct, dial_relay, dial_stream,
 };
-use meshly_core_client::expose::{ExposeHandler, ExposeSpec, GroupControl};
+use meshly_core_client::control_client::GroupControl;
+use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 use meshly_core_client::status::RuntimeStatus;
 
 const TEST_SERVICE: &str = "ssh";

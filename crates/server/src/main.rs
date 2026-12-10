@@ -1,8 +1,8 @@
 //! meshly-core-server entry point.
 
 use meshly_core_server::{
-    admin, audit, cli, control, ctl, http, license, policy, ratelimit, registry, relay,
-    self_update, status, store,
+    admin, audit, cli, control, ctl, http, license, policy, registry, relay, self_update, status,
+    store,
 };
 
 use std::path::{Path, PathBuf};
@@ -260,7 +260,7 @@ async fn real_main() -> Result<ExitCode> {
             relay_overrides = rate_overrides.len(),
             "relay: rate limiting ENABLED"
         );
-        Some(ratelimit::new_handle(default_bps))
+        Some(meshly_core_common::tunnel::new_handle(default_bps))
     } else {
         info!("relay: rate limiting DISABLED at master switch");
         None

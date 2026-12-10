@@ -11,8 +11,9 @@
 //! consumer computes an HMAC-SHA256 over (service, nonce) and sends
 //! `AuthProof`; the server verifies and replies `AuthOk` or `AuthErr`.
 
-// `expose.rs` only needs `static_http` for `register_with_server`, which these
-// tests never call; it is part of the library now, so no extra module here.
+// `expose.rs` owns only the provider handler; `control_client` owns the
+// control session these tests never open. Both are library modules, so no
+// extra module is declared here.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
