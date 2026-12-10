@@ -20,10 +20,9 @@
 //! 6. Server performs a bidirectional byte relay between the two
 //!    bi-streams, throttling the **reply** direction
 //!    (provider → consumer) according to
-//!    [`crate::ratelimit::RateLimitHandle`].
+//!    [`meshly_core_common::tunnel::RateLimitHandle`].
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use anyhow::Context;
 use iroh::endpoint::Connection;
@@ -37,10 +36,10 @@ use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::parse_endpoint_id;
 use meshly_core_common::policy::{Capability, Decision};
 use meshly_core_common::protocol::{AuthErr, Frame};
+use meshly_core_common::tunnel::{RateLimitHandle, bridge_split, new_handle};
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_auth_code};
-use crate::ratelimit::{self, RateLimitHandle};
 use crate::registry::ServerState;
 
 /// Protocol handler for the data-plane relay.
@@ -317,7 +316,7 @@ async fn run_relay(
     let stream_id = state.alloc_stream_id();
     let reply_bps = match initial_reply_bps {
         Some(bps) => {
-            let handle = Arc::new(AtomicU64::new(bps));
+            let handle = new_handle(bps);
             state.register_relay_rate(stream_id, handle.clone());
             Some(handle)
         }
@@ -330,14 +329,15 @@ async fn run_relay(
         "relay: tunnel established"
     );
 
-    let copied = match copy_bidirectional(
+    let copied = match bridge_split(
         (consumer_recv, consumer_send),
         (prov_recv, prov_send),
         reply_bps,
     )
     .await
+    .context("relay: byte bridge")
     {
-        Ok(n) => n,
+        Ok(stats) => stats,
         Err(e) => {
             state.unregister_relay_rate(stream_id);
             return Err(e);
@@ -347,61 +347,9 @@ async fn run_relay(
     state.unregister_relay_rate(stream_id);
     info!(
         provider = %provider.fmt_short(), service = %target_service,
-        stream_id, request_bytes = copied.0, reply_bytes = copied.1,
+        stream_id, request_bytes = copied.a_to_b, reply_bytes = copied.b_to_a,
         "relay: tunnel closed"
     );
 
     Ok(())
-}
-
-/// Bidirectional copy between two pairs of (recv, send). The
-/// `provider → consumer` direction (`b_to_a`) is throttled by
-/// `reply_bps` when present; the `consumer → provider` direction is
-/// always passed through unthrottled. `reply_bps = None` means the
-/// master switch is off and **both** directions use plain
-/// `tokio::io::copy`.
-///
-/// Returns `(request_bytes, reply_bytes)`.
-async fn copy_bidirectional(
-    a: (iroh::endpoint::RecvStream, iroh::endpoint::SendStream),
-    b: (iroh::endpoint::RecvStream, iroh::endpoint::SendStream),
-    reply_bps: Option<RateLimitHandle>,
-) -> anyhow::Result<(u64, u64)> {
-    let (mut ar, mut as_) = (a.0, a.1);
-    let (mut br, mut bs) = (b.0, b.1);
-
-    // Request: consumer → provider, never throttled.
-    let a_to_b = async {
-        tokio::io::copy(&mut ar, &mut bs)
-            .await
-            .context("relay: request copy (consumer->provider)")
-    };
-
-    // Reply: provider → consumer. Pick the right flavor based on
-    // whether the master switch is on. Both branches borrow `br`/`as_`
-    // rather than moving them so the shutdown calls below still work.
-    let (r1, r2) = match reply_bps {
-        Some(handle) => {
-            let throttled = async {
-                ratelimit::copy_throttled(&mut br, &mut as_, &handle)
-                    .await
-                    .context("relay: throttled reply copy (provider->consumer)")
-            };
-            tokio::join!(a_to_b, throttled)
-        }
-        None => {
-            let unthrottled = async {
-                tokio::io::copy(&mut br, &mut as_)
-                    .await
-                    .context("relay: unthrottled reply copy (provider->consumer)")
-            };
-            tokio::join!(a_to_b, unthrottled)
-        }
-    };
-
-    let request_bytes = r1?;
-    let reply_bytes = r2?;
-    let _ = as_.shutdown().await;
-    let _ = bs.shutdown().await;
-    Ok((request_bytes, reply_bytes))
 }

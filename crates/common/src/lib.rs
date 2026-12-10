@@ -60,7 +60,9 @@ pub use protocol::{
     Discover, DiscoverOk, Frame, FrameError, Hello, HelloOk, PeerInfo, PeerServiceInfo, Publish,
     PublishOk, Register, RegisterOk, Subscribe, SubscribeOk, Unpublish, UnpublishOk, compute_proof,
 };
-pub use tunnel::{BiStream, BridgeStats, bridge};
+pub use tunnel::{
+    BiStream, BridgeStats, RateLimitHandle, bridge, bridge_split, copy_throttled, new_handle,
+};
 pub use update::{
     Arch, Binary, Channel, DEFAULT_BASE_URL_LATEST, DEFAULT_BASE_URL_VERSION, InstallReport,
     MINISIGN_PUBLIC_KEY, Os, UpdateOptions, UpdatePlan, asset_name, check, current_asset,

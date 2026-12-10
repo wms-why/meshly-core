@@ -26,7 +26,7 @@ use meshly_core_common::alpn::alpn_for_service;
 
 use meshly_core_client::consume;
 use meshly_core_client::consume::{ConsumeSpec, ConsumeState, ReconnectConfig};
-use meshly_core_client::expose::GroupControl;
+use meshly_core_client::control_client::GroupControl;
 use meshly_core_client::ssh::{SshHandler, SshSpec};
 use meshly_core_client::status::RuntimeStatus;
 

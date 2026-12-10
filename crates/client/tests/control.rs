@@ -1,6 +1,6 @@
 //! Control plane integration tests (client side).
 //!
-//! Exercises `consume::subscribe` and `expose::register_with_server`
+//! Exercises `consume::subscribe` and `control_client::register_with_server`
 //! against a scripted fake server, through the `meshly_core_client` library.
 
 use std::collections::VecDeque;
@@ -14,7 +14,9 @@ use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::protocol::{Frame, HelloOk, RegisterOk, SubscribeOk};
 
-use meshly_core_client::expose::{Registration, ServiceRegistration, register_with_server, subscribe_on};
+use meshly_core_client::control_client::{
+    Registration, ServiceRegistration, register_with_server, subscribe_on,
+};
 
 const TEST_GROUP_TOKEN: &str = "test-token";
 

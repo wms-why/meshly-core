@@ -45,11 +45,18 @@ commits its own copy under `binaries/`). Sample configs live in `examples/`.
 (`src/lib.rs`) and the `meshly-core-client` binary (`src/main.rs`).
 `crates/server` mirrors that shape: the `meshly_core_server` library exposes
 `admin`, `audit`, `cli`, `control`, `ctl`, `http`, `license`, `policy`,
-`ratelimit`, `registry`, `relay`, `self_update`, `status`, `store` and `tls`,
+`registry`, `relay`, `self_update`, `status`, `store` and `tls`,
 and `main.rs` only declares its CLI over them. **Both binaries are thin CLIs
 over their library** — argument parsing, tracing setup, TOML loading, exit
 codes. Nothing else. New engine behaviour goes in the library, never in
 `main.rs`.
+
+Inside `crates/client` the two halves of a provider are separate modules:
+`control_client` owns the control plane (session, `Registration`,
+`PublishRequest`, and the per-group control loop) while `expose` owns only the
+TCP provider handler. `lib.rs::run_inner` is then a short sequence —
+`init_groups` → `register_providers` → `spawn_control_loops` →
+`spawn_consumers` → `shutdown_engine` — with no policy of its own.
 
 GUI clients embed the engine in-process instead of spawning the binary:
 
@@ -92,7 +99,9 @@ pub async fn run(config: RootConfig, cancel: CancellationToken,
   stream.
 - **Relay path**: the consumer dials the server on `meshly-core/data`, sends
   `DataOpen { target_service, target_provider }`; the server dials the provider
-  on `meshly-core/<service>` and copies both directions.
+  on `meshly-core/<service>` and hands both split pairs to
+  `common::tunnel::bridge_split`, which copies the request direction unthrottled
+  and the reply direction through the token bucket.
 - **Public HTTP path (v1)**: a visitor requests `https://{uuid}.{base_domain}/…`;
   `server/src/http.rs` resolves the uuid, dials the provider on
   `meshly-core/<service>`, writes `AuthRelay` as the first frame, and hands the
@@ -249,7 +258,8 @@ input-compatible through `common::parse_endpoint_id`.
 - `SendStream` / `RecvStream` (at `iroh::endpoint::*`) implement `AsyncWrite` /
   `AsyncRead` respectively but **not** both — use the `BiStream` wrapper in
   `common::tunnel` when a value must satisfy `AsyncRead + AsyncWrite` (e.g. for
-  `bridge()`).
+  `bridge()`), or hand the halves to `bridge_split` (which takes
+  `(reader, writer)` pairs and can cap the reply direction).
 - `ProtocolHandler::accept` returns `Result<(), AcceptError>`, and
   `AcceptError::from_err<T: std::error::Error>` is what you want.
   **`anyhow::Error` does not implement `std::error::Error`**: use

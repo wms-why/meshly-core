@@ -19,11 +19,11 @@ use meshly_core_common::protocol::{
     Discover, DiscoverOk, Frame, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk,
     Subscribe, SubscribeOk,
 };
+use meshly_core_common::tunnel::RateLimitHandle;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
 use meshly_core_server::policy::{PolicyEngine, SessionCtx, UsageCheck};
-use meshly_core_server::ratelimit::RateLimitHandle;
 use meshly_core_server::registry::{PublishError, ServerState};
 use meshly_core_server::relay::RelayHandler;
 
@@ -657,7 +657,7 @@ async fn relay_bytes_per_sec_clamps_a_local_unlimited_override() {
         policy,
         audit,
         Vec::new(),
-        Some(meshly_core_server::ratelimit::new_handle(10_000)),
+        Some(meshly_core_common::tunnel::new_handle(10_000)),
         lookup.clone(),
     )
     .await;

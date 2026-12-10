@@ -33,8 +33,8 @@
 //!   with 501. Ordinary requests are unaffected.
 //! - **No bandwidth throttling.** `[[publish]].bytes_per_sec` is parsed and
 //!   validated, but the body is streamed straight through; capping it would
-//!   require wrapping both body streams (the relay's `copy_throttled` works
-//!   on `AsyncRead`, which is what the hyper body abstraction hides).
+//!   require wrapping both body streams (`common::tunnel::copy_throttled`
+//!   works on `AsyncRead`, which is what the hyper body abstraction hides).
 //! - **No dynamic allow-list.** Any group member may publish its own
 //!   service (that decision lives in `control.rs`, not here).
 //!
