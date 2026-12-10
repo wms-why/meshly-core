@@ -4,6 +4,8 @@ members = [
     "crates/common",
     "crates/server",
     "crates/client",
+    "crates/test-support",
+    "crates/e2e",
 ]
 
 [workspace.package]
@@ -89,6 +91,9 @@ dashmap = "6"
 
 # Internal
 meshly-core-common = { path = "crates/common" }
+meshly-core-server = { path = "crates/server" }
+meshly-core-client = { path = "crates/client" }
+meshly-core-test-support = { path = "crates/test-support" }
 
 [profile.release]
 lto = "thin"

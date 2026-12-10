@@ -3,8 +3,8 @@
 Rust workspace on [iroh](https://github.com/n0-computer/iroh) for QUIC + NAT
 traversal: one control plane, a direct P2P data path, a relay fallback, and a
 public HTTP ingress. A git submodule of the meshly umbrella; history lives in
-`wms-why/meshly-core`. **This file holds only rules and traps.** Architecture,
-protocol and feature reference live in `docs/` — see the index at the bottom.
+`wms-why/meshly-core`. **This file holds only rules and traps** — architecture,
+protocol and feature reference live in `docs/` (index at the bottom).
 
 Production domain: **`https://meshly.link`** (canonical public Worker). The
 desktop app defaults to it via `VITE_MESHLY_WEB_URL`; don't point docs or
@@ -15,25 +15,23 @@ examples elsewhere unless describing a self-hosted install.
 ```bash
 cargo build --workspace
 cargo test  --workspace
-cargo clippy --workspace -- -D warnings
-./scripts/check-arch.sh            # architectural gates (CI runs this first)
-./scripts/check-arch.sh --strict-r1  # fail on any legacy #[path] include
+cargo clippy --workspace --all-targets -- -D warnings
+./scripts/check-arch.sh            # R1-R3 gates (CI runs this first)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `check-arch.sh`, `cargo test` and
-`cargo clippy` on Linux, and `cargo check --all-targets` on Windows and macOS.
-Keep the cross-target jobs: a `#[cfg(windows)]` path is invisible on Linux and
-has shipped a red release before.
-
-Sample configs: `examples/`. Release artifacts: `target/release/` (gitignored;
-the desktop app commits its own copy under `binaries/`).
+`cargo clippy --all-targets` on Linux, and `cargo check --all-targets` on
+Windows and macOS. Keep the cross-target jobs: a `#[cfg(windows)]` path is
+invisible on Linux and has shipped a red release before. Sample configs live in
+`examples/`; release artifacts in `target/release/` (gitignored — the desktop app
+commits its own copy under `binaries/`).
 
 ## Architectural rules
 
-**R1 — no `#[path]` source includes.** Module layout comes from the file tree.
-`#[path = "..."]` defeats `rg`, rust-analyzer and code review. Existing ones are
-a temporary exception: `check-arch.sh` warns with the count, and `--strict-r1`
-makes it an error once the server lib and the e2e crate land.
+**R1 — no `#[path]` source includes.** Module layout comes from the file tree;
+`#[path = "..."]` defeats `rg`, rust-analyzer and review, so `check-arch.sh` fails
+on any occurrence. Tests use library targets instead: `meshly_core_server`,
+`meshly_core_client`, and `crates/e2e` over `crates/test-support`.
 
 **R2 — no project phase tags in code or docs.** A `P` followed by a single digit
 (development-phase numbering) means nothing to a reader or a future agent. Write
@@ -46,22 +44,25 @@ only place a `meshly-core/` ALPN is constructed. Everywhere else calls
 `alpn_control()`, `alpn_data()` or `alpn_for_service(<svc>)` — including tests.
 A hardcoded literal is a CI error. Do not change the bytes themselves.
 
-**R4 — zero warnings across all targets.** `cargo clippy --workspace --all-targets
--- -D warnings` must stay clean. CI enables it once R1 removes the legacy
-`#[path]` dead-code noise; until then CI gates on `--workspace`.
+**R4 — zero warnings across all targets.** `cargo clippy --workspace
+--all-targets -- -D warnings` is a CI gate: unit tests, integration tests and
+binaries all have to be clean, so no suite may leave dead scaffolding behind.
 
 **R5 — the Cargo feature matrix stays green.** `--no-default-features` and the
 embedder feature subsets must compile cleanly, wired into CI once the ops/CLI
 features are isolated behind their own features.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
-HMAC handshake (`client::handshake`, shared by all three provider handlers), one
-service-name validator (`common::alpn::validate_service_name`), one uuid
-validator (`common::uuid::validate_public_uuid`). Never fork a copy per call site.
+data-plane handshake (`common::handshake` — provider, consumer and the server's
+relay leg all call it), one service-name validator
+(`common::alpn::validate_service_name`), one uuid validator
+(`common::uuid::validate_public_uuid`). Never fork a copy per call site.
 
-**Thin CLI over library.** Engine behaviour belongs in `meshly_core_client`, not
-`main.rs`, which parses arguments, sets up tracing, loads TOML and picks an exit
-code; GUI clients embed the same path through `meshly_core_client::run`.
+**Thin CLI over library.** Engine behaviour belongs in `meshly_core_client` or
+`meshly_core_server`, not `main.rs`, which parses arguments, sets up tracing,
+loads TOML and picks an exit code; GUI clients embed the same path through
+`meshly_core_client::run`. A suite that needs two crates lives in `crates/e2e`,
+never in one crate's `tests/` reaching into another crate's sources.
 
 **Capability gating.** A new capability goes into `common::policy::Capability`
 *and* is enforced at exactly one of the three documented gating points (control
@@ -95,10 +96,9 @@ installable, and never let a missing key mean "allow".
   when `[common].identity_path` is unset. Two processes on one machine collide on
   one NodeID. Always set a distinct path per process.
 - **Windows + iroh 1.0 + public DERP:** (a) QUIC multipath bug
-  `PATH_CIDS_BLOCKED next sequence number larger than in local state` when
-  direct streams open during relay migration — falls back to relay, likely
-  upstream; (b) the heartbeat sweep is aggressive, so use
-  `heartbeat.timeout_secs >= 600` in tests.
+  `PATH_CIDS_BLOCKED next sequence number larger than in local state` when direct
+  streams open during relay migration — falls back to relay, likely upstream;
+  (b) the heartbeat sweep is aggressive, so use `heartbeat.timeout_secs >= 600`.
 
 ## Reference index
 

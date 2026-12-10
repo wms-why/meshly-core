@@ -2,20 +2,6 @@
 //! consumer must surface `RelayPolicyError` from `dial_stream` immediately, not
 //! retry.
 
-mod common;
-
-#[path = "../../server/src/audit.rs"]
-mod audit;
-#[path = "../../server/src/control.rs"]
-mod control;
-#[path = "../../server/src/policy.rs"]
-mod policy;
-#[path = "../../server/src/ratelimit.rs"]
-mod ratelimit;
-#[path = "../../server/src/registry.rs"]
-mod registry;
-#[path = "../../server/src/relay.rs"]
-mod relay;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,11 +21,11 @@ use meshly_core_common::alpn::{alpn_control, alpn_data};
 use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
 use meshly_core_common::protocol::AUTH_ERR_AUTH_REQUIRED;
 
-use crate::audit::AuditLog;
-use crate::control::{ControlConfig, ControlHandler};
-use crate::policy::{PolicyEngine, ServerAuthConfig};
-use crate::registry::ServerState;
-use crate::relay::RelayHandler;
+use meshly_core_server::audit::AuditLog;
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::policy::{PolicyEngine, ServerAuthConfig};
+use meshly_core_server::registry::ServerState;
+use meshly_core_server::relay::RelayHandler;
 
 const TOKEN: &str = "relay-auth-test-token";
 
@@ -65,7 +51,7 @@ fn registration(services: Vec<ServiceRegistration>) -> Registration {
 async fn unauthenticated_relay_is_refused_without_retrying() {
     let lookup = Arc::new(MemoryLookup::new());
     let dir = tempdir().unwrap();
-    let (server, _key) = common::test_endpoint_in_lookup(dir.path(), lookup.clone())
+    let (server, _key) = meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup.clone())
         .await
         .unwrap();
 
@@ -107,7 +93,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
         .spawn();
 
     let provider_dir = tempdir().unwrap();
-    let (provider, _) = common::test_endpoint_in_lookup(provider_dir.path(), lookup.clone())
+    let (provider, _) = meshly_core_test_support::test_endpoint_in_lookup(provider_dir.path(), lookup.clone())
         .await
         .unwrap();
     let provider_session = register_with_server(
@@ -125,7 +111,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
     assert_eq!(provider_session.authenticated, Some(false));
 
     let consumer_dir = tempdir().unwrap();
-    let (consumer, _) = common::test_endpoint_in_lookup(consumer_dir.path(), lookup.clone())
+    let (consumer, _) = meshly_core_test_support::test_endpoint_in_lookup(consumer_dir.path(), lookup.clone())
         .await
         .unwrap();
     let consumer_session =

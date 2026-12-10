@@ -26,17 +26,21 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
+use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 use meshly_core_common::protocol::{
     Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo, Register, RegisterOk, Subscribe,
-    SubscribeOk, compute_proof,
+    SubscribeOk,
 };
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::handshake::{ServeContext, ServerHandshake, server_handshake};
+use crate::provider::dial_backend;
+
+/// How long a provider waits for the local backend to accept before giving
+/// up on a stream. Also bounds the `static` and `ssh` handlers.
+pub(crate) const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Description of one service to expose.
 #[derive(Debug, Clone)]
@@ -98,23 +102,12 @@ impl ExposeHandler {
         debug!(service = %self.spec.name, "expose: auth ok, bridging to backend");
 
         // Dial local backend with a timeout.
-        let backend = tokio::time::timeout(
-            Duration::from_secs(5),
-            TcpStream::connect(self.spec.local_addr),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("backend connect timed out"))?
-        .with_context(|| format!("connect backend {}", self.spec.local_addr))?;
+        let backend = dial_backend(self.spec.local_addr, BACKEND_CONNECT_TIMEOUT).await?;
 
         let _stats = bridge(backend, BiStream::new(recv, send)).await?;
         info!(service = %self.spec.name, "expose: tunnel closed");
         Ok(())
     }
-}
-
-/// Helper: compute a proof client-side. Exposed for tests + reuse.
-pub fn make_proof(secret: &[u8], service: &str, nonce: &[u8; 32]) -> [u8; 32] {
-    compute_proof(secret, service, nonce)
 }
 
 /// Protocol handler for incoming control connections on the client side.

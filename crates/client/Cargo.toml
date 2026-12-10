@@ -34,8 +34,6 @@ futures.workspace = true
 rand.workspace = true
 hex.workspace = true
 dirs.workspace = true
-# Constant-time comparison of accepted data-plane secrets.
-subtle.workspace = true
 # Unpadded RFC 4648 base32 for `id --base32` / `node_id_base32`; the same
 # encoding iroh's `PublicKey: FromStr` accepts.
 data-encoding = "2"
@@ -50,12 +48,11 @@ reqwest.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]
+meshly-core-test-support.workspace = true
 ed25519-dalek.workspace = true
 # `config::tests` parses the shipped template with the same TOML crate the
 # config loader uses, so a template the loader cannot read fails the build.
 toml.workspace = true
-# `server/src/registry.rs` is re-included by tests/groups_engine.rs.
-dashmap.workspace = true
 # Integration test for the self-update engine: it builds a real release archive
 # and a real checksum manifest, so the tests exercise the same code paths as a
 # genuine `meshly update`.

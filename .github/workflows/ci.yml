@@ -26,9 +26,10 @@ jobs:
       - name: architectural gates
         run: ./scripts/check-arch.sh
       - run: cargo test --workspace
-      # AGENTS.md documents this exact form: test targets carry pre-existing
-      # dead-code warnings, so `--all-targets` is not part of the gate.
-      - run: cargo clippy --workspace -- -D warnings
+      # R4: every target — unit tests, integration tests, benches and the
+      # binaries — must be clippy-clean. `--all-targets` is what keeps test
+      # scaffolding from rotting behind a green `cargo test`.
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # The release builds every platform, but a `#[cfg(windows)]`-only code path is
   # invisible on Linux and macOS until release day — which is exactly how a

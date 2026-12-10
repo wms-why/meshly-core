@@ -1,30 +1,7 @@
 //! Admin control plane integration tests.
 //!
-//! The server binary has no `[lib]` target, so the private modules are
-//! re-included with `#[path]`, exactly like the other integration suites.
-
-#[path = "../src/admin.rs"]
-mod admin;
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/control.rs"]
-mod control;
-#[path = "../src/ctl.rs"]
-mod ctl;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/ratelimit.rs"]
-mod ratelimit;
-#[path = "../src/registry.rs"]
-mod registry;
-#[path = "../src/relay.rs"]
-mod relay;
-#[path = "../src/status.rs"]
-mod status;
-#[path = "../src/store.rs"]
-mod store;
-#[path = "../src/tls.rs"]
-mod tls;
+//! They drive `meshly_core_server` directly — the same modules the binary
+//! links — so nothing here duplicates production code.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,15 +23,16 @@ use meshly_core_common::policy::{
     Capability, CapabilitySet, Policy, PolicySource, PublishAdmission, QuotaTable,
 };
 use meshly_core_common::protocol::CONTROL_ERR_SCOPE_REVOKED;
+use meshly_core_server::{admin, audit, ctl, registry, store};
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::admin::AdminServer;
-use crate::policy::{ClockFn, PolicyEngine};
-use crate::registry::{GroupKind, ServerState};
-use crate::store::PolicyStore;
+use meshly_core_server::admin::AdminServer;
+use meshly_core_server::policy::{ClockFn, PolicyEngine};
+use meshly_core_server::registry::{GroupKind, ServerState};
+use meshly_core_server::store::PolicyStore;
 
 const SCOPE_A: &str = "g1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SCOPE_B: &str = "g1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -543,7 +521,7 @@ async fn oversized_admin_body_is_413() {
     ))
     .await;
 
-    let body = vec![b' '; crate::admin::MAX_ADMIN_BODY_BYTES + 1];
+    let body = vec![b' '; meshly_core_server::admin::MAX_ADMIN_BODY_BYTES + 1];
     let (status, _) = http(addr, "POST", "/admin/v1/policy", Some(&body)).await;
     assert_eq!(status, 413);
     cancel.cancel();

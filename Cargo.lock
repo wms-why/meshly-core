@@ -2024,7 +2024,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
- "dashmap",
  "data-encoding",
  "dirs",
  "ed25519-dalek",
@@ -2034,6 +2033,7 @@ dependencies = [
  "image",
  "iroh",
  "meshly-core-common",
+ "meshly-core-test-support",
  "minisign",
  "qrcode",
  "rand 0.8.7",
@@ -2043,7 +2043,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subtle",
  "tar",
  "tempfile",
  "thiserror 1.0.69",
@@ -2088,6 +2087,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshly-core-e2e"
+version = "0.1.2"
+dependencies = [
+ "iroh",
+ "meshly-core-client",
+ "meshly-core-common",
+ "meshly-core-server",
+ "meshly-core-test-support",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "meshly-core-server"
 version = "0.1.2"
 dependencies = [
@@ -2103,6 +2116,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "meshly-core-common",
+ "meshly-core-test-support",
  "minisign",
  "rand 0.8.7",
  "rcgen",
@@ -2110,7 +2124,6 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "subtle",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -2118,6 +2131,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "meshly-core-test-support"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "iroh",
 ]
 
 [[package]]

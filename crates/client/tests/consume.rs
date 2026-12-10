@@ -1,10 +1,8 @@
-//! Phase 3 — data plane HMAC handshake integration tests (client side).
+//! Data plane HMAC handshake integration tests (client side).
 //!
 //! Exercises `consume::dial_direct`, `consume::dial_relay`, and
-//! `consume::dial_stream` end-to-end over real Iroh endpoints. The
-//! client crate is a binary, so its private modules are re-included
-//! via `#[path]` so the tests can construct a `ConsumeState` and call
-//! the dial helpers directly.
+//! `consume::dial_stream` end-to-end over real Iroh endpoints, using the
+//! `meshly_core_client` library.
 //!
 //! Protocol summary: see `crates/common/src/protocol.rs`. The
 //! `dial_direct` / `dial_relay` paths use the production handshake —
@@ -12,23 +10,6 @@
 //! up an ExposeHandler that mirrors what a real meshly-core-client's
 //! expose side would do, plus a tiny in-memory relay for tests that
 //! need to exercise the relay path.
-
-mod common;
-
-// Re-include the client crate's private modules so the tests can
-// construct a ConsumeState and call dial_direct / dial_relay / dial_stream.
-#[path = "../src/consume.rs"]
-mod consume;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/handshake.rs"]
-mod handshake;
-#[path = "../src/ssh.rs"]
-mod ssh;
-#[path = "../src/static_http.rs"]
-mod static_http;
-#[path = "../src/status.rs"]
-mod status;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -48,11 +29,11 @@ use meshly_core_common::alpn::{alpn_data, alpn_for_service};
 use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::consume::{
+use meshly_core_client::consume::{
     ConsumeSpec, ConsumeState, ReconnectConfig, dial_direct, dial_relay, dial_stream,
 };
-use crate::expose::{ExposeHandler, ExposeSpec, GroupControl};
-use crate::status::RuntimeStatus;
+use meshly_core_client::expose::{ExposeHandler, ExposeSpec, GroupControl};
+use meshly_core_client::status::RuntimeStatus;
 
 const TEST_SERVICE: &str = "ssh";
 const TEST_SECRET: &[u8] = b"client-auth-secret";
@@ -117,7 +98,7 @@ async fn spawn_expose_provider(
         }),
     });
     let dir = tempdir().unwrap();
-    let (ep, router) = common::test_provider_in_lookup(
+    let (ep, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_for_service(service).unwrap(),
         handler,
@@ -131,7 +112,7 @@ async fn spawn_expose_provider(
 /// Build a consumer endpoint that uses the shared `MemoryLookup`.
 async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -142,7 +123,7 @@ async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
 /// See `test_endpoint_in_lookup_offline`.
 async fn make_consumer_offline(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup_offline(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup_offline(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -165,7 +146,7 @@ async fn make_consume_state(
         shared_secret: secret.to_vec(),
     };
     let status = RuntimeStatus::new(vec![service.to_string()]);
-    let state = Arc::new(ConsumeState {
+    Arc::new(ConsumeState {
         spec,
         server_node_id,
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
@@ -184,8 +165,7 @@ async fn make_consume_state(
         ssh_user: None,
         // Never cancelled: these tests drive the dial path, not shutdown.
         cancel: tokio_util::sync::CancellationToken::new(),
-    });
-    state
+    })
 }
 
 // ----------------------------------------------------------------------
@@ -261,8 +241,8 @@ async fn dial_direct_bad_proof_returns_auth_err() {
         .expect_err("dial_direct with wrong secret must fail");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("provider rejected proof"),
-        "error message must mention 'provider rejected proof' so the cache-invalidation classifier picks it up; got: {msg:?}"
+        meshly_core_client::consume::is_auth_error(&err),
+        "a bad proof must classify as an auth error so the cached provider id is invalidated; got: {msg:?}"
     );
 
     drop(state);
@@ -363,7 +343,7 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
     // "Server" endpoint on the server_lookup.
     let relay_handler = Arc::new(TestRelay::new());
     let dir = tempdir().unwrap();
-    let (server_ep, server_router) = common::test_provider_in_lookup(
+    let (server_ep, server_router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_data(),
         relay_handler.clone(),
@@ -445,7 +425,7 @@ async fn dial_relay_happy_path() {
 
     let relay_handler = Arc::new(TestRelay::new());
     let dir = tempdir().unwrap();
-    let (server_ep, server_router) = common::test_provider_in_lookup(
+    let (server_ep, server_router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_data(),
         relay_handler.clone(),
@@ -521,7 +501,7 @@ async fn consume_bridge_round_trip() {
 
     let run_state = state.clone();
     let run_task = tokio::spawn(async move {
-        let _ = crate::consume::run(run_state).await;
+        let _ = meshly_core_client::consume::run(run_state).await;
     });
 
     // Give the listener a moment to come up.
@@ -581,7 +561,7 @@ impl ProtocolHandler for TestRelay {
                 let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();
                 AcceptError::from_boxed(boxed)
             })?;
-        let (mut cs, mut cr) = match conn.accept_bi().await {
+        let (cs, mut cr) = match conn.accept_bi().await {
             Ok(p) => p,
             Err(e) => {
                 let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();
@@ -625,7 +605,7 @@ impl ProtocolHandler for TestRelay {
                 return Ok(());
             }
         };
-        let (mut ps, mut pr) = match provider_conn.open_bi().await {
+        let (ps, pr) = match provider_conn.open_bi().await {
             Ok(p) => p,
             Err(e) => {
                 debug!(err = %e, "TestRelay: open_bi to provider");

@@ -152,14 +152,12 @@ async fn multi_group_config_reports_every_group_without_secrets() {
     let engine = tokio::spawn(run(cfg, cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
-        let mut last = None;
         loop {
             match rx.recv().await {
                 Some(ClientEvent::Status(snap)) => {
                     let both = snap.groups.contains_key("home") && snap.groups.contains_key("work");
-                    last = Some(snap);
                     if both {
-                        break last.unwrap();
+                        break snap;
                     }
                 }
                 None => panic!("engine closed the event channel before a status arrived"),

@@ -9,9 +9,16 @@ wire contract lives in [`control-protocol.md`](control-protocol.md).
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `meshly-core-common` | `crates/common` | Wire protocol, config schema, groups, policy vocabulary, licence format, admin contract, entitlement verification, iroh tunnel helpers, self-update engine. No sockets, no tokio runtime of its own. |
-| `meshly-core-server` | `crates/server` | Binary `meshly-core-server`: control-plane registry, data-plane relay fallback, public HTTP ingress, admin plane, audit log. |
+| `meshly-core-common` | `crates/common` | Wire protocol, config schema, groups, policy vocabulary, licence format, admin contract, entitlement verification, the data-plane handshake (`common::handshake`), iroh tunnel helpers, self-update engine. No sockets, no tokio runtime of its own. |
+| `meshly-core-server` | `crates/server` | Library `meshly_core_server` **and** binary `meshly-core-server`: control-plane registry, data-plane relay fallback, public HTTP ingress, admin plane, audit log. |
 | `meshly-core-client` | `crates/client` | Library `meshly_core_client` **and** binary `meshly-core-client`: provider + consumer engine, pairing, self-update CLI. |
+| `meshly-core-test-support` | `crates/test-support` | `publish = false`; the shared test endpoints (`test_endpoint`, `test_provider`, `test_provider_in_lookup`, …). Depends only on `iroh` and `anyhow`. |
+| `meshly-core-e2e` | `crates/e2e` | `publish = false`; integration suites that need both the server and the client (`tests/auth.rs`, `tests/groups_engine.rs`, `tests/relay_auth_gating.rs`). Its library is empty on purpose. |
+
+Every integration test is an ordinary `tests/` target over a public library:
+there is no `#[path = "../src/…"]` include anywhere (rule R1 in
+[`AGENTS.md`](../AGENTS.md)). A suite that touches one crate lives in that
+crate's `tests/`; a suite that spans two lives in `crates/e2e`.
 
 Release artifacts land in `target/release/` (gitignored here; the desktop app
 commits its own copy under `binaries/`). Sample configs live in `examples/`.
@@ -32,13 +39,17 @@ commits its own copy under `binaries/`). Sample configs live in `examples/`.
   and print each joined group's discovered peers and services. Never prints
   passwords, `data_key`s, or full scope keys.
 
-## Library target and the embedding API
+## Library targets and the embedding API
 
 `crates/client` builds two targets: the `meshly_core_client` library
-(`src/lib.rs`) and the `meshly-core-client` binary (`src/main.rs`). **The
-binary is a thin CLI over the library** — argument parsing, tracing setup, TOML
-loading, exit codes. Nothing else. New engine behaviour goes in the library,
-never in `main.rs`.
+(`src/lib.rs`) and the `meshly-core-client` binary (`src/main.rs`).
+`crates/server` mirrors that shape: the `meshly_core_server` library exposes
+`admin`, `audit`, `cli`, `control`, `ctl`, `http`, `license`, `policy`,
+`ratelimit`, `registry`, `relay`, `self_update`, `status`, `store` and `tls`,
+and `main.rs` only declares its CLI over them. **Both binaries are thin CLIs
+over their library** — argument parsing, tracing setup, TOML loading, exit
+codes. Nothing else. New engine behaviour goes in the library, never in
+`main.rs`.
 
 GUI clients embed the engine in-process instead of spawning the binary:
 
@@ -106,11 +117,13 @@ entry, and the consumer side dials **per forwarded stream**, not per
   invalidates the cached provider NodeID on a provider auth error and surfaces
   a non-retryable relay refusal instead of looping.
 - `consume::dial_direct(state, provider_id)` — dials the provider on
-  `alpn_for_service(<service>)` and runs the HMAC handshake.
+  `alpn_for_service(<service>)` and runs
+  `common::handshake::client_hmac_handshake`.
 - `consume::dial_relay(state, provider_id)` — dials the server on
   `alpn_data()` and sends `DataOpen`.
 - `server::http` dials the provider once per **visitor request** on the same
-  ALPN, with `AuthRelay` instead of the HMAC handshake.
+  ALPN and runs `common::handshake::relay_open_handshake` (`AuthRelay`, no
+  secret) instead of the HMAC handshake.
 
 So all three paths currently pay a QUIC connection setup per stream; there is
 no long-lived shared data connection to reuse. `[[consume]]`'s long-lived
@@ -147,8 +160,11 @@ bridge):
   invalidation.
 - `[[ssh_forward]].local_bind` may use port `0` (ephemeral); the resolved
   address is written to `runtime.consumers.<name>.local_addr`.
-- The provider handshake lives in `client::handshake` and all three handlers
-  (`expose`, `static_http`, `ssh`) use it. Don't inline another copy.
+- The provider handshake lives in `common::handshake::server_handshake`, and
+  all three handlers (`expose`, `static_http`, `ssh`) use it. Don't inline
+  another copy: the frame order is shared with the consumer half
+  (`client_hmac_handshake`) and the server's relay leg
+  (`relay_open_handshake`).
 - `[[expose]]` and `[[static]]` accept an optional `uuid`. It is **not** a name:
   it does not occupy the shared service-name namespace, and an entry without it
   stays group-only. `[[ssh]]` has no `uuid` (v1 does not publish SSH).

@@ -1,10 +1,8 @@
-//! Phase 3 — data plane HMAC handshake integration tests (server side).
+//! Data plane HMAC handshake integration tests (server side).
 //!
-//! These tests exercise the production `ExposeHandler` (defined in
-//! `crates/client/src/expose.rs`) end-to-end over a real Iroh transport.
-//! The handler's source file is re-included via `#[path]` so the tests
-//! can construct it directly without exposing a library crate (the
-//! production binary's `Cargo.toml` has no `[lib]` section).
+//! These exercise the production `ExposeHandler` (defined in
+//! `crates/client/src/expose.rs`) end-to-end over a real Iroh transport,
+//! built from the `meshly_core_client` library.
 //!
 //! Protocol summary (see `crates/common/src/protocol.rs` for full
 //! details): the consumer sends `AuthHello` first after `open_bi()` to
@@ -13,18 +11,8 @@
 //! consumer computes an HMAC-SHA256 over (service, nonce) and sends
 //! `AuthProof`; the server verifies and replies `AuthOk` or `AuthErr`.
 
-mod common;
-
-// `expose.rs` references `super::static_http::StaticSpec` inside
-// `register_with_server`. We don't call `register_with_server` from any
-// test, but the module must still compile, so re-include `static_http.rs`
-// here too.
-#[path = "../../client/src/expose.rs"]
-mod expose;
-#[path = "../../client/src/handshake.rs"]
-mod handshake;
-#[path = "../../client/src/static_http.rs"]
-mod static_http;
+// `expose.rs` only needs `static_http` for `register_with_server`, which these
+// tests never call; it is part of the library now, so no extra module here.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -42,7 +30,7 @@ use meshly_core_common::protocol::{
     compute_proof,
 };
 
-use crate::expose::{ExposeHandler, ExposeSpec};
+use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 
 const TEST_SERVICE: &str = "ssh";
 const TEST_SECRET: &[u8] = b"server-auth-secret";
@@ -122,7 +110,7 @@ async fn spawn_expose_provider_with(
         }),
     });
     let dir = tempdir().unwrap();
-    common::test_provider_in_lookup(
+    meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_for_service(service).unwrap(),
         handler,
@@ -135,7 +123,7 @@ async fn spawn_expose_provider_with(
 /// Build a consumer endpoint that uses the shared `MemoryLookup`.
 async fn make_consumer(lookup: Arc<MemoryLookup>) -> iroh::Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -218,7 +206,7 @@ where
         Ok(Ok(other)) => {
             panic!("expected AuthErr or close, got frame {other:?}")
         }
-        Ok(Err(_)) => AuthFailOutcome::Closed,
+        Ok(Err(_)) => AuthFailOutcome::ConnectionLost,
         Err(_) => AuthFailOutcome::Closed,
     }
 }

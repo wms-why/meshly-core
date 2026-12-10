@@ -24,10 +24,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::{alpn_data, alpn_for_service};
-use meshly_core_common::protocol::{AuthErr, AuthNonce, AuthOk, AuthProof, Frame};
+use meshly_core_common::handshake::{HandshakeError, client_hmac_handshake};
+use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::expose::{GroupControl, make_proof};
+use crate::expose::GroupControl;
 use crate::status::{ConsumerState, RuntimeStatus};
 
 /// Description of one remote service to consume.
@@ -323,14 +324,20 @@ pub fn is_non_retryable_relay_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Best-effort classification: is this error a provider auth failure
-/// (bad proof / wrong service), which strongly suggests the cached
-/// provider id is stale?
-fn is_auth_error(e: &anyhow::Error) -> bool {
-    let msg = format!("{e:#}");
-    msg.contains("provider rejected proof")
-        || msg.contains("provider auth err")
-        || msg.contains("AuthErr")
+/// Best-effort classification: is this error a handshake refusal from the
+/// provider, which strongly suggests the cached provider id is stale?
+///
+/// Typed, not textual: the dial helpers wrap [`HandshakeError`] in the
+/// returned [`anyhow::Error`], so a rename of a log message can never change
+/// reconnect behaviour.
+#[doc(hidden)]
+pub fn is_auth_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<HandshakeError>(),
+            Some(HandshakeError::AuthErr { .. } | HandshakeError::ConnectionLost(_))
+        )
+    })
 }
 
 #[doc(hidden)]
@@ -366,50 +373,24 @@ pub async fn dial_direct(
     };
     // Run the HMAC handshake on the same bi-stream we will bridge, so
     // we do not need a second stream and do not leak an unauthenticated
-    // one into the provider's handler.
+    // one into the provider's handler. `client_hmac_handshake` is the exact
+    // mirror of the provider half (see `meshly_core_common::handshake`).
     let (mut send, mut recv) = conn.open_bi().await?;
-    // Quinn's bi-stream handshake only progresses once the caller of
-    // `open_bi()` writes to its `SendStream`; the peer cannot observe
-    // `accept_bi()` returning until that first write lands. We send an
-    // empty `AuthHello` frame first to unblock the provider side
-    // before we block waiting for its `AuthNonce` reply.
-    Frame::AuthHello
-        .write_to(&mut send)
+    client_hmac_handshake(&mut send, &mut recv, &service_name, &shared_secret)
         .await
-        .context("write auth hello")?;
-    let nonce_frame = Frame::read_from(&mut recv).await?;
-    let nonce = match nonce_frame {
-        Frame::AuthNonce(AuthNonce { nonce }) => nonce,
-        Frame::AuthErr(AuthErr { code, reason }) => {
-            return Err(anyhow!("provider auth err code={code} reason={reason}"));
-        }
-        other => return Err(anyhow!("expected AuthNonce, got {other:?}")),
-    };
-    let proof = make_proof(&shared_secret, &service_name, &nonce);
-    Frame::AuthProof(AuthProof { mac: proof })
-        .write_to(&mut send)
-        .await?;
-    // Read AuthOk / AuthErr / connection close. The provider's
-    // ExposeHandler responds with AuthErr + close on bad proof; Quinn
-    // may tear the connection down before the AuthErr bytes reach us
-    // (the QUIC stream buffer is dropped along with the connection).
-    // We classify both shapes as auth failure so the dial_stream
-    // is_auth_error classifier can still invalidate the cached
-    // provider id.
-    match Frame::read_from(&mut recv).await {
-        Ok(Frame::AuthOk(AuthOk)) => {
-            debug!(service = %service_name, "direct auth ok");
-            Ok((conn, send, recv))
-        }
-        Ok(Frame::AuthErr(AuthErr { code, reason })) => Err(anyhow!(
-            "provider rejected proof: code={code} reason={reason}"
-        )),
-        Ok(other) => Err(anyhow!("expected AuthOk, got {other:?}")),
-        Err(e) => Err(anyhow!(
-            "provider rejected proof: code={} reason=connection lost ({e})",
-            meshly_core_common::protocol::AUTH_ERR_BAD_PROOF
-        )),
-    }
+        .map_err(direct_handshake_error)?;
+    debug!(service = %service_name, "direct auth ok");
+    Ok((conn, send, recv))
+}
+
+/// Map a handshake failure onto the dial error the reconnect loop sees.
+///
+/// The [`HandshakeError`] is kept in the [`anyhow::Error`] chain so
+/// [`is_auth_error`] can classify it by type: both an `AuthErr` and a stream
+/// that dies where the verdict was due mean "this provider does not accept
+/// us", which makes a cached provider id stale.
+fn direct_handshake_error(e: HandshakeError) -> anyhow::Error {
+    anyhow::Error::new(e).context("direct provider handshake failed")
 }
 
 #[doc(hidden)]
@@ -445,46 +426,39 @@ pub async fn dial_relay(
     // 2. The provider runs an HMAC handshake on the first bi-stream it
     //    accepts. The server's relay handler byte-bridges the two
     //    streams, so the AuthHello / AuthNonce / AuthProof / AuthOk
-    //    frames flow transparently through it.
-    //
-    //    Write AuthHello immediately after DataOpen so the bytes
-    //    reach the relay server's outbound (which is feeding the
-    //    server→provider stream) — this is what unblocks the
-    //    provider's `accept_bi()` on the relayed stream. Without it
-    //    both sides block: the relay can't deliver a SYN to the
-    //    provider (the server-to-provider `open_bi` hasn't written
-    //    anything) and the provider can't proceed.
-    Frame::AuthHello
-        .write_to(&mut send)
-        .await
-        .context("relay: write auth hello")?;
-    let nonce_frame = Frame::read_from(&mut recv).await?;
-    let nonce = match nonce_frame {
-        Frame::AuthNonce(AuthNonce { nonce }) => nonce,
-        Frame::AuthErr(AuthErr { code, reason }) => {
-            return Err(relay_refusal(code, &reason).into());
+    //    frames flow transparently through it. `client_hmac_handshake`
+    //    writes AuthHello immediately after DataOpen, which is what
+    //    unblocks the provider's `accept_bi()` on the relayed stream:
+    //    without it both sides block, because the relay cannot deliver a
+    //    SYN to the provider until the server-to-provider `open_bi` has
+    //    written something.
+    client_hmac_handshake(
+        &mut send,
+        &mut recv,
+        &state.spec.name,
+        &state.spec.shared_secret,
+    )
+    .await
+    .map_err(relay_handshake_error)?;
+    debug!(service = %state.spec.name, "relay auth ok");
+    Ok((conn, send, recv))
+}
+
+/// Map a handshake failure onto the dial error the reconnect loop sees.
+///
+/// A relay `AuthErr` becomes a [`RelayPolicyError`] so `dial_stream` can stop
+/// retrying a refused account. Every other shape stays a plain error: the
+/// provider-id cache is keyed by the control plane, and a relay hop dying says
+/// nothing about it.
+fn relay_handshake_error(e: HandshakeError) -> anyhow::Error {
+    match e {
+        HandshakeError::AuthErr { code, reason } => relay_refusal(code, &reason).into(),
+        HandshakeError::ConnectionLost(inner) => {
+            // Deliberately not an `is_auth_error`: a relayed stream that dies
+            // mid-handshake is not evidence that the provider id is stale.
+            inner.context("relay auth rejected: connection lost")
         }
-        other => return Err(anyhow!("expected AuthNonce from relay, got {other:?}")),
-    };
-    let proof = make_proof(&state.spec.shared_secret, &state.spec.name, &nonce);
-    Frame::AuthProof(AuthProof { mac: proof })
-        .write_to(&mut send)
-        .await?;
-    // See `dial_direct`: the provider may tear the QUIC stream down
-    // before its AuthErr reaches us. Classify connection-lost here as
-    // auth failure too so dial_stream's is_auth_error invalidates the
-    // cached provider id.
-    match Frame::read_from(&mut recv).await {
-        Ok(Frame::AuthOk(AuthOk)) => {
-            debug!(service = %state.spec.name, "relay auth ok");
-            Ok((conn, send, recv))
-        }
-        Ok(Frame::AuthErr(AuthErr { code, reason })) => Err(relay_refusal(code, &reason).into()),
-        Ok(other) => Err(anyhow!("expected AuthOk from relay, got {other:?}")),
-        Err(e) => Err(anyhow!(
-            "relay auth rejected: code={} reason=connection lost ({e})",
-            meshly_core_common::protocol::AUTH_ERR_BAD_PROOF
-        )),
+        other => anyhow::Error::new(other),
     }
 }
 
@@ -540,46 +514,58 @@ mod tests {
 
     // -- is_auth_error classifier tests -----------------------------------
 
-    /// The classifier must accept every error message format the
-    /// protocol code emits today. The set of accepted substrings is
-    /// pinned by these tests so any future tightening (Phase 9 typed
-    /// errors) can be checked against them.
+    /// An `AuthErr` is a refusal: the cached provider id must be dropped.
     #[test]
-    fn is_auth_error_matches_provider_rejected_proof() {
-        let e = anyhow::anyhow!("provider rejected proof: code=1 reason=bad");
+    fn is_auth_error_matches_auth_err_refusal() {
+        let e = direct_handshake_error(HandshakeError::AuthErr {
+            code: 1,
+            reason: "bad HMAC proof".into(),
+        });
         assert!(is_auth_error(&e));
     }
 
+    /// A stream that dies where the verdict was due is treated as a refusal
+    /// too, because the provider closes on rejection often enough that an EOF
+    /// is indistinguishable from an `AuthErr` whose bytes never arrived.
     #[test]
-    fn is_auth_error_matches_provider_auth_err() {
-        let e = anyhow::anyhow!("provider auth err code=2 reason=no_nonce");
+    fn is_auth_error_matches_lost_verdict() {
+        let e = direct_handshake_error(HandshakeError::ConnectionLost(anyhow!("eof")));
         assert!(is_auth_error(&e));
     }
 
+    /// Transport/ordering faults during the handshake are not refusals.
     #[test]
-    fn is_auth_error_matches_auth_err_token() {
-        // The "AuthErr" substring is in the formatted error chain (via
-        // anyhow's Debug formatting) when the source error contains it.
-        let e = anyhow::anyhow!("auth handshake failed: AuthErr {{ code: 3 }}");
-        assert!(is_auth_error(&e));
+    fn is_auth_error_rejects_io_and_unexpected_frames() {
+        for e in [
+            direct_handshake_error(HandshakeError::Io(anyhow!("write AuthHello"))),
+            direct_handshake_error(HandshakeError::UnexpectedFrame(
+                "expected AuthNonce".into(),
+            )),
+        ] {
+            assert!(!is_auth_error(&e), "unexpected classification for: {e:#}");
+        }
     }
 
+    /// The relay path intentionally classifies a mid-handshake disconnect as
+    /// an ordinary error, and turns `AuthErr` into a policy refusal — neither
+    /// is an `is_auth_error`.
     #[test]
-    fn is_auth_error_matches_relay_auth_rejected() {
-        // The relay path produces "relay auth rejected: ..." which
-        // contains the substring "AuthErr" — wait, no: it doesn't. But
-        // it does contain "relay auth rejected". The classifier as
-        // written does NOT match that substring. Pinning the actual
-        // current behavior so a future tightening is intentional.
-        let e = anyhow::anyhow!("relay auth rejected: code=1 reason=bad");
-        // Today the classifier only matches the three documented strings.
-        // We document that "relay auth rejected" is NOT in the match set.
+    fn relay_failures_are_not_auth_errors() {
+        let lost = relay_handshake_error(HandshakeError::ConnectionLost(anyhow!("eof")));
         assert!(
-            !is_auth_error(&e),
-            "is_auth_error should not match 'relay auth rejected' (Phase 9 will fix this)"
+            !is_auth_error(&lost),
+            "a relayed disconnect must not invalidate the provider id"
         );
+
+        let refused = relay_handshake_error(HandshakeError::AuthErr {
+            code: 7,
+            reason: "sign-in required".into(),
+        });
+        assert!(!is_auth_error(&refused));
+        assert!(is_non_retryable_relay_error(&refused));
     }
 
+    /// Unrelated dial errors must never invalidate the cache.
     #[test]
     fn is_auth_error_rejects_unrelated_errors() {
         for msg in [
@@ -598,11 +584,15 @@ mod tests {
         }
     }
 
+    /// Classification survives extra context layers, because the chain is
+    /// walked rather than the top-level message inspected.
     #[test]
     fn is_auth_error_inside_wrapped_context() {
-        // Substring match is on the full anyhow chain (via {e:#}).
-        let e = anyhow::anyhow!("connect to provider")
-            .context("provider rejected proof: code=1 reason=bad");
+        let e = direct_handshake_error(HandshakeError::AuthErr {
+            code: 1,
+            reason: "bad".into(),
+        })
+        .context("dial_stream: giving up");
         assert!(is_auth_error(&e));
     }
 

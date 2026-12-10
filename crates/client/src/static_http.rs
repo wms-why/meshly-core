@@ -25,7 +25,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
-use crate::handshake::{ServeContext, ServerHandshake, server_handshake};
+use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 
 /// Description of one HTTP static service.
 #[derive(Debug, Clone)]
@@ -33,7 +33,7 @@ pub struct StaticSpec {
     pub name: String,
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
-    /// Secrets a peer may prove; see [`crate::handshake::ServeContext`].
+    /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
     pub accepted_secrets: Vec<Vec<u8>>,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.

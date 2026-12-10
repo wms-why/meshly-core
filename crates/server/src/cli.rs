@@ -1,7 +1,7 @@
 //! Command-line surface for `meshly-core-server`.
 //!
-//! Kept in its own module so the tests can `#[path]`-include it and exercise
-//! parsing with `Cli::try_parse_from` without running the server.
+//! In its own module so integration tests can exercise parsing with
+//! `Cli::try_parse_from` through the library, without running the server.
 
 use std::path::PathBuf;
 

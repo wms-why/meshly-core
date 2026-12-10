@@ -1,26 +1,7 @@
-//! Phase 2 — control plane integration tests (client side).
+//! Control plane integration tests (client side).
 //!
 //! Exercises `consume::subscribe` and `expose::register_with_server`
-//! against a scripted fake server. The client crate is a binary, so
-//! its private modules are re-included via `#[path]` so we can call
-//! the production code under test.
-
-mod common;
-
-// Re-include the client crate's private modules so the tests can call
-// `subscribe` and `register_with_server` from the test binary.
-#[path = "../src/consume.rs"]
-mod consume;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/handshake.rs"]
-mod handshake;
-#[path = "../src/ssh.rs"]
-mod ssh;
-#[path = "../src/static_http.rs"]
-mod static_http;
-#[path = "../src/status.rs"]
-mod status;
+//! against a scripted fake server, through the `meshly_core_client` library.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -33,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::protocol::{Frame, HelloOk, RegisterOk, SubscribeOk};
 
-use crate::expose::{Registration, ServiceRegistration, register_with_server, subscribe_on};
+use meshly_core_client::expose::{Registration, ServiceRegistration, register_with_server, subscribe_on};
 
 const TEST_GROUP_TOKEN: &str = "test-token";
 
@@ -105,21 +86,21 @@ async fn subscribe(
 #[derive(Debug, Clone)]
 enum FakeStep {
     /// Read any incoming frame, then send the supplied response.
-    ExpectAnyThenRespond(Frame),
+    AnyThenRespond(Frame),
     /// Expect `Hello`, then respond with `HelloOk { session_id: 42 }`
     /// and no capabilities (an old server).
-    ExpectHelloThenHelloOk,
+    HelloThenHelloOk,
     /// Expect `Hello`, then respond with a `HelloOk` advertising
     /// `capabilities` (a group-aware server).
-    ExpectHelloThenHelloOkWithCapabilities(Vec<String>),
+    HelloThenHelloOkWithCapabilities(Vec<String>),
     /// Expect `Hello`, then respond with `ControlError`.
-    ExpectHelloThenError { code: u16, reason: String },
+    HelloThenError { code: u16, reason: String },
     /// Expect `Register`, then echo back `RegisterOk { service }`.
-    ExpectRegisterThenRegisterOk { service: String },
+    RegisterThenRegisterOk { service: String },
     /// Expect `Register`, then respond with `ControlError`.
-    ExpectRegisterThenError { code: u16, reason: String },
+    RegisterThenError { code: u16, reason: String },
     /// Expect `Subscribe`, then respond with `SubscribeOk`.
-    ExpectSubscribeThenSubscribeOk {
+    SubscribeThenSubscribeOk {
         service: String,
         provider_node_id: Option<String>,
     },
@@ -174,29 +155,29 @@ impl ProtocolHandler for FakeControlHandler {
             self.captured.lock().unwrap().push(frame);
 
             let response = match step {
-                Some(FakeStep::ExpectAnyThenRespond(f)) => Some(f),
-                Some(FakeStep::ExpectHelloThenHelloOk) => Some(Frame::HelloOk(HelloOk {
+                Some(FakeStep::AnyThenRespond(f)) => Some(f),
+                Some(FakeStep::HelloThenHelloOk) => Some(Frame::HelloOk(HelloOk {
                     session_id: 42,
                     capabilities: vec![],
                     authenticated: None,
                 })),
-                Some(FakeStep::ExpectHelloThenHelloOkWithCapabilities(capabilities)) => {
+                Some(FakeStep::HelloThenHelloOkWithCapabilities(capabilities)) => {
                     Some(Frame::HelloOk(HelloOk {
                         session_id: 43,
                         capabilities,
                         authenticated: None,
                     }))
                 }
-                Some(FakeStep::ExpectHelloThenError { code, reason }) => {
+                Some(FakeStep::HelloThenError { code, reason }) => {
                     Some(Frame::ControlError { code, reason })
                 }
-                Some(FakeStep::ExpectRegisterThenRegisterOk { service }) => {
+                Some(FakeStep::RegisterThenRegisterOk { service }) => {
                     Some(Frame::RegisterOk(RegisterOk { service }))
                 }
-                Some(FakeStep::ExpectRegisterThenError { code, reason }) => {
+                Some(FakeStep::RegisterThenError { code, reason }) => {
                     Some(Frame::ControlError { code, reason })
                 }
-                Some(FakeStep::ExpectSubscribeThenSubscribeOk {
+                Some(FakeStep::SubscribeThenSubscribeOk {
                     service,
                     provider_node_id,
                 }) => Some(Frame::SubscribeOk(SubscribeOk {
@@ -229,7 +210,7 @@ async fn spawn_fake_server(
 ) {
     let handler = Arc::new(FakeControlHandler::new(steps));
     let dir = tempdir().unwrap();
-    let (ep, router) = common::test_provider_in_lookup(
+    let (ep, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         handler.clone(),
@@ -251,7 +232,7 @@ fn fake_provider_id_string() -> String {
 /// dialable address.
 async fn make_client(lookup: Arc<MemoryLookup>) -> (iroh::Endpoint, iroh::SecretKey) {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
 }
@@ -267,8 +248,8 @@ async fn subscribe_parses_hello_ok_then_subscribe_ok_with_provider() {
 
     let (server_ep, router, _handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectSubscribeThenSubscribeOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::SubscribeThenSubscribeOk {
                 service: "web".into(),
                 provider_node_id: Some(provider_str.clone()),
             },
@@ -300,7 +281,7 @@ async fn subscribe_parses_hello_ok_then_subscribe_ok_with_provider() {
 async fn subscribe_errors_on_server_control_error() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(
-        vec![FakeStep::ExpectHelloThenError {
+        vec![FakeStep::HelloThenError {
             code: 1,
             reason: "unknown group".into(),
         }],
@@ -332,8 +313,8 @@ async fn subscribe_errors_when_provider_node_id_missing() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectSubscribeThenSubscribeOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::SubscribeThenSubscribeOk {
                 service: "web".into(),
                 provider_node_id: None,
             },
@@ -366,8 +347,8 @@ async fn subscribe_errors_on_unexpected_frame() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectAnyThenRespond(Frame::RegisterOk(RegisterOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::AnyThenRespond(Frame::RegisterOk(RegisterOk {
                 service: "web".into(),
             })),
         ],
@@ -399,11 +380,11 @@ async fn register_with_server_registers_multiple_services_in_order() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectRegisterThenRegisterOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::RegisterThenRegisterOk {
                 service: "ssh".into(),
             },
-            FakeStep::ExpectRegisterThenRegisterOk {
+            FakeStep::RegisterThenRegisterOk {
                 service: "web".into(),
             },
         ],
@@ -450,11 +431,11 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectRegisterThenRegisterOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::RegisterThenRegisterOk {
                 service: "ssh".into(),
             },
-            FakeStep::ExpectRegisterThenError {
+            FakeStep::RegisterThenError {
                 code: 3,
                 reason: "register failed: bad name".into(),
             },
@@ -493,8 +474,8 @@ async fn an_old_server_does_not_advertise_discovery() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOk,
-            FakeStep::ExpectRegisterThenRegisterOk {
+            FakeStep::HelloThenHelloOk,
+            FakeStep::RegisterThenRegisterOk {
                 service: "web".into(),
             },
         ],
@@ -525,8 +506,8 @@ async fn a_group_aware_server_advertises_discovery() {
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(
         vec![
-            FakeStep::ExpectHelloThenHelloOkWithCapabilities(vec![CAPABILITY_DISCOVER.to_string()]),
-            FakeStep::ExpectRegisterThenRegisterOk {
+            FakeStep::HelloThenHelloOkWithCapabilities(vec![CAPABILITY_DISCOVER.to_string()]),
+            FakeStep::RegisterThenRegisterOk {
                 service: "web".into(),
             },
         ],

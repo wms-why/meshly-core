@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod endpoint;
 pub mod group;
+pub mod handshake;
 pub mod identity;
 pub mod license;
 pub mod net;
@@ -31,6 +32,10 @@ pub use group::{
     validate_group_password,
 };
 pub use identity::{IdentityPaths, canonical_node_id, load_or_generate, load_or_generate_at};
+pub use handshake::{
+    HandshakeError, ServeContext, ServerHandshake, any_secret_matches, client_hmac_handshake,
+    relay_allowed, relay_open_handshake, server_handshake,
+};
 pub use license::{
     CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEY,
     LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState,

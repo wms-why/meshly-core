@@ -824,7 +824,7 @@ mod tests {
         // it without consuming any body bytes.
         let len: u16 = u16::MAX;
         let mut buf = vec![DATA_AUTH_NONCE, (len & 0xff) as u8, (len >> 8) as u8];
-        buf.extend_from_slice(&vec![0u8; 8]);
+        buf.extend_from_slice(&[0u8; 8]);
         let err = Frame::read_from(&mut buf.as_slice()).await.unwrap_err();
         assert!(matches!(err, FrameError::TooLong(_, _)));
     }
@@ -1045,7 +1045,7 @@ mod tests {
             (len_u16 & 0xff) as u8,
             (len_u16 >> 8) as u8,
         ];
-        buf.extend_from_slice(&vec![0u8; 16]); // pretend body
+        buf.extend_from_slice(&[0u8; 16]); // pretend body
         let err = Frame::read_from(&mut buf.as_slice()).await.unwrap_err();
         assert!(matches!(err, FrameError::TooLong(_, _)), "got {err:?}");
     }

@@ -3,27 +3,8 @@
 //! Eight scenario groups: fail-closed verification, key independence, tamper,
 //! node binding, mode determination, the 30-day warning, expiry downgrade with
 //! a live session, and the `license install` / `license status` CLI.
-//!
-//! The server binary has no `[lib]` target, so the private modules are
-//! re-included with `#[path]`, exactly like `tests/control.rs` and
-//! `tests/policy.rs`.
 
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/cli.rs"]
-mod cli;
-#[path = "../src/license.rs"]
-mod license;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/ratelimit.rs"]
-mod ratelimit;
-#[path = "../src/registry.rs"]
-mod registry;
-#[path = "../src/relay.rs"]
-mod relay;
-
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -40,8 +21,8 @@ use meshly_core_common::license::{
 };
 use meshly_core_common::policy::{Capability, CapabilitySet, Policy, QuotaTable};
 
-use crate::cli::{Cli, Command, LicenseAction};
-use crate::policy::{ClockFn, PolicyEngine};
+use meshly_core_server::cli::{Cli, Command, LicenseAction};
+use meshly_core_server::policy::{ClockFn, PolicyEngine};
 
 /// A clock the test moves by hand; the engine reads it on every access.
 fn clock_at(start: i64) -> (Arc<AtomicI64>, ClockFn) {
@@ -49,7 +30,7 @@ fn clock_at(start: i64) -> (Arc<AtomicI64>, ClockFn) {
     let reader = now.clone();
     (now, Arc::new(move || reader.load(Ordering::SeqCst)))
 }
-use crate::registry::ServerState;
+use meshly_core_server::registry::ServerState;
 
 /// Fixed clock for payload-only tests (2027-01-15T08:00:00Z).
 const NOW: i64 = 1_800_000_000;
@@ -265,7 +246,7 @@ fn mode_comes_only_from_a_valid_license_payload() {
     let (_, clock) = clock_at(NOW);
     let engine = PolicyEngine::with_clock(Policy::default_free(), managed, clock);
     assert_eq!(engine.effective_mode(), ServerMode::Managed);
-    let ctx = crate::policy::SessionCtx::new(
+    let ctx = meshly_core_server::policy::SessionCtx::new(
         SecretKey::generate().public(),
         "g1:test".into(),
         engine.session_caps(),
@@ -275,7 +256,7 @@ fn mode_comes_only_from_a_valid_license_payload() {
             .decide(
                 &ctx,
                 Capability::AdminRemote,
-                &crate::policy::UsageCheck::none()
+                &meshly_core_server::policy::UsageCheck::none()
             )
             .is_allow()
     );
@@ -294,7 +275,7 @@ fn mode_comes_only_from_a_valid_license_payload() {
             .decide(
                 &ctx,
                 Capability::AdminRemote,
-                &crate::policy::UsageCheck::none()
+                &meshly_core_server::policy::UsageCheck::none()
             )
             .is_deny()
     );
@@ -420,9 +401,9 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     );
     // ...and may still use the core data plane.
     let ctx =
-        crate::policy::SessionCtx::new(consumer, group.scope_key.clone(), engine.session_caps());
+        meshly_core_server::policy::SessionCtx::new(consumer, group.scope_key.clone(), engine.session_caps());
     assert_eq!(
-        engine.decide(&ctx, Capability::Mesh, &crate::policy::UsageCheck::none()),
+        engine.decide(&ctx, Capability::Mesh, &meshly_core_server::policy::UsageCheck::none()),
         meshly_core_common::policy::Decision::Allow
     );
     // ...but licensed-only capabilities are no longer granted.
@@ -430,7 +411,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
         engine.decide(
             &ctx,
             Capability::Metrics,
-            &crate::policy::UsageCheck::none()
+            &meshly_core_server::policy::UsageCheck::none()
         ),
         meshly_core_common::policy::Decision::Deny(
             meshly_core_common::policy::DenyReason::NotLicensed

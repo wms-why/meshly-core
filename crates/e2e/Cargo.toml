@@ -1,0 +1,25 @@
+[package]
+name = "meshly-core-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-crate end-to-end tests for meshly-core (no published API)"
+publish = false
+
+[lib]
+name = "meshly_core_e2e"
+path = "src/lib.rs"
+
+# Everything these suites need is a dev-dependency: the crate exists only to
+# host tests that span the server, the client and the test helpers.
+[dev-dependencies]
+meshly-core-common.workspace = true
+meshly-core-server.workspace = true
+meshly-core-client.workspace = true
+meshly-core-test-support.workspace = true
+iroh.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+serde_json = "1"

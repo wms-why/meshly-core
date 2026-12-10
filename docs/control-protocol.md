@@ -385,8 +385,11 @@ HMAC_SHA256(key = shared_secret, msg = service_name ‖ nonce)
 
 It is always **service-bound**, so a proof for service A cannot be replayed
 against service B. Comparison is constant-time (`subtle::ConstantTimeEq`).
-`client::handshake::server_handshake` implements both paths and all three
-provider handlers (`expose`, `static_http`, `ssh`) call it.
+`common::handshake::server_handshake` implements both paths and all three
+provider handlers (`expose`, `static_http`, `ssh`) call it; the consumer half is
+`common::handshake::client_hmac_handshake` and the server's own relay leg is
+`common::handshake::relay_open_handshake`. One module owns the frame order, so
+`AuthHello`/`AuthRelay` can never drift between the two ends.
 
 `AuthErr` codes (`0x04` payload / `AuthErr` frame):
 
