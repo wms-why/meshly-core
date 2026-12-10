@@ -154,14 +154,23 @@ mod tests {
         }
     }
 
+    /// The shipped `assets/client.toml` (that is what `TEMPLATE` includes) is
+    /// an all-commented file: it must deserialize into a `ClientConfig`, and
+    /// `validate()` must report it as not-ready rather than broken. That code
+    /// path is what makes `meshly-core-client run` exit
+    /// `EXIT_CONFIG_NOT_READY` instead of looking like a crash.
     #[test]
-    fn template_parses_as_an_empty_config() {
-        let cfg: meshly_core_common::config::RootConfig = toml::from_str(TEMPLATE).unwrap();
-        // `validate()` refuses it: the template has nothing enabled yet, which
-        // is what makes `meshly run` exit with the "not ready" code instead of
-        // starting a client that does nothing.
+    fn template_parses_as_an_empty_client_config() {
+        let cfg: meshly_core_common::config::ClientConfig = toml::from_str(TEMPLATE).unwrap();
+        assert!(cfg.server_node_id.is_none());
+        assert!(cfg.group_token.is_none());
+        assert!(cfg.join.is_empty());
         let err = cfg.validate().unwrap_err();
         assert!(err.is_not_ready(), "{err}");
+        assert!(matches!(
+            err,
+            meshly_core_common::config::ConfigError::Validate(_)
+        ));
     }
 
     #[test]

@@ -1,0 +1,2000 @@
+//! `client.toml`: the client-side schema.
+//!
+//! Everything a client may set lives here — the server it dials, the group it
+//! joins, the services it publishes and the ones it forwards. Nothing on this
+//! type is server-administrated, so a client config cannot claim a capability,
+//! a quota or a public ingress even by accident.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{CommonConfig, ConfigError, GroupCredential, LEGACY_GROUP_NAME, REDACTED};
+use crate::alpn::{alpn_for_service, validate_service_name};
+use crate::uuid::validate_public_uuid;
+
+/// Client-side: one node group this client joins.
+///
+/// The password is redacted from `Debug` output; it is never sent to the
+/// server (only the derived `scope_key` is) and never shown by `--status`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinGroupConfig {
+    /// Local group name, used by `groups = [...]` / `group = "..."` on the
+    /// service tables. Unique within one client config.
+    pub name: String,
+    /// Group password. Used only to derive `scope_key` and `data_key`.
+    pub password: String,
+}
+
+impl std::fmt::Debug for JoinGroupConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinGroupConfig")
+            .field("name", &self.name)
+            .field("password", &REDACTED)
+            .finish()
+    }
+}
+
+/// Client-side: a local service to expose to the group.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposeConfig {
+    /// Service name (must satisfy `[a-z0-9-]{1,32}`).
+    pub name: String,
+    /// Local backend address (e.g. `127.0.0.1:22`).
+    pub local_addr: SocketAddr,
+    /// Optional per-service secret. `None` means "use the `data_key` of every
+    /// group this service is exposed to", which is the group-default path.
+    ///
+    /// When set, it **replaces** the group keys: only this secret is accepted
+    /// on the data plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_secret: Option<String>,
+    /// Groups this service is visible to.
+    ///
+    /// Empty means "the only joined group" (the single-group shorthand).
+    /// Multi-group configs must name groups explicitly, or use `["*"]` to
+    /// expose to every joined group. `"*"` may not be mixed with names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Publish this service as `https://{uuid}.{server base domain}`.
+    ///
+    /// Absent means "group-only": the HMAC handshake is the only way in.
+    /// Present means the server may relay visitor HTTP requests to this
+    /// service after checking that the caller really is the configured
+    /// server NodeID (see `AuthRelay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// Client-side: an HTTP static file service to publish to the group.
+///
+/// On incoming P2P traffic, the client serves files rooted at
+/// `root_dir` over HTTP/1.1. If `allow_directory_listing` is true, GET
+/// on a directory returns an HTML index; otherwise it returns 403.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticConfig {
+    /// Service name (must satisfy `[a-z0-9-]{1,32}`).
+    pub name: String,
+    /// Local root directory to serve files from. Must exist and be a
+    /// directory at config load time.
+    pub root_dir: PathBuf,
+    /// When true, GET on a directory returns an HTML listing of its
+    /// children. When false, directories return 403.
+    #[serde(default)]
+    pub allow_directory_listing: bool,
+    /// Optional per-service secret; see [`ExposeConfig::shared_secret`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_secret: Option<String>,
+    /// Groups this service is visible to; see [`ExposeConfig::groups`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Publish this service as `https://{uuid}.{server base domain}`.
+    /// Same semantics as [`ExposeConfig::uuid`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// Client-side: a remote service to subscribe to and expose locally.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumeConfig {
+    /// Service name (must match a peer's `ExposeConfig.name`).
+    pub name: String,
+    /// Local address to bind for the consumer listener (e.g. `127.0.0.1:2222`).
+    pub local_bind: SocketAddr,
+    /// Optional explicit secret. `None` means "use the target group's
+    /// `data_key`", which is what a same-group peer expects by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_secret: Option<String>,
+    /// Group to resolve the provider in.
+    ///
+    /// Empty means "the only joined group" (the single-group shorthand).
+    /// Multi-group configs must name a group explicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Client-side: an SSH service to publish to the group (`[[ssh]]`).
+///
+/// An `[[ssh]]` entry is a first-class alternative to the generic
+/// `[[expose]]` TCP entry. The wire behaviour is the same byte pipe
+/// (ALPN `meshly-core/<name>`, HMAC handshake, then a raw bridge to the
+/// local `sshd`), but declaring it as SSH buys the operator:
+///
+/// - **a name that cannot collide with the reserved service names**, and
+///   a service that the GUI / web frontends can render as SSH rather
+///   than as anonymous TCP,
+/// - **an explicit keep-alive knob** for long-lived, mostly-idle
+///   interactive sessions that otherwise get reaped by aggressive NAT
+///   or corporate firewalls,
+/// - **a login hint** (`user`) that the client surfaces in its startup
+///   log and in `--status` so a human (or a UI "connect" button) knows
+///   what to run without re-deriving the service name.
+///
+/// Everything a `[[ssh]]` entry publishes is reachable by a peer using
+/// the ordinary `[[consume]]` section too — the kind is advisory
+/// metadata for humans and UIs, not a different protocol.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshExposeConfig {
+    /// Service name (must satisfy `[a-z0-9-]{1,32}`).
+    pub name: String,
+    /// Local `sshd` address to bridge to (e.g. `127.0.0.1:22`).
+    pub local_addr: SocketAddr,
+    /// Optional per-service secret; see [`ExposeConfig::shared_secret`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_secret: Option<String>,
+    /// Groups this service is visible to; see [`ExposeConfig::groups`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// QUIC keep-alive interval for this service's tunnels, in seconds.
+    ///
+    /// `None` (the default) and `0` both mean "no override, keep iroh's
+    /// own default", which is already an aggressive 5s. A positive
+    /// value replaces it.
+    ///
+    /// There is deliberately no "disable keep-alive" spelling: iroh 1.0
+    /// exposes `keep_alive_interval(Duration)`, which always stores
+    /// `Some(..)`, and quinn reads `Some(ZERO)` as "send a keep-alive
+    /// every zero seconds" — a busy loop. So `0` means "unset" rather
+    /// than doing something actively harmful.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
+    /// Optional login hint (e.g. `"ubuntu"`), surfaced in logs and
+    /// `--status` so the operator sees the command to run. Never used
+    /// for authentication — `sshd` still does that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+/// Client-side: an SSH service to forward from a local port
+/// (`[[ssh_forward]]`).
+///
+/// The consumer-side counterpart of `[[ssh]]`. It runs the same
+/// subscribe → dial (direct, with relay fallback) → bridge machinery as
+/// `[[consume]]`, and adds the two things an SSH tunnel actually needs:
+///
+/// - **`local_bind` may use port 0.** The OS then picks a free port,
+///   which removes the port-collision dance when you forward several
+///   hosts. The resolved port is reported in the startup log and in
+///   `--status` (`runtime.consumers.<name>.local_addr`).
+/// - **an explicit keep-alive knob**, matching `[[ssh]]`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshForwardConfig {
+    /// Service name (must match a peer's `[[ssh]]` / `[[expose]]` name).
+    pub name: String,
+    /// Local address to bind for the forwarding listener. Port `0`
+    /// requests an ephemeral port from the OS.
+    pub local_bind: SocketAddr,
+    /// Optional explicit secret; see [`ConsumeConfig::shared_secret`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_secret: Option<String>,
+    /// Group to resolve the provider in; see [`ConsumeConfig::group`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// QUIC keep-alive interval for this service's tunnels, in seconds.
+    ///
+    /// Same semantics as [`SshExposeConfig::keepalive_secs`]: absent or
+    /// `0` keeps iroh's default, a positive value overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u64>,
+    /// Optional login hint (e.g. `"ubuntu"`), surfaced in logs and
+    /// `--status` so the operator sees the command to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+/// Redacted `Debug` for the provider tables: `shared_secret` must never
+/// reach a log line, a panic message, or a status dump.
+impl std::fmt::Debug for ExposeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExposeConfig")
+            .field("name", &self.name)
+            .field("local_addr", &self.local_addr)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("groups", &self.groups)
+            .field("uuid", &self.uuid)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StaticConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticConfig")
+            .field("name", &self.name)
+            .field("root_dir", &self.root_dir)
+            .field("allow_directory_listing", &self.allow_directory_listing)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("groups", &self.groups)
+            .field("uuid", &self.uuid)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SshExposeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshExposeConfig")
+            .field("name", &self.name)
+            .field("local_addr", &self.local_addr)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("groups", &self.groups)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ConsumeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumeConfig")
+            .field("name", &self.name)
+            .field("local_bind", &self.local_bind)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("group", &self.group)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SshForwardConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshForwardConfig")
+            .field("name", &self.name)
+            .field("local_bind", &self.local_bind)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("group", &self.group)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+/// Client-side: reconnect tuning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconnectConfig {
+    /// Initial backoff after a disconnect.
+    pub initial_backoff_ms: u64,
+    /// Cap on the backoff.
+    pub max_backoff_ms: u64,
+    /// Prefer direct P2P over the server relay when both are possible.
+    pub prefer_direct: bool,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff_ms: 50,
+            max_backoff_ms: 5000,
+            prefer_direct: true,
+        }
+    }
+}
+
+/// The `client.toml` schema.
+///
+/// Only client-authoritative keys exist here: which server and which groups
+/// this host belongs to, plus the service tables it publishes and consumes.
+/// Server-only sections are absent, so `deny_unknown_fields` turns a
+/// copy-pasted `server.toml` into a parse error instead of silently ignored
+/// keys. A caller that already holds a `ClientConfig` never has to ask whether
+/// it is really the client half of the pair.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConfig {
+    /// Common fields shared by both server and client (logging, identity path).
+    #[serde(default)]
+    pub common: CommonConfig,
+    /// The server's Iroh NodeID (hex): the control plane this client dials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_node_id: Option<String>,
+    /// Legacy shared group token.
+    ///
+    /// Mutually exclusive with `[[join]]`. Kept for configs written before
+    /// groups existed; a legacy token must not start with `g1:` so it can
+    /// never be confused with a derived `scope_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_token: Option<String>,
+    /// The node groups this client joins.
+    #[serde(default, rename = "join", skip_serializing_if = "Vec::is_empty")]
+    pub join: Vec<JoinGroupConfig>,
+
+    /// TCP services to publish to the group.
+    #[serde(default, rename = "expose", skip_serializing_if = "Vec::is_empty")]
+    pub expose: Vec<ExposeConfig>,
+    /// HTTP static file services to publish.
+    #[serde(default, rename = "static", skip_serializing_if = "Vec::is_empty")]
+    pub static_services: Vec<StaticConfig>,
+    /// SSH services to publish.
+    #[serde(default, rename = "ssh", skip_serializing_if = "Vec::is_empty")]
+    pub ssh: Vec<SshExposeConfig>,
+    /// Services to consume from peers in the group.
+    #[serde(default, rename = "consume", skip_serializing_if = "Vec::is_empty")]
+    pub consume: Vec<ConsumeConfig>,
+    /// SSH services to consume from peers in the group.
+    #[serde(default, rename = "ssh_forward", skip_serializing_if = "Vec::is_empty")]
+    pub ssh_forward: Vec<SshForwardConfig>,
+    /// Reconnect tuning.
+    #[serde(default)]
+    pub reconnect: ReconnectConfig,
+}
+
+/// Redacting `Debug` for the whole config tree.
+///
+/// Every nested struct already redacts its own secrets; `group_token` is the
+/// one top-level secret that has nowhere else to live, so it is redacted here.
+/// A config printed with `{:?}` is exactly what ends up in a bug report.
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("common", &self.common)
+            .field("server_node_id", &self.server_node_id)
+            .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
+            .field("join", &self.join)
+            .field("expose", &self.expose)
+            .field("static_services", &self.static_services)
+            .field("ssh", &self.ssh)
+            .field("consume", &self.consume)
+            .field("ssh_forward", &self.ssh_forward)
+            .field("reconnect", &self.reconnect)
+            .finish()
+    }
+}
+
+/// Shared validation for the `[[ssh]]` and `[[ssh_forward]]` tables.
+///
+/// Both tables carry the same four SSH-specific fields (`name`,
+/// `shared_secret`, `keepalive_secs`, `user`) alongside their
+/// address, so the rules live here once. Returns a human-readable
+/// message on failure; the caller wraps it in `ConfigError::Validate`.
+fn validate_ssh_entry(
+    table: &str,
+    name: &str,
+    shared_secret: Option<&str>,
+    keepalive_secs: Option<u64>,
+    user: Option<&str>,
+    secret_required: bool,
+) -> Result<(), String> {
+    validate_service_name(name).map_err(|err| format!("{table} {name:?}: {err}"))?;
+    validate_optional_secret(table, name, shared_secret, secret_required)?;
+    // Pre-compute the ALPN to fail fast on bad names.
+    alpn_for_service(name).map_err(|err| format!("{table} {name:?}: {err}"))?;
+    // `Some(0)` means "keep-alive disabled", which is legal but almost
+    // always a mistake for a long-lived SSH session. Anything past an
+    // hour costs far more traffic than it saves.
+    if let Some(secs) = keepalive_secs
+        && secs > 3600
+    {
+        return Err(format!(
+            "{table} {name:?}: keepalive_secs = {secs} exceeds the 3600s maximum"
+        ));
+    }
+    // `user` is only a display hint, but it is pasted into a shell
+    // command in the startup log, so refuse anything that would make
+    // that command ambiguous.
+    if let Some(u) = user {
+        if u.is_empty() {
+            return Err(format!("{table} {name:?}: user is present but empty"));
+        }
+        if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!(
+                "{table} {name:?}: user {u:?} must not contain whitespace or control characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an optional per-service `shared_secret`.
+///
+/// Legacy token configs have no group `data_key`, so the secret stays
+/// mandatory there — that is what keeps old configs byte-for-byte
+/// behaviour-compatible.
+fn validate_optional_secret(
+    table: &str,
+    name: &str,
+    secret: Option<&str>,
+    required: bool,
+) -> Result<(), String> {
+    match secret {
+        Some("") => Err(format!(
+            "{table} {name:?}: shared_secret is present but empty"
+        )),
+        Some(_) => Ok(()),
+        None if required => Err(format!(
+            "{table} {name:?}: shared_secret is required when using a legacy group_token \
+             (there is no group data_key to fall back to)"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Implementation helpers on `ClientConfig` that turn `groups` / `group` into
+/// concrete names, shared by validation (to report errors) and the engine (to
+/// route services).
+impl ClientConfig {
+    fn resolve_provider_groups(&self, groups: &[String]) -> Result<Vec<String>, String> {
+        for g in groups {
+            if g.is_empty() {
+                return Err("`groups` contains an empty group name".into());
+            }
+        }
+        let has_star = groups.iter().any(|g| g == "*");
+        if has_star && groups.len() > 1 {
+            return Err("`groups` must not mix \"*\" with concrete group names".into());
+        }
+        if self.join.is_empty() {
+            if has_star || groups.is_empty() {
+                return Ok(vec![LEGACY_GROUP_NAME.to_string()]);
+            }
+            return Err(format!(
+                "`groups` references {groups:?}, but a legacy group_token config has no [[join]] groups"
+            ));
+        }
+        let names = self.join_names();
+        if has_star {
+            return Ok(names);
+        }
+        if groups.is_empty() {
+            if names.len() > 1 {
+                return Err(
+                    "`groups` is required when the client joins more than one group \
+                     (name groups explicitly, or use [\"*\"])"
+                        .into(),
+                );
+            }
+            return Ok(names);
+        }
+        for g in groups {
+            if !names.iter().any(|n| n == g) {
+                return Err(format!(
+                    "`groups` references {g:?}, which is not declared in [[join]] \
+                     (declared: {names:?})"
+                ));
+            }
+        }
+        Ok(groups.to_vec())
+    }
+
+    fn resolve_consumer_group(&self, group: Option<&str>) -> Result<String, String> {
+        if self.join.is_empty() {
+            if group.is_some() {
+                return Err(format!(
+                    "`group` is {group:?}, but a legacy group_token config has no [[join]] groups"
+                ));
+            }
+            return Ok(LEGACY_GROUP_NAME.to_string());
+        }
+        let names = self.join_names();
+        match group {
+            None if names.len() == 1 => Ok(names.into_iter().next().expect("non-empty")),
+            None => Err("`group` is required when the client joins more than one group".into()),
+            Some(g) => {
+                if names.iter().any(|n| n == g) {
+                    Ok(g.to_string())
+                } else {
+                    Err(format!(
+                        "`group` references {g:?}, which is not declared in [[join]] \
+                         (declared: {names:?})"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+impl ClientConfig {
+    /// Load a `ClientConfig` from a TOML file and validate it.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+        Self::load_from_str(&text)
+    }
+
+    /// Parse and validate a `ClientConfig` from a TOML string.
+    pub fn load_from_str(text: &str) -> Result<Self, ConfigError> {
+        let cfg: ClientConfig = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate a client config.
+    ///
+    /// Server-only sections never reach here: `deny_unknown_fields` rejects
+    /// them at parse time. What is left is the client contract — one group
+    /// source, unique service names across every provider table, and sane
+    /// per-service options.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let v = |s: String| ConfigError::Validate(s);
+
+        // An all-commented file (the template `config init` writes) is not
+        // *wrong*, just not filled in yet. The message has to keep this exact
+        // prefix: `ConfigError::is_not_ready()` keys on it to exit with
+        // `EXIT_CONFIG_NOT_READY` instead of looking like a crash.
+        if self.group_token.is_none()
+            && self.join.is_empty()
+            && self.expose.is_empty()
+            && self.static_services.is_empty()
+            && self.ssh.is_empty()
+            && self.consume.is_empty()
+            && self.ssh_forward.is_empty()
+        {
+            return Err(v(
+                "config defines no group_token, [[join]], [[expose]], [[static]], [[ssh]], \
+                 [[consume]], or [[ssh_forward]] sections"
+                    .into(),
+            ));
+        }
+
+        self.validate_sections()?;
+
+        // Logging level sanity.
+        match self.common.logging.level.as_str() {
+            "trace" | "debug" | "info" | "warn" | "error" => {}
+            other => return Err(v(format!("unknown logging.level: {other:?}"))),
+        }
+
+        Ok(())
+    }
+
+    /// The per-section client rules, split out so [`ClientConfig::validate`]
+    /// can answer "is this file even filled in?" first.
+    fn validate_sections(&self) -> Result<(), ConfigError> {
+        let v = |s: String| ConfigError::Validate(s);
+
+        let node_id = self
+            .server_node_id
+            .as_ref()
+            .ok_or_else(|| v("client config missing server_node_id".into()))?;
+        if node_id.is_empty() {
+            return Err(v("server_node_id is empty".into()));
+        }
+
+        // ---- group identity ---------------------------------------------
+        if !self.join.is_empty() && self.group_token.is_some() {
+            return Err(v("client config sets both `group_token` and `[[join]]`; \
+                 use `[[join]]` (name + password) or the legacy `group_token`, not both"
+                .into()));
+        }
+        if self.join.is_empty() {
+            let token = self
+                .group_token
+                .as_ref()
+                .ok_or_else(|| v("client config missing group_token or [[join]]".into()))?;
+            if token.is_empty() {
+                return Err(v("group_token is empty".into()));
+            }
+            if crate::group::has_derived_scope_prefix(token) {
+                return Err(v(format!(
+                    "legacy group_token {token:?} uses the reserved `g1:` derived-scope \
+                     prefix; use [[join]] with name + password for a derived group"
+                )));
+            }
+        }
+        let mut seen_join: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (idx, j) in self.join.iter().enumerate() {
+            crate::group::validate_group_name(&j.name)
+                .map_err(|err| v(format!("join[{idx}]: {err}")))?;
+            crate::group::validate_group_password(&j.password)
+                .map_err(|err| v(format!("join[{idx}] ({:?}): {err}", j.name)))?;
+            if !seen_join.insert(j.name.as_str()) {
+                return Err(v(format!(
+                    "duplicate join group name {:?}; `groups` / `group` references would be ambiguous",
+                    j.name
+                )));
+            }
+        }
+        // A legacy config has no `data_key`, so every service must carry an
+        // explicit `shared_secret` exactly as before groups existed.
+        let secret_required = self.join.is_empty();
+
+        // Every client-side table publishes into the same ALPN namespace
+        // (`meshly-core/<name>`), so a name may be declared at most once
+        // across ALL of `[[expose]]`, `[[static]]`, `[[ssh]]`,
+        // `[[consume]]` and `[[ssh_forward]]`. Two handlers on one ALPN
+        // would race, and a `[[consume]]` naming a service that this
+        // client also publishes would resolve ambiguously.
+        let mut declared: Vec<(&str, &str)> = Vec::new();
+        for e in &self.expose {
+            declared.push(("expose", e.name.as_str()));
+        }
+        for s in &self.static_services {
+            declared.push(("static", s.name.as_str()));
+        }
+        for s in &self.ssh {
+            declared.push(("ssh", s.name.as_str()));
+        }
+        for c in &self.consume {
+            declared.push(("consume", c.name.as_str()));
+        }
+        for s in &self.ssh_forward {
+            declared.push(("ssh_forward", s.name.as_str()));
+        }
+
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (table, name) in declared {
+            if let Some(prev) = seen.insert(name, table) {
+                return Err(v(format!(
+                    "duplicate service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                )));
+            }
+        }
+
+        for e in &self.expose {
+            validate_service_name(&e.name)
+                .map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+            self.resolve_provider_groups(&e.groups)
+                .map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+            validate_optional_secret(
+                "expose",
+                &e.name,
+                e.shared_secret.as_deref(),
+                secret_required,
+            )
+            .map_err(v)?;
+            // Pre-compute ALPN to fail fast on bad names.
+            alpn_for_service(&e.name).map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+        }
+        for s in &self.static_services {
+            validate_service_name(&s.name)
+                .map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+            self.resolve_provider_groups(&s.groups)
+                .map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+            validate_optional_secret(
+                "static",
+                &s.name,
+                s.shared_secret.as_deref(),
+                secret_required,
+            )
+            .map_err(v)?;
+            if !s.root_dir.exists() {
+                return Err(v(format!(
+                    "static {:?}: root_dir {:?} does not exist",
+                    s.name,
+                    s.root_dir.display()
+                )));
+            }
+            if !s.root_dir.is_dir() {
+                return Err(v(format!(
+                    "static {:?}: root_dir {:?} is not a directory",
+                    s.name,
+                    s.root_dir.display()
+                )));
+            }
+            alpn_for_service(&s.name).map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+        }
+        for c in &self.consume {
+            validate_service_name(&c.name)
+                .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+            self.resolve_consumer_group(c.group.as_deref())
+                .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+            validate_optional_secret(
+                "consume",
+                &c.name,
+                c.shared_secret.as_deref(),
+                secret_required,
+            )
+            .map_err(v)?;
+            alpn_for_service(&c.name).map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+        }
+        for s in &self.ssh {
+            self.resolve_provider_groups(&s.groups)
+                .map_err(|err| v(format!("ssh {:?}: {err}", s.name)))?;
+            validate_ssh_entry(
+                "ssh",
+                &s.name,
+                s.shared_secret.as_deref(),
+                s.keepalive_secs,
+                s.user.as_deref(),
+                secret_required,
+            )
+            .map_err(v)?;
+        }
+        for s in &self.ssh_forward {
+            self.resolve_consumer_group(s.group.as_deref())
+                .map_err(|err| v(format!("ssh_forward {:?}: {err}", s.name)))?;
+            validate_ssh_entry(
+                "ssh_forward",
+                &s.name,
+                s.shared_secret.as_deref(),
+                s.keepalive_secs,
+                s.user.as_deref(),
+                secret_required,
+            )
+            .map_err(v)?;
+        }
+
+        // Public uuids: canonical v4 shape, and unique within the client.
+        // Two services mapping to one uuid would make the server's reverse
+        // lookup ambiguous; the server rejects the second publish, but
+        // catching it here makes the failure obvious before we dial.
+        let mut seen_uuid: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (table, name, uuid) in self
+            .expose
+            .iter()
+            .map(|e| ("expose", e.name.as_str(), e.uuid.as_deref()))
+            .chain(
+                self.static_services
+                    .iter()
+                    .map(|s| ("static", s.name.as_str(), s.uuid.as_deref())),
+            )
+        {
+            let Some(uuid) = uuid else { continue };
+            validate_public_uuid(uuid)
+                .map_err(|err| v(format!("{table} {name:?}: uuid {uuid:?}: {err}")))?;
+            if let Some(prev) = seen_uuid.insert(uuid, name) {
+                return Err(v(format!(
+                    "duplicate uuid {uuid:?}: declared for both {prev:?} and {name:?}"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Names of the groups this client joins, in config order.
+    ///
+    /// Legacy single-token configs report [`LEGACY_GROUP_NAME`].
+    pub fn join_names(&self) -> Vec<String> {
+        if self.join.is_empty() {
+            vec![LEGACY_GROUP_NAME.to_string()]
+        } else {
+            self.join.iter().map(|j| j.name.clone()).collect()
+        }
+    }
+
+    /// Credentials for every joined group, in config order. Each `scope_key`
+    /// is derived once here and never re-derived from a password on the fly.
+    pub fn group_credentials(&self) -> Vec<GroupCredential> {
+        if !self.join.is_empty() {
+            self.join
+                .iter()
+                .map(|j| GroupCredential::Derived {
+                    name: j.name.clone(),
+                    password: j.password.clone(),
+                })
+                .collect()
+        } else if let Some(token) = &self.group_token {
+            vec![GroupCredential::Legacy {
+                token: token.clone(),
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Resolve `groups` on a provider table (`[[expose]]` / `[[static]]` /
+    /// `[[ssh]]`) to concrete group names, applying the single-group
+    /// shorthand and `["*"]`.
+    ///
+    /// Assumes [`ClientConfig::validate`] passed; the resolution rules are
+    /// duplicated there to produce a config error instead of a silent empty
+    /// list.
+    pub fn provider_groups(&self, declared: &[String]) -> Vec<String> {
+        let names = self.join_names();
+        if declared.iter().any(|g| g == "*") {
+            return names;
+        }
+        if declared.is_empty() {
+            return if self.join.is_empty() || names.len() == 1 {
+                names
+            } else {
+                // Invalid config, but never silently expose to nobody.
+                Vec::new()
+            };
+        }
+        declared
+            .iter()
+            .filter(|g| names.iter().any(|n| n == *g))
+            .cloned()
+            .collect()
+    }
+
+    /// Resolve `group` on a consumer table (`[[consume]]` /
+    /// `[[ssh_forward]]`).
+    ///
+    /// Assumes [`ClientConfig::validate`] passed.
+    pub fn consumer_group(&self, declared: Option<&str>) -> Option<String> {
+        if self.join.is_empty() {
+            return Some(LEGACY_GROUP_NAME.to_string());
+        }
+        let names = self.join_names();
+        match declared {
+            Some(g) if names.iter().any(|n| n == g) => Some(g.to_string()),
+            Some(_) => None,
+            None if names.len() == 1 => names.into_iter().next(),
+            None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD_CLIENT: &str = r#"
+server_node_id = "abcd"
+group_token = "secret"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[consume]]
+name = "lan-db"
+local_bind = "127.0.0.1:3307"
+shared_secret = "s"
+"#;
+
+    #[test]
+    fn parses_valid_client() {
+        let cfg = ClientConfig::load_from_str(GOOD_CLIENT).unwrap();
+        assert_eq!(cfg.expose.len(), 1);
+        assert_eq!(cfg.consume.len(), 1);
+    }
+
+    #[test]
+    fn rejects_same_name_expose_consume() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+
+[[consume]]
+name = "ssh"
+local_bind = "127.0.0.1:2222"
+shared_secret = "b"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("ssh")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_service_name() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "Bad Name!"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)));
+    }
+
+    #[test]
+    fn parses_valid_static_entry() {
+        // Use this crate's source dir as a guaranteed-existing directory.
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+allow_directory_listing = true
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
+        assert_eq!(cfg.static_services.len(), 1);
+        assert_eq!(cfg.static_services[0].name, "files");
+        assert!(cfg.static_services[0].allow_directory_listing);
+    }
+
+    #[test]
+    fn static_defaults_allow_listing_to_false() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
+        assert!(!cfg.static_services[0].allow_directory_listing);
+    }
+
+    #[test]
+    fn rejects_static_with_missing_root_dir() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[static]]
+name = "files"
+root_dir = "/nope/this/does/not/exist/at/all"
+shared_secret = "s"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("root_dir")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_static_with_root_dir_pointing_at_file() {
+        // Use Cargo.toml as a known file in the workspace.
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[static]]
+name = "files"
+root_dir = "{}/Cargo.toml"
+shared_secret = "s"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("not a directory")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_same_name_across_static_and_consume() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+
+[[consume]]
+name = "files"
+local_bind = "127.0.0.1:8080"
+shared_secret = "s"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)));
+    }
+
+    #[test]
+    fn rejects_same_name_across_static_and_expose() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "files"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)));
+    }
+
+    #[test]
+    fn roundtrip_example_client_a_toml() {
+        let cfg = load_example("client-A.toml").expect("client-A.toml must parse");
+        assert_eq!(cfg.expose.len(), 1);
+        assert!(cfg.expose[0].shared_secret.is_some());
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.expose.len(), 1);
+        assert_eq!(back.expose[0].name, cfg.expose[0].name);
+        assert_eq!(back.expose[0].local_addr, cfg.expose[0].local_addr);
+        assert_eq!(back.expose[0].shared_secret, cfg.expose[0].shared_secret);
+    }
+
+    #[test]
+    fn roundtrip_example_client_b_toml() {
+        let cfg = load_example("client-B.toml").expect("client-B.toml must parse");
+        assert_eq!(cfg.expose.len(), 1);
+        assert_eq!(cfg.consume.len(), 1);
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.expose.len(), cfg.expose.len());
+        assert_eq!(back.consume.len(), cfg.consume.len());
+        assert_eq!(back.expose[0].name, cfg.expose[0].name);
+        assert_eq!(back.consume[0].name, cfg.consume[0].name);
+        assert_eq!(back.consume[0].local_bind, cfg.consume[0].local_bind);
+    }
+
+    #[test]
+    fn roundtrip_example_consume_only_toml() {
+        let cfg =
+            load_example("client-consume-only.toml").expect("client-consume-only.toml must parse");
+        assert!(cfg.expose.is_empty());
+        assert_eq!(cfg.consume.len(), 1);
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert!(back.expose.is_empty());
+        assert_eq!(back.consume.len(), 1);
+        assert_eq!(back.consume[0].name, cfg.consume[0].name);
+        assert_eq!(back.consume[0].shared_secret, cfg.consume[0].shared_secret);
+    }
+
+    #[test]
+    fn roundtrip_example_expose_only_toml() {
+        let cfg =
+            load_example("client-expose-only.toml").expect("client-expose-only.toml must parse");
+        assert!(cfg.consume.is_empty());
+        assert_eq!(cfg.expose.len(), 1);
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert!(back.consume.is_empty());
+        assert_eq!(back.expose.len(), 1);
+        assert_eq!(back.expose[0].name, cfg.expose[0].name);
+    }
+
+    #[test]
+    fn roundtrip_example_static_only_toml() {
+        // The example static-only config points at /Users/me/photos which
+        // does not exist on most dev machines. We rewrite root_dir to a
+        // guaranteed-existing tempdir so validation succeeds, then round-trip.
+        let mut cfg =
+            load_example("client-static-only.toml").expect("client-static-only.toml must parse");
+        let tmp = tempfile::tempdir().unwrap();
+        cfg.static_services[0].root_dir = tmp.path().to_path_buf();
+        cfg.validate().expect("rewritten config must validate");
+
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.static_services.len(), 1);
+        assert_eq!(back.static_services[0].name, cfg.static_services[0].name);
+        assert!(back.static_services[0].allow_directory_listing);
+        assert_eq!(back.static_services[0].root_dir, tmp.path());
+    }
+
+    /// Helper: load a `ClientConfig` from the workspace's `examples/` dir
+    /// without running validate (some examples have placeholder
+    /// `server_node_id` strings that pass serde but aren't valid NodeIDs
+    /// at runtime, and the static example references a path that may not
+    /// exist on the test host).
+    fn load_example(name: &str) -> Result<ClientConfig, ConfigError> {
+        // examples/ lives two directories up from this file: .../common/src/config.rs
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join(name);
+        let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
+        let cfg: ClientConfig = toml::from_str(&text)?;
+        // Don't validate — placeholder server_node_id ("REPLACE_ME_…")
+        // and root_dir paths would fail. Round-tripping tests are
+        // structural and don't care about validation.
+        Ok(cfg)
+    }
+
+    // -- rejected client configs -------------------------------------------
+
+    #[test]
+    fn rejects_client_missing_server_node_id() {
+        let bad = r#"
+group_token = "tok"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("server_node_id")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_client_with_empty_server_node_id() {
+        let bad = r#"
+server_node_id = ""
+group_token = "tok"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("server_node_id")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_client_missing_group_token() {
+        let bad = r#"
+server_node_id = "abcd"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("group_token")),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_expose_names() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:23"
+shared_secret = "b"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("ssh"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consume_referencing_unknown_service_is_allowed() {
+        let cfg_str = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[consume]]
+name = "remote-only-service"
+local_bind = "127.0.0.1:9000"
+shared_secret = "s"
+"#;
+        let cfg = ClientConfig::load_from_str(cfg_str).expect("consume of unknown peer svc is valid");
+        assert_eq!(cfg.consume.len(), 1);
+        assert_eq!(cfg.consume[0].name, "remote-only-service");
+    }
+
+    // -- the whole-file contract -------------------------------------------
+
+    /// Every line of the shipped template is commented out, so it deserializes
+    /// to `ClientConfig::default()`. `validate()` has to say so in the words
+    /// `ConfigError::is_not_ready()` looks for, or `meshly-core-client run`
+    /// would report a broken config instead of exiting 78.
+    #[test]
+    fn empty_client_config_is_not_ready() {
+        let cfg: ClientConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.join_names(), vec![LEGACY_GROUP_NAME.to_string()]);
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)), "{err:?}");
+        assert!(err.to_string().contains("config defines no "), "{err}");
+        assert!(err.is_not_ready(), "{err}");
+    }
+
+    #[test]
+    fn rejects_bad_log_level() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[common.logging]
+level = "verbose"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("logging.level")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The half of the role split that serde enforces: every server-only
+    /// section is an unknown field on `ClientConfig`, so a copy-pasted
+    /// `server.toml` fails to parse instead of being silently ignored.
+    #[test]
+    fn server_sections_are_rejected_by_the_client_schema() {
+        let base = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+"#;
+        for (key, section) in [
+            ("group", "[[group]]\nname = \"homelab\"\ngroup_token = \"tok\""),
+            ("groups", "[groups]\nallow_adhoc = true"),
+            (
+                "heartbeat",
+                "[heartbeat]\ninterval_secs = 30\ntimeout_secs = 90",
+            ),
+            ("relay", "[relay]\nbytes_per_sec = 4096"),
+            (
+                "http",
+                "[http]\nbase_domain = \"example.test\"\nlisten = \"127.0.0.1:8080\"",
+            ),
+            (
+                "publish",
+                "[[publish]]\nuuid = \"3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70\"",
+            ),
+            ("policy", "[policy]\ncapabilities = [\"mesh\"]"),
+            ("license", "[license]\npath = \"/tmp/license.json\""),
+            ("admin", "[admin]\nlocal_listen = \"127.0.0.1:9000\""),
+            ("auth", "[auth]\nmode = \"required\""),
+        ] {
+            let text = format!("{base}\n{section}\n");
+            let err = ClientConfig::load_from_str(&text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Parse(_)),
+                "[{key}] must not deserialize into ClientConfig, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(key),
+                "the parse error for [{key}] should name the key: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn passwords_and_secrets_are_redacted_from_debug() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "abcd"
+
+[[join]]
+name = "home"
+password = "super-secret-password"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+shared_secret = "per-service-secret"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+shared_secret = "consumer-secret"
+"#,
+        )
+        .unwrap();
+        let debug = format!("{cfg:?}");
+        for secret in [
+            "super-secret-password",
+            "per-service-secret",
+            "consumer-secret",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret:?}: {debug}");
+        }
+        assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn client_config_debug_redacts_the_legacy_group_token() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "abcd"
+group_token = "legacy-token-must-not-leak"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+"#,
+        )
+        .unwrap();
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.contains("legacy-token-must-not-leak"),
+            "ClientConfig Debug leaked the group_token: {debug}"
+        );
+        assert!(debug.contains("<redacted>"));
+    }
+
+
+    // -- [[ssh]] / [[ssh_forward]] ---------------------------------------
+
+    const GOOD_SSH: &str = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "o"
+user = "ubuntu"
+keepalive_secs = 15
+"#;
+
+    #[test]
+    fn parses_valid_ssh_entries() {
+        let cfg = ClientConfig::load_from_str(GOOD_SSH).unwrap();
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh[0].name, "home");
+        assert_eq!(cfg.ssh[0].local_addr, "127.0.0.1:22".parse().unwrap());
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        assert_eq!(cfg.ssh_forward[0].name, "office");
+        assert_eq!(cfg.ssh_forward[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(cfg.ssh_forward[0].keepalive_secs, Some(15));
+    }
+
+    #[test]
+    fn ssh_optional_fields_default_to_none() {
+        // `keepalive_secs` and `user` are opt-in: absent means "use
+        // iroh's keep-alive" and "no login hint", respectively.
+        let cfg = ClientConfig::load_from_str(GOOD_SSH).unwrap();
+        assert_eq!(cfg.ssh[0].keepalive_secs, None);
+        assert_eq!(cfg.ssh[0].user, None);
+    }
+
+    #[test]
+    fn ssh_forward_allows_ephemeral_port() {
+        // Port 0 is the whole point of `[[ssh_forward]]`: let the OS
+        // pick so several SSH forwards can coexist.
+        let cfg = ClientConfig::load_from_str(GOOD_SSH).unwrap();
+        assert_eq!(cfg.ssh_forward[0].local_bind.port(), 0);
+    }
+
+    #[test]
+    fn ssh_only_config_is_still_a_client_config() {
+        // SSH publishes and forwards are client tables like any other: a client
+        // that carries nothing but `[[ssh]]` / `[[ssh_forward]]` is a complete
+        // config, not an empty one.
+        let cfg = ClientConfig::load_from_str(GOOD_SSH).unwrap();
+        assert!(cfg.expose.is_empty() && cfg.consume.is_empty());
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh_forward.len(), 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_ssh_name() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:2222"
+shared_secret = "b"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("home"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_name_colliding_with_expose() {
+        // Both publish ALPN `meshly-core/home`; two handlers on one
+        // ALPN would race.
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "home"
+local_addr = "127.0.0.1:8080"
+shared_secret = "a"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = "b"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("expose") && s.contains("ssh"), "msg: {s}")
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_forward_name_colliding_with_consume() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[consume]]
+name = "home"
+local_bind = "127.0.0.1:2222"
+shared_secret = "a"
+
+[[ssh_forward]]
+name = "home"
+local_bind = "127.0.0.1:0"
+shared_secret = "b"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(
+                    s.contains("consume") && s.contains("ssh_forward"),
+                    "msg: {s}"
+                )
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_with_empty_shared_secret() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "home"
+local_addr = "127.0.0.1:22"
+shared_secret = ""
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("shared_secret"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_with_invalid_service_name() {
+        for name in ["Home", "home_1", "-home", "control"] {
+            let bad = format!(
+                r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh]]
+name = "{name}"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#
+            );
+            let err = ClientConfig::load_from_str(&bad).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => assert!(s.contains("ssh"), "name {name:?}: {s}"),
+                other => panic!("expected validate error for {name:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_user_containing_whitespace() {
+        // `user` is pasted into a shell command in the startup log, so
+        // anything that would make that command ambiguous is refused.
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+user = "ubuntu; rm -rf /"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("whitespace"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_ssh_keepalive_above_maximum() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+keepalive_secs = 86400
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("keepalive_secs"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ssh_keepalive_zero_is_accepted_as_unset() {
+        // `keepalive_secs = 0` means "no override", not "disable" — iroh
+        // 1.0 has no API to disable keep-alive, and quinn reads
+        // `Some(ZERO)` as a zero-second (busy-loop) interval. So 0 must
+        // parse and round-trip, and must NOT be treated as a disable.
+        let cfg_str = r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+keepalive_secs = 0
+"#;
+        let cfg = ClientConfig::load_from_str(cfg_str).unwrap();
+        assert_eq!(cfg.ssh_forward[0].keepalive_secs, Some(0));
+    }
+
+    #[test]
+    fn roundtrip_example_ssh_toml() {
+        let cfg = load_example("client-ssh.toml").expect("client-ssh.toml must parse");
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        let s = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back.ssh[0].name, cfg.ssh[0].name);
+        assert_eq!(back.ssh[0].local_addr, cfg.ssh[0].local_addr);
+        assert_eq!(back.ssh[0].user, cfg.ssh[0].user);
+        assert_eq!(back.ssh_forward[0].name, cfg.ssh_forward[0].name);
+        assert_eq!(
+            back.ssh_forward[0].local_bind,
+            cfg.ssh_forward[0].local_bind
+        );
+        // The optional fields survive a serialize/parse cycle only when
+        // they carry a value, so assert the round-trip of both states.
+        assert_eq!(
+            back.ssh_forward[0].keepalive_secs,
+            cfg.ssh_forward[0].keepalive_secs
+        );
+    }
+
+    // -- Public endpoints: `uuid`, `[http]`, `[[publish]]` ---------------
+
+    // -- public endpoints: `uuid` ----------------------------------------
+
+    const UUID_A: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+
+    const UUID_B: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn parses_expose_with_public_uuid() {
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+"#
+        );
+        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
+        assert_eq!(cfg.expose[0].uuid.as_deref(), Some(UUID_A));
+        // Serialisation keeps it, and an omitted uuid stays omitted.
+        let round = toml::to_string(&cfg).unwrap();
+        assert!(round.contains(UUID_A), "uuid should survive round-trip");
+    }
+
+    #[test]
+    fn rejects_malformed_public_uuid() {
+        for bad in [
+            "not-a-uuid",
+            "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
+            "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
+            "3f2a1c9e-7b4d-1a10-9c2e-6f8b1d3a5c70",
+        ] {
+            let cfg_str = format!(
+                r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{bad}"
+"#
+            );
+            let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
+            match err {
+                ConfigError::Validate(msg) => assert!(
+                    msg.contains("uuid"),
+                    "error should name uuid for {bad:?}: {msg}"
+                ),
+                other => panic!("expected validate error for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_uuid_across_expose_and_static() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+uuid = "{UUID_A}"
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
+        match err {
+            ConfigError::Validate(msg) => assert!(msg.contains("duplicate uuid"), "msg: {msg}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn uuid_does_not_occupy_the_service_name_namespace() {
+        // A `uuid` is a DNS label, not an ALPN suffix: two services with
+        // different names and different uuids are fine, and a uuid never
+        // collides with a service name.
+        let cfg_str = format!(
+            r#"
+server_node_id = "abcd"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "{UUID_A}"
+
+[[expose]]
+name = "api"
+local_addr = "127.0.0.1:8081"
+shared_secret = "s"
+uuid = "{UUID_B}"
+"#
+        );
+        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
+        assert_eq!(cfg.expose.len(), 2);
+    }
+
+    // -- node groups ------------------------------------------------------
+
+    const MULTI_GROUP_CLIENT: &str = r#"
+server_node_id = "abcd"
+
+[[join]]
+name = "home"
+password = "home-pw"
+
+[[join]]
+name = "work"
+password = "work-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+groups = ["home"]
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "work"
+"#;
+
+    #[test]
+    fn multi_group_client_parses_and_resolves_scopes() {
+        let cfg = ClientConfig::load_from_str(MULTI_GROUP_CLIENT).unwrap();
+        assert_eq!(cfg.join.len(), 2);
+        assert_eq!(cfg.join_names(), vec!["home", "work"]);
+        assert_eq!(cfg.provider_groups(&["home".to_string()]), vec!["home"]);
+        assert_eq!(
+            cfg.provider_groups(&["*".to_string()]),
+            vec!["home", "work"]
+        );
+        assert_eq!(cfg.consumer_group(Some("work")).as_deref(), Some("work"));
+
+        let creds = cfg.group_credentials();
+        assert_eq!(creds.len(), 2);
+        assert!(!creds[0].is_legacy());
+        assert!(creds[0].data_key().is_some());
+        assert!(creds[0].scope_key().unwrap().starts_with("g1:"));
+        assert!(!format!("{:?}", creds[0]).contains("home-pw"));
+    }
+
+    #[test]
+    fn multi_group_requires_groups_on_providers() {
+        let bad = MULTI_GROUP_CLIENT.replace("groups = [\"home\"]", "");
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("groups"), "msg: {s}");
+                assert!(s.contains("more than one group"), "msg: {s}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_group_requires_group_on_consumers() {
+        let bad = MULTI_GROUP_CLIENT.replace("group = \"work\"", "");
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("`group`"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn group_references_must_be_declared_and_stars_cannot_mix() {
+        for bad_groups in ["groups = [\"nope\"]", "groups = [\"*\", \"home\"]"] {
+            let bad = MULTI_GROUP_CLIENT.replace("groups = [\"home\"]", bad_groups);
+            let err = ClientConfig::load_from_str(&bad).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validate(_)),
+                "{bad_groups} should be rejected"
+            );
+        }
+        let bad = MULTI_GROUP_CLIENT.replace("group = \"work\"", "group = \"nope\"");
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)));
+    }
+
+    #[test]
+    fn single_group_shortcut_allows_omitting_group_fields() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "abcd"
+
+[[join]]
+name = "home"
+password = "pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.provider_groups(&[]), vec!["home"]);
+        assert_eq!(cfg.consumer_group(None).as_deref(), Some("home"));
+        // Omitted `shared_secret` is legal: both sides fall back to the
+        // group data_key.
+        assert!(cfg.expose[0].shared_secret.is_none());
+        assert!(cfg.consume[0].shared_secret.is_none());
+    }
+
+    #[test]
+    fn join_and_legacy_token_are_mutually_exclusive() {
+        let bad = format!("group_token = \"legacy\"\n{MULTI_GROUP_CLIENT}");
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("both"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_group_token_cannot_use_the_derived_prefix() {
+        let bad = format!(
+            "group_token = \"g1:{}\"\n\n[[expose]]\nname = \"ssh\"\nlocal_addr = \"127.0.0.1:22\"\nshared_secret = \"s\"\n",
+            "a".repeat(64)
+        );
+        let bad = format!("server_node_id = \"abcd\"\n{bad}");
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("g1:"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_token_still_requires_shared_secrets() {
+        let bad = r#"
+server_node_id = "abcd"
+group_token = "legacy"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("shared_secret"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_join_names_are_rejected() {
+        let bad = r#"
+server_node_id = "abcd"
+
+[[join]]
+name = "home"
+password = "one"
+
+[[join]]
+name = "home"
+password = "two"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("duplicate join"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_join_name_or_password_is_rejected() {
+        let bad = r#"
+server_node_id = "abcd"
+
+[[join]]
+name = ""
+password = "pw"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+"#;
+        assert!(matches!(
+            ClientConfig::load_from_str(bad),
+            Err(ConfigError::Validate(_))
+        ));
+
+        let bad = r#"
+server_node_id = "abcd"
+
+[[join]]
+name = "home"
+password = ""
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+"#;
+        assert!(matches!(
+            ClientConfig::load_from_str(bad),
+            Err(ConfigError::Validate(_))
+        ));
+    }
+
+    /// A commented-out `[[join]]` block (what the examples ship) must not
+    /// change the meaning of the legacy token they document.
+    #[test]
+    fn legacy_examples_derive_one_named_group() {
+        let cfg = load_example("client-A.toml").unwrap();
+        assert!(cfg.join.is_empty());
+        assert_eq!(cfg.join_names(), vec![crate::config::LEGACY_GROUP_NAME]);
+        let creds = cfg.group_credentials();
+        assert_eq!(creds.len(), 1);
+        assert!(creds[0].is_legacy());
+        assert!(creds[0].data_key().is_none());
+        // `groups` / `group` are optional for legacy configs.
+        assert_eq!(
+            cfg.provider_groups(&cfg.expose[0].groups),
+            vec![crate::config::LEGACY_GROUP_NAME]
+        );
+    }
+
+    #[test]
+    fn join_only_config_without_server_node_id_reports_the_client_error() {
+        let bad = r#"
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#;
+        // The file is a client config by construction, and the error names the
+        // missing `server_node_id` rather than "no sections".
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => assert!(s.contains("server_node_id"), "msg: {s}"),
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+}

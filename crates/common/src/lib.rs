@@ -23,7 +23,7 @@ pub mod uuid;
 pub use alpn::{AlpnError, alpn_control, alpn_data, alpn_for_service, validate_service_name};
 pub use config::{
     ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, GroupConfig, LoggingConfig,
-    ReconnectConfig, RootConfig, ServerConfig,
+    ReconnectConfig, ServerConfig,
 };
 pub use endpoint::parse_endpoint_id;
 pub use group::{

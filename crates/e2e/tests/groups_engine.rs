@@ -25,7 +25,7 @@ use meshly_core_client::{
     CancellationToken, ClientEvent, GroupStatus, RuntimeSnapshot, run_with_address_lookup,
 };
 use meshly_core_common::config::{
-    CommonConfig, ExposeConfig, GroupConfig, GroupsPolicyConfig, JoinGroupConfig, RootConfig,
+    ClientConfig, CommonConfig, ExposeConfig, GroupConfig, GroupsPolicyConfig, JoinGroupConfig,
 };
 use meshly_core_common::protocol::{CONTROL_DISCOVER, CONTROL_HELLO, Frame, HelloOk, RegisterOk};
 
@@ -78,9 +78,9 @@ async fn spawn_control_server(
     .unwrap()
 }
 
-/// A minimal `RootConfig` with its own identity file.
-fn base_config(dir: &tempfile::TempDir, server: &Endpoint) -> RootConfig {
-    RootConfig {
+/// A minimal `ClientConfig` with its own identity file.
+fn base_config(dir: &tempfile::TempDir, server: &Endpoint) -> ClientConfig {
+    ClientConfig {
         server_node_id: Some(server.id().to_string()),
         common: CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),

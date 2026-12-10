@@ -86,14 +86,8 @@ async fn real_main() -> Result<ExitCode> {
     }
 
     // Load config first so we can configure logging + identity in one place.
-    let cfg = meshly_core_common::config::RootConfig::load(&cli.config)
+    let cfg = meshly_core_common::config::ServerConfig::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
-    if !cfg.is_server() {
-        anyhow::bail!(
-            "config {} defines no [[group]] or [groups] section; refusing to start as server",
-            cli.config.display()
-        );
-    }
 
     // Logging.
     let log_level = &cfg.common.logging.level;
@@ -557,12 +551,12 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
     })
 }
 
-fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::RootConfig>> {
+fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::ServerConfig>> {
     let is_default = path == Path::new("server.toml");
     if is_default && !path.exists() {
         return Ok(None);
     }
-    let cfg = meshly_core_common::config::RootConfig::load(path)
+    let cfg = meshly_core_common::config::ServerConfig::load(path)
         .with_context(|| format!("load config {}", path.display()))?;
     Ok(Some(cfg))
 }

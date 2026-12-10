@@ -77,10 +77,11 @@ admission = "open"        # "open" (default) | "allowlist"
 # audit_retention_days   = 0
 ```
 
-`[policy]` is server-only and must sit **outside** `[[publish]]`: TOML gives
-the top-level `publish` key to the `[[publish]]` array-of-tables, which is why
-admission lives under `[policy.publish]`. There is deliberately no `max_groups`
-and no Free quota ceiling.
+`[policy]` belongs to `ServerConfig` and must sit **outside** `[[publish]]`:
+TOML gives the top-level `publish` key to the `[[publish]]` array-of-tables,
+which is why admission lives under `[policy.publish]`. `ClientConfig` has no
+such field, so a `[policy]` section in a `client.toml` is a parse error. There
+is deliberately no `max_groups` and no Free quota ceiling.
 
 ## Offline licence
 
@@ -177,7 +178,8 @@ is normative.
   `public_key`. Startup refuses it unless the licence is `mode = "managed"` and
   grants `admin-remote`; every request re-checks, so an expired managed licence
   answers `403 not_licensed` immediately.
-- `[admin]` is server-only; client configs reject it.
+- `[admin]` belongs to `ServerConfig`; `ClientConfig` has no such field, so an
+  `[admin]` section in a `client.toml` is a parse error.
 
 ### Ed25519 request signing
 

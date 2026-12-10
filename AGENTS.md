@@ -20,11 +20,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 CI (`.github/workflows/ci.yml`) runs `check-arch.sh`, `cargo test` and
-`cargo clippy --all-targets` on Linux, and `cargo check --all-targets` on
-Windows and macOS. Keep the cross-target jobs: a `#[cfg(windows)]` path is
-invisible on Linux and has shipped a red release before. Sample configs live in
-`examples/`; release artifacts in `target/release/` (gitignored — the desktop app
-commits its own copy under `binaries/`).
+`cargo clippy --all-targets` on Linux, plus `cargo check --all-targets` on
+Windows and macOS — keep the cross-target jobs, because a `#[cfg(windows)]`
+path is invisible on Linux. Sample configs live in `examples/`; release
+artifacts in `target/release/` (gitignored — the desktop app commits its own).
 
 ## Architectural rules
 
@@ -49,8 +48,7 @@ A hardcoded literal is a CI error. Do not change the bytes themselves.
 binaries all have to be clean, so no suite may leave dead scaffolding behind.
 
 **R5 — the Cargo feature matrix stays green.** `--no-default-features` and the
-embedder feature subsets must compile cleanly, wired into CI once the ops/CLI
-features are isolated behind their own features.
+embedder feature subsets must compile cleanly and stay wired into CI.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's
@@ -75,6 +73,9 @@ installable, and never let a missing key mean "allow".
 
 ## Gotchas
 
+- **One config file, one type.** `server.toml` is `ServerConfig`, `client.toml`
+  is `ClientConfig`; `deny_unknown_fields` makes a section from the other role a
+  parse error. No union type, no runtime role sniffing.
 - **TOML table scope.** Any key after `[common.logging]` belongs to
   `common.logging` until the next header. Put top-level keys *before*
   `[common.*]`, or open an explicit `[common]` block to reset scope. For the same
@@ -89,8 +90,7 @@ installable, and never let a missing key mean "allow".
   uppercase, braces or unhyphenated form; two entries may not share a uuid.
 - **`RuntimeSnapshot: Default` exists** so embedders can write
   `..Default::default()`. Use it instead of pinning every field — the struct
-  grows (it gained `publishers`, then `groups`), and each new field is a
-  source-level break for an exhaustive literal.
+  grows, and each new field is a source-level break for exhaustive literals.
 - **Server and clients share the default `<config_dir>/meshly-core/identity.key`**
   when `[common].identity_path` is unset; two processes collide on one NodeID.
   Always set a distinct path per process.

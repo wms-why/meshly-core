@@ -70,7 +70,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::config::{GroupCredential, RootConfig};
+use meshly_core_common::config::{ClientConfig, GroupCredential};
 
 use control_client::{ControlContext, control_loop};
 
@@ -134,7 +134,7 @@ pub enum ClientPhase {
 /// identity, endpoint bind failure). A control-plane or tunnel failure is a
 /// runtime condition: it is reported as a `Status` event and retried.
 pub async fn run(
-    config: RootConfig,
+    config: ClientConfig,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
@@ -145,9 +145,9 @@ pub async fn run(
 ///
 /// `AuthCredential::File` is re-read before every control reconnect, so a
 /// `login` performed while the engine is running is picked up without a
-/// restart. The token itself is never stored in `RootConfig`.
+/// restart. The token itself is never stored in `ClientConfig`.
 pub async fn run_with_auth(
-    config: RootConfig,
+    config: ClientConfig,
     auth: crate::auth::AuthCredential,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
@@ -164,7 +164,7 @@ pub async fn run_with_auth(
 /// API and exists only so group behaviour can be tested end to end.
 #[doc(hidden)]
 pub async fn run_with_address_lookup(
-    config: RootConfig,
+    config: ClientConfig,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
     lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
@@ -197,7 +197,7 @@ struct Groups {
 ///
 /// One shared handle per joined group: the control loop owns the live session,
 /// and that group's consumers subscribe over it.
-async fn init_groups(config: &RootConfig) -> Result<Groups> {
+async fn init_groups(config: &ClientConfig) -> Result<Groups> {
     let joined = config.group_credentials();
     if joined.is_empty() {
         anyhow::bail!("client config has neither [[join]] nor a legacy group_token");
@@ -259,7 +259,7 @@ struct Providers {
 /// `ServiceRegistration` per target group so the control loops register
 /// exactly what the router accepts.
 async fn register_providers(
-    config: &RootConfig,
+    config: &ClientConfig,
     groups: &Groups,
     endpoint: &Endpoint,
     server_node_id: EndpointId,
@@ -484,7 +484,7 @@ struct ConsumerEntry<'a> {
 
 /// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
 async fn spawn_consumers(
-    config: &RootConfig,
+    config: &ClientConfig,
     engine: &Engine<'_>,
     groups: &Groups,
 ) -> Result<JoinSet<()>> {
@@ -623,16 +623,12 @@ async fn shutdown_engine(
 }
 
 async fn run_inner(
-    config: RootConfig,
+    config: ClientConfig,
     auth: crate::auth::AuthCredential,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
     address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
 ) -> Result<()> {
-    if config.is_server() {
-        anyhow::bail!("config defines [[group]] / [groups]; refusing to start as client");
-    }
-
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
 
     let (secret_key, node_id) = load_identity_for_client(config.common.identity_path.as_deref())?;
