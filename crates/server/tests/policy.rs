@@ -1,23 +1,5 @@
 //! Local-policy integration tests: the three gating points, publish admission,
 //! quotas, audit counters, and backward compatibility.
-//!
-//! The server binary has no `[lib]` target, so the private modules are
-//! re-included with `#[path]`, exactly like `tests/control.rs`.
-
-mod common;
-
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/control.rs"]
-mod control;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/ratelimit.rs"]
-mod ratelimit;
-#[path = "../src/registry.rs"]
-mod registry;
-#[path = "../src/relay.rs"]
-mod relay;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,12 +20,12 @@ use meshly_core_common::protocol::{
     Subscribe, SubscribeOk,
 };
 
-use crate::audit::AuditLog;
-use crate::control::{ControlConfig, ControlHandler};
-use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
-use crate::ratelimit::RateLimitHandle;
-use crate::registry::{PublishError, ServerState};
-use crate::relay::RelayHandler;
+use meshly_core_server::audit::AuditLog;
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::policy::{PolicyEngine, SessionCtx, UsageCheck};
+use meshly_core_server::ratelimit::RateLimitHandle;
+use meshly_core_server::registry::{PublishError, ServerState};
+use meshly_core_server::relay::RelayHandler;
 
 const TOKEN: &str = "policy-test-token";
 const GROUP_NAME: &str = "default";
@@ -122,7 +104,7 @@ async fn spawn_server(
     lookup: Arc<MemoryLookup>,
 ) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
-    let (endpoint, _key) = common::test_endpoint_in_lookup(dir.path(), lookup)
+    let (endpoint, _key) = meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap();
     policy.set_publish_allowlist(allowlist);
@@ -152,7 +134,7 @@ async fn spawn_server(
 
 async fn make_client(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -328,7 +310,7 @@ impl ProtocolHandler for EchoHandler {
 
 async fn spawn_echo_provider(service: &str, lookup: Arc<MemoryLookup>) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
-    let (endpoint, _key) = common::test_endpoint_in_lookup(dir.path(), lookup)
+    let (endpoint, _key) = meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap();
     let router = Router::builder(endpoint.clone())
@@ -675,7 +657,7 @@ async fn relay_bytes_per_sec_clamps_a_local_unlimited_override() {
         policy,
         audit,
         Vec::new(),
-        Some(crate::ratelimit::new_handle(10_000)),
+        Some(meshly_core_server::ratelimit::new_handle(10_000)),
         lookup.clone(),
     )
     .await;

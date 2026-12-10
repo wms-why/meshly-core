@@ -5,21 +5,6 @@
 //! unauthenticated, so the direct P2P mesh keeps working. Relay and public
 //! publish are refused with the documented auth codes instead.
 
-mod common;
-
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/control.rs"]
-mod control;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/ratelimit.rs"]
-mod ratelimit;
-#[path = "../src/registry.rs"]
-mod registry;
-#[path = "../src/relay.rs"]
-mod relay;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,11 +24,11 @@ use meshly_core_common::protocol::{
     Discover, DiscoverOk, Frame, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk,
 };
 
-use crate::audit::AuditLog;
-use crate::control::{ControlConfig, ControlHandler};
-use crate::policy::{PolicyEngine, ServerAuthConfig};
-use crate::registry::ServerState;
-use crate::relay::RelayHandler;
+use meshly_core_server::audit::AuditLog;
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::policy::{PolicyEngine, ServerAuthConfig};
+use meshly_core_server::registry::ServerState;
+use meshly_core_server::relay::RelayHandler;
 
 const TOKEN: &str = "auth-test-token";
 const GROUP_NAME: &str = "default";
@@ -77,7 +62,7 @@ async fn spawn_server(
     lookup: Arc<MemoryLookup>,
 ) -> (Endpoint, Router, Arc<ServerState>) {
     let dir = tempdir().unwrap();
-    let (endpoint, _key) = common::test_endpoint_in_lookup(dir.path(), lookup)
+    let (endpoint, _key) = meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap();
     policy.set_publish_allowlist(Vec::<PublishPolicyConfig>::new());
@@ -108,7 +93,7 @@ async fn spawn_server(
 
 async fn make_client(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -246,11 +231,10 @@ async fn relay_frame(
 /// here has no handler, so the stream simply never yields a frame. Any
 /// outcome other than an immediate `AuthErr` means the gate let us through.
 async fn assert_relay_not_refused(consumer: &Endpoint, server: &Endpoint, provider_id: EndpointId) {
-    match relay_frame(consumer, server, provider_id).await {
-        Ok(Frame::AuthErr(AuthErr { code, reason })) => {
-            panic!("relay refused unexpectedly: code={code} reason={reason}")
-        }
-        _ => {}
+    if let Ok(Frame::AuthErr(AuthErr { code, reason })) =
+        relay_frame(consumer, server, provider_id).await
+    {
+        panic!("relay refused unexpectedly: code={code} reason={reason}")
     }
 }
 

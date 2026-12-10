@@ -1,24 +1,8 @@
-//! Phase 2 — control plane integration tests.
+//! Control plane integration tests.
 //!
-//! These tests exercise the production `ControlHandler` (the
-//! `ProtocolHandler` registered on ALPN `meshly-core/control`) end-to-end
-//! over a real Iroh transport. The handler's private modules are re-
-//! included via `#[path]` so the tests can construct it directly
-//! without exposing a library crate (the production binary's `Cargo.toml`
-//! has no `[lib]` section).
-
-mod common;
-
-// Re-include the server's private modules so we can construct
-// `ControlHandler` and `ServerState` from the test binary.
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/control.rs"]
-mod control;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/registry.rs"]
-mod registry;
+//! These exercise the production `ControlHandler` (the `ProtocolHandler`
+//! registered on ALPN `meshly-core/control`) end-to-end over a real Iroh
+//! transport, built straight from the `meshly_core_server` library.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +17,8 @@ use meshly_core_common::protocol::{
     Unpublish, UnpublishOk,
 };
 
-use crate::control::{ControlConfig, ControlHandler};
-use crate::registry::ServerState;
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::registry::ServerState;
 
 const TEST_GROUP_TOKEN: &str = "test-group-token";
 const TEST_GROUP_NAME: &str = "default";
@@ -65,30 +49,9 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
-        policy: crate::policy::PolicyEngine::default_free(),
-        audit: crate::audit::AuditLog::new(),
+        policy: meshly_core_server::policy::PolicyEngine::default_free(),
+        audit: meshly_core_server::audit::AuditLog::new(),
     })
-}
-
-/// Open the server's control plane as a real Iroh endpoint + Router
-/// and return the address + router handle. The caller must keep the
-/// router alive for the duration of the test.
-async fn spawn_control_provider(
-    state: Arc<ServerState>,
-) -> (iroh::EndpointId, iroh::protocol::Router) {
-    let dir = tempdir().unwrap();
-    let (server_ep, _router) = common::test_provider(
-        dir.path(),
-        meshly_core_common::alpn::alpn_control(),
-        make_handler(state),
-    )
-    .await
-    .unwrap();
-    let server_id = server_ep.secret_key().public();
-    // test_provider returns (endpoint, router); we re-bind below to
-    // surface both. This works because router is held by the inner
-    // tuple.
-    (server_id, _router)
 }
 
 /// Read a single frame from `r`, but treat a `ConnectionLost` IO error
@@ -122,7 +85,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Frame {
 async fn server_handles_hello_then_register() {
     let state = make_state();
     let dir = tempdir().unwrap();
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state.clone()),
@@ -132,7 +95,7 @@ async fn server_handles_hello_then_register() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -200,7 +163,7 @@ async fn server_handles_hello_then_register() {
 async fn server_rejects_hello_with_wrong_group_token() {
     let state = make_state();
     let dir = tempdir().unwrap();
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state.clone()),
@@ -210,7 +173,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -268,7 +231,7 @@ async fn server_rejects_hello_with_wrong_group_token() {
 async fn server_returns_subscribe_ok_with_provider_node_id() {
     let state = make_state();
     let dir = tempdir().unwrap();
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state.clone()),
@@ -279,7 +242,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
 
     // Provider endpoint: registers the service "web".
     let provider_dir = tempdir().unwrap();
-    let (provider_ep, _pkey) = common::test_endpoint(provider_dir.path()).await.unwrap();
+    let (provider_ep, _pkey) = meshly_core_test_support::test_endpoint(provider_dir.path()).await.unwrap();
     let provider_id = provider_ep.secret_key().public();
 
     let provider_conn = provider_ep
@@ -314,7 +277,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
 
     // Consumer endpoint: subscribes to "web".
     let consumer_dir = tempdir().unwrap();
-    let (consumer_ep, _ckey) = common::test_endpoint(consumer_dir.path()).await.unwrap();
+    let (consumer_ep, _ckey) = meshly_core_test_support::test_endpoint(consumer_dir.path()).await.unwrap();
 
     let consumer_conn = consumer_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -376,7 +339,7 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
 async fn server_returns_subscribe_err_when_service_unknown() {
     let state = make_state();
     let dir = tempdir().unwrap();
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state.clone()),
@@ -386,7 +349,7 @@ async fn server_returns_subscribe_err_when_service_unknown() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -454,7 +417,7 @@ async fn open_control(
     iroh::endpoint::Connection,
 ) {
     let dir = tempdir().unwrap();
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state),
@@ -464,7 +427,7 @@ async fn open_control(
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
@@ -626,7 +589,7 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
 
     // ...and a second client in the same group tries to publish it.
     let dir = tempdir().unwrap();
-    let (other_ep, _key) = common::test_endpoint(dir.path()).await.unwrap();
+    let (other_ep, _key) = meshly_core_test_support::test_endpoint(dir.path()).await.unwrap();
     let other_conn = other_ep
         .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
@@ -765,7 +728,7 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
     // Revoking someone else's published service is refused; a service that
     // was never published is an idempotent success.
     let other_dir = tempdir().unwrap();
-    let (other_ep, _k) = common::test_endpoint(other_dir.path()).await.unwrap();
+    let (other_ep, _k) = meshly_core_test_support::test_endpoint(other_dir.path()).await.unwrap();
     let other_conn = other_ep
         .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
@@ -815,10 +778,10 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
             // No `[http]` section: public publishing is disabled.
             public_base_domain: None,
         },
-        policy: crate::policy::PolicyEngine::default_free(),
-        audit: crate::audit::AuditLog::new(),
+        policy: meshly_core_server::policy::PolicyEngine::default_free(),
+        audit: meshly_core_server::audit::AuditLog::new(),
     });
-    let (server_ep, router) = common::test_provider(
+    let (server_ep, router) = meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         handler,
@@ -827,7 +790,7 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
     .unwrap();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = common::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
     let conn = client_ep
         .connect(server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await

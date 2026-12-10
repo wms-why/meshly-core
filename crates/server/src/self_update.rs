@@ -13,10 +13,10 @@ use anyhow::{Context, Result, bail};
 use meshly_core_common::update::{self, Binary, Channel, InstallReport, UpdateOptions, UpdatePlan};
 
 /// Version of the binary making the request.
-pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Flags shared by `--check-update` and `--update`.
-pub(crate) struct UpdateFlags<'a> {
+pub struct UpdateFlags<'a> {
     pub version: Option<&'a str>,
     pub yes: bool,
     pub force: bool,
@@ -39,7 +39,7 @@ impl UpdateFlags<'_> {
 ///
 /// The JSON shape is a contract for dashboards and the desktop app; the exit
 /// code is a contract for shell scripts (`if meshly-core-server --check-update`).
-pub(crate) async fn check_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
+pub async fn check_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
     let plan = update::check(&flags.options(), Binary::Server, CURRENT_VERSION)
         .await
         .context("resolve the latest meshly-core-server release")?;
@@ -60,7 +60,7 @@ pub(crate) async fn check_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
 }
 
 /// `--update`: same engine and the same confirm rules as the client.
-pub(crate) async fn run_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
+pub async fn run_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
     let opts = flags.options();
     let plan = update::check(&opts, Binary::Server, CURRENT_VERSION)
         .await

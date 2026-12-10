@@ -115,9 +115,9 @@ mod tests {
 
     #[test]
     fn parses_v4_and_v6_prefixes() {
-        assert_eq!(cidr("173.245.48.0/20").contains(ip("173.245.50.3")), true);
-        assert_eq!(cidr("173.245.48.0/20").contains(ip("173.245.63.255")), true);
-        assert_eq!(cidr("173.245.48.0/20").contains(ip("173.245.64.0")), false);
+        assert!(cidr("173.245.48.0/20").contains(ip("173.245.50.3")));
+        assert!(cidr("173.245.48.0/20").contains(ip("173.245.63.255")));
+        assert!(!cidr("173.245.48.0/20").contains(ip("173.245.64.0")));
         assert!(cidr("2400:cb00::/32").contains(ip("2400:cb00:1::1")));
         assert!(!cidr("2400:cb00::/32").contains(ip("2400:cb01::1")));
     }

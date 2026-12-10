@@ -1,33 +1,40 @@
-//! Data-plane handshake, shared by every provider-side handler.
+//! The data-plane handshake, shared by both ends of a tunnel.
 //!
-//! Two first frames are accepted on a fresh bi-stream:
+//! Every stream that carries tunnel bytes starts with one of two exchanges:
 //!
 //! | First frame | Meaning                                              |
 //! |-------------|------------------------------------------------------|
 //! | `AuthHello` | a group consumer; prove the HMAC shared secret       |
 //! | `AuthRelay` | the configured **server** relaying public HTTP       |
 //!
-//! The second path exists so `https://{uuid}.{base_domain}` needs no secret:
-//! the server opens the stream after resolving the uuid, so the only thing to
-//! check is that the peer really is the server this client was configured
-//! with AND that the service is public (has a `uuid`). A relayed peer never
-//! gets to reach a group-only service.
+//! The `AuthRelay` path exists so `https://{uuid}.{base_domain}` needs no
+//! secret: the server opens the stream after resolving the uuid, so the only
+//! thing to check is that the peer really is the server this client was
+//! configured with AND that the service is public (has a `uuid`). A relayed
+//! peer never gets to reach a group-only service.
 //!
-//! See `common::protocol` for the frame layout and the proof construction,
-//! and `consume::dial_direct` for the mirror-image client-side half.
+//! Both sides live here on purpose — the provider half ([`server_handshake`]),
+//! the consumer half ([`client_hmac_handshake`]) and the server's relay half
+//! ([`relay_open_handshake`]) — so the frame order can never drift between
+//! implementations. See [`crate::protocol`] for the frame layout and the proof
+//! construction.
 
-use anyhow::Result;
+use std::time::Duration;
+
 use iroh::EndpointId;
 use iroh::endpoint::{RecvStream, SendStream};
+use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
-use subtle::ConstantTimeEq;
-
-use meshly_core_common::protocol::{
+use crate::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame,
     compute_proof,
 };
+
+// ---------------------------------------------------------------------------
+// Provider side
+// ---------------------------------------------------------------------------
 
 /// Everything a provider handler knows about the service it is serving.
 pub struct ServeContext<'a> {
@@ -65,6 +72,27 @@ pub enum ServerHandshake {
 /// Split out so the policy is testable without a live QUIC stream.
 pub fn relay_allowed(public: bool, remote: EndpointId, server_node_id: EndpointId) -> bool {
     public && remote == server_node_id
+}
+
+/// Whether `proof` matches any accepted secret, in constant time.
+///
+/// Every candidate is evaluated (no early return) and the results are OR-ed,
+/// so the number of secrets, and *which* secret matched, cannot be inferred
+/// from timing.
+pub fn any_secret_matches(
+    secrets: &[Vec<u8>],
+    service: &str,
+    nonce: &[u8; 32],
+    proof: &[u8; 32],
+) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    let mut ok = subtle::Choice::from(0u8);
+    for secret in secrets {
+        ok |= compute_proof(secret, service, nonce).ct_eq(proof);
+    }
+    bool::from(ok)
 }
 
 /// Run the provider half of the data-plane handshake on a freshly
@@ -184,40 +212,144 @@ pub async fn server_handshake(
     ServerHandshake::Authenticated { recv, send }
 }
 
-/// Whether `proof` matches any accepted secret, in constant time.
+// ---------------------------------------------------------------------------
+// Consumer side
+// ---------------------------------------------------------------------------
+
+/// Why a handshake did not complete.
 ///
-/// Every candidate is evaluated (no early return) and the results are OR-ed,
-/// so the number of secrets, and *which* secret matched, cannot be inferred
-/// from timing.
-pub fn any_secret_matches(
-    secrets: &[Vec<u8>],
-    service: &str,
-    nonce: &[u8; 32],
-    proof: &[u8; 32],
-) -> bool {
-    if secrets.is_empty() {
-        return false;
-    }
-    let mut ok = subtle::Choice::from(0u8);
-    for secret in secrets {
-        ok |= compute_proof(secret, service, nonce).ct_eq(proof);
-    }
-    bool::from(ok)
+/// Typed so callers classify failures (stale provider id, relay policy
+/// refusal, plain connectivity) by variant instead of by matching on a
+/// formatted message.
+#[derive(Debug, thiserror::Error)]
+pub enum HandshakeError {
+    /// The stream failed while a handshake frame was being written or read.
+    #[error("handshake i/o failed: {0}")]
+    Io(#[source] anyhow::Error),
+    /// The peer answered `AuthErr`; it refused us on purpose.
+    #[error("peer refused the handshake (code {code}): {reason}")]
+    AuthErr { code: u8, reason: String },
+    /// The peer sent a frame the handshake does not accept at this point.
+    #[error("unexpected frame during handshake: {0}")]
+    UnexpectedFrame(String),
+    /// The stream died where an `AuthOk` / `AuthErr` was expected.
+    ///
+    /// The provider (or relay) closes the connection along with a rejection
+    /// often enough that an EOF here is treated as a refusal, not a transport
+    /// fault.
+    #[error("connection lost during handshake: {0}")]
+    ConnectionLost(#[source] anyhow::Error),
 }
 
-/// Dial `addr`, failing after `timeout`.
+impl HandshakeError {
+    /// Wrap a `Frame` error with the step it happened in.
+    fn io(step: &'static str, e: crate::protocol::FrameError) -> Self {
+        HandshakeError::Io(anyhow::Error::new(e).context(step))
+    }
+
+    /// Same, for the step whose failure means the peer went away.
+    fn lost(step: &'static str, e: crate::protocol::FrameError) -> Self {
+        HandshakeError::ConnectionLost(anyhow::Error::new(e).context(step))
+    }
+}
+
+/// Run the consumer half of the data-plane handshake on a bi-stream that is
+/// already open to the provider.
 ///
-/// Shared by every provider handler that bridges to a local backend, so
-/// a wedged backend surfaces as a clean error on the tunnel instead of
-/// leaking a task that never completes.
-pub async fn dial_backend(
-    addr: std::net::SocketAddr,
-    timeout: std::time::Duration,
-) -> Result<tokio::net::TcpStream> {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!("connect backend {addr}"))),
-        Err(_) => Err(anyhow::anyhow!("backend connect to {addr} timed out")),
+/// This is the mirror image of [`server_handshake`]'s `AuthHello` path: hello,
+/// nonce, proof, ok. The same stream is used afterwards by the caller, so no
+/// unauthenticated stream is ever leaked into the provider's handler.
+pub async fn client_hmac_handshake(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    service: &str,
+    shared_secret: &[u8],
+) -> Result<(), HandshakeError> {
+    // Quinn's bi-stream handshake only progresses once the caller of
+    // `open_bi()` writes to its `SendStream`; the peer cannot observe
+    // `accept_bi()` returning until that first write lands. Sending the
+    // `AuthHello` frame is what unblocks the provider side before we block
+    // waiting for its `AuthNonce` reply.
+    Frame::AuthHello
+        .write_to(send)
+        .await
+        .map_err(|e| HandshakeError::io("write AuthHello", e))?;
+
+    let nonce = match Frame::read_from(recv).await {
+        Ok(Frame::AuthNonce(AuthNonce { nonce })) => nonce,
+        Ok(Frame::AuthErr(AuthErr { code, reason })) => {
+            return Err(HandshakeError::AuthErr { code, reason });
+        }
+        Ok(other) => {
+            return Err(HandshakeError::UnexpectedFrame(format!(
+                "expected AuthNonce, got {other:?}"
+            )));
+        }
+        Err(e) => return Err(HandshakeError::io("read AuthNonce", e)),
+    };
+
+    Frame::AuthProof(AuthProof {
+        mac: compute_proof(shared_secret, service, &nonce),
+    })
+    .write_to(send)
+    .await
+    .map_err(|e| HandshakeError::io("write AuthProof", e))?;
+
+    match Frame::read_from(recv).await {
+        Ok(Frame::AuthOk(AuthOk)) => {
+            debug!(service, "client: auth ok");
+            Ok(())
+        }
+        Ok(Frame::AuthErr(AuthErr { code, reason })) => {
+            Err(HandshakeError::AuthErr { code, reason })
+        }
+        Ok(other) => Err(HandshakeError::UnexpectedFrame(format!(
+            "expected AuthOk, got {other:?}"
+        ))),
+        Err(e) => Err(HandshakeError::lost("read AuthOk", e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server side of a public-HTTP relay
+// ---------------------------------------------------------------------------
+
+/// Tell the provider this stream is a server relay and wait for its answer.
+///
+/// The server has no shared secret: it proves itself purely by being the
+/// NodeID the provider was configured with, so the exchange is one frame each
+/// way. Bounded by `timeout` because a wedged provider must not hold a public
+/// visitor's request open.
+pub async fn relay_open_handshake(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    timeout: Duration,
+) -> Result<(), HandshakeError> {
+    // Writing `AuthRelay` is also what unblocks the provider's `accept_bi()`.
+    Frame::AuthRelay
+        .write_to(send)
+        .await
+        .map_err(|e| HandshakeError::io("write AuthRelay", e))?;
+
+    let reply = match tokio::time::timeout(timeout, Frame::read_from(recv)).await {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(e)) => return Err(HandshakeError::lost("read AuthOk", e)),
+        Err(_) => {
+            return Err(HandshakeError::ConnectionLost(anyhow::anyhow!(
+                "provider auth timed out after {timeout:?}"
+            )));
+        }
+    };
+
+    match reply {
+        Frame::AuthOk(AuthOk) => {
+            debug!("relay: provider accepted AuthRelay");
+            Ok(())
+        }
+        Frame::AuthErr(AuthErr { code, reason }) => Err(HandshakeError::AuthErr { code, reason }),
+        other => Err(HandshakeError::UnexpectedFrame(format!(
+            "unexpected frame from provider: {other:?}"
+        ))),
     }
 }
 

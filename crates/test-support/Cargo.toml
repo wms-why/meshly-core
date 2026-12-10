@@ -1,0 +1,17 @@
+[package]
+name = "meshly-core-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared test helpers for meshly-core integration tests"
+publish = false
+
+[lib]
+name = "meshly_core_test_support"
+path = "src/lib.rs"
+
+[dependencies]
+iroh.workspace = true
+anyhow.workspace = true

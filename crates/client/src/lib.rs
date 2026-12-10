@@ -13,12 +13,20 @@
 pub mod auth;
 /// Config discovery (`client.toml` lookup order) and the `config init` template.
 pub mod config;
-mod consume;
-mod expose;
-mod handshake;
+/// Consumer engine internals, needed by the cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod consume;
+/// Provider handlers, needed by the cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod expose;
 pub mod pair;
-mod ssh;
-mod static_http;
+mod provider;
+/// SSH provider handler, needed by the cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod ssh;
+/// Static-file provider handler, needed by the cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod static_http;
 pub mod status;
 
 pub use auth::{AuthCredential, StoredAuth, default_auth_path, load_auth_file, save_auth_file};

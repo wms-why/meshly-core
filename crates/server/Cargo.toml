@@ -7,6 +7,12 @@ license.workspace = true
 authors.workspace = true
 description = "meshly-core server: control plane registry + data plane relay"
 
+# Library target: every module is public so integration tests can drive the
+# production handlers directly. `main.rs` is a thin CLI over it.
+[lib]
+name = "meshly_core_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "meshly-core-server"
 path = "src/main.rs"
@@ -40,10 +46,8 @@ tempfile = "3"
 ed25519-dalek.workspace = true
 
 [dev-dependencies]
+meshly-core-test-support.workspace = true
 # Licence tests generate a throwaway minisign key pair and sign payloads.
 minisign = "0.10"
-# client/src/handshake.rs is re-included by tests/auth.rs, and it uses
-# constant-time comparison for the accepted-secrets list.
-subtle.workspace = true
 # Self-signed TLS for the managed remote admin tests.
 rcgen = "0.13"

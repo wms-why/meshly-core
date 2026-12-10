@@ -6,13 +6,6 @@
 //! connection, so the constant-time multi-secret path is exercised end to
 //! end.
 
-mod common;
-
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/handshake.rs"]
-mod handshake;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -27,7 +20,7 @@ use meshly_core_common::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_OK, AuthErr, AuthNonce, AuthOk, AuthProof, Frame, compute_proof,
 };
 
-use crate::expose::{ExposeHandler, ExposeSpec};
+use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 
 const SERVICE: &str = "nas";
 
@@ -55,7 +48,7 @@ async fn spawn_provider_in(
         }),
     });
     let dir = tempdir().unwrap();
-    let (endpoint, router) = common::test_provider_in_lookup(
+    let (endpoint, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_for_service(SERVICE).unwrap(),
         handler,
@@ -68,7 +61,7 @@ async fn spawn_provider_in(
 
 async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0

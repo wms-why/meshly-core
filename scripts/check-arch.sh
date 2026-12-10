@@ -6,24 +6,23 @@
 #   R2  no project phase tags in crates/, AGENTS.md or docs/
 #   R3  ALPN bytes constructed only in crates/common/src/alpn.rs
 #
+# All three are hard gates: any hit exits non-zero.
+#
 # Works on macOS (BSD userland) and Ubuntu. Uses ripgrep when present and falls
 # back to `grep -Enr`; both are driven by the same POSIX ERE patterns.
 #
 # Usage:
-#   ./scripts/check-arch.sh                # R1 warns, R2/R3 fail
-#   ./scripts/check-arch.sh --strict-r1    # R1 fails too (post-refactor mode)
+#   ./scripts/check-arch.sh        # run every gate
+#   ./scripts/check-arch.sh --help
 
 set -euo pipefail
 
-strict_r1=0
-
 usage() {
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
     case "$arg" in
-        --strict-r1) strict_r1=1 ;;
         -h | --help)
             usage
             exit 0
@@ -92,13 +91,8 @@ r1_hits="$(search "$PAT_R1" crates)"
 r1_count="$(count_records "$r1_hits")"
 
 if [ "$r1_count" -gt 0 ]; then
-    if [ "$strict_r1" -eq 1 ]; then
-        printf '%s\n' "$r1_hits" >&2
-        report_failure "FAIL: R1 found $r1_count #[path] includes (--strict-r1)"
-    else
-        printf 'WARN: R1 found %s legacy #[path] includes; will become error once server lib + e2e crate land\n' "$r1_count"
-        printf '      pass --strict-r1 to fail on these\n'
-    fi
+    printf '%s\n' "$r1_hits" >&2
+    report_failure "FAIL: R1 found $r1_count #[path] source include(s) — use a library target and the crate's public API"
 else
     printf 'ok: R1 no #[path] source includes\n'
 fi

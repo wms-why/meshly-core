@@ -13,9 +13,10 @@
 //! 2. The uuid is resolved through [`ServerState::lookup_public`]. Unknown
 //!    → 404; anything that goes wrong on the provider side → 502. Error
 //!    bodies are fixed strings and never mention a service name or NodeID.
-//! 3. The server dials the provider on `meshly-core/<service>`, writes
-//!    [`Frame::AuthRelay`] as the first frame, and waits for `AuthOk` under
-//!    a deadline. The provider only accepts this from the NodeID configured
+//! 3. The server dials the provider on `meshly-core/<service>`, runs
+//!    [`meshly_core_common::handshake::relay_open_handshake`] (it writes the
+//!    `AuthRelay` frame first and waits for `AuthOk`), and only then hands the
+//!    bi-stream over. The provider only accepts this from the NodeID configured
 //!    as its `server_node_id`, and only when its service carries a `uuid`.
 //! 4. The bi-stream is handed to `hyper::client::conn::http1::handshake`:
 //!    the tunnel *is* an HTTP/1.1 connection. Method, URI, headers and body
@@ -110,7 +111,6 @@ use tracing::{debug, info, warn};
 use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
 use meshly_core_common::net::IpCidr;
-use meshly_core_common::protocol::{AuthOk, Frame};
 use meshly_core_common::tunnel::BiStream;
 use meshly_core_common::uuid::validate_public_uuid;
 
@@ -809,28 +809,15 @@ impl HttpIngress {
             .context("open_bi to provider failed")?;
 
         // First frame: tell the provider this is a server relay, not an HMAC
-        // consumer. Writing it is also what unblocks the provider's
-        // `accept_bi()`.
-        Frame::AuthRelay
-            .write_to(&mut send)
+        // consumer, then wait for its answer under the provider timeout. The
+        // exchange itself lives in `common::handshake`, so the frame order can
+        // never drift from the provider's half; its `HandshakeError` already
+        // names what went wrong (refusal code, timeout, unexpected frame).
+        meshly_core_common::handshake::relay_open_handshake(&mut send, &mut recv, PROVIDER_TIMEOUT)
             .await
-            .context("write AuthRelay")?;
+            .context("provider relay handshake failed")?;
 
-        let reply = tokio::time::timeout(PROVIDER_TIMEOUT, Frame::read_from(&mut recv))
-            .await
-            .context("provider auth timed out")?
-            .context("provider auth read failed")?;
-        match reply {
-            Frame::AuthOk(AuthOk) => Ok(Tunnel { send, recv }),
-            Frame::AuthErr(e) => {
-                anyhow::bail!(
-                    "provider refused relay: code={} reason={}",
-                    e.code,
-                    e.reason
-                )
-            }
-            other => anyhow::bail!("unexpected frame from provider: {other:?}"),
-        }
+        Ok(Tunnel { send, recv })
     }
 }
 

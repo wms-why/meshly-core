@@ -30,9 +30,10 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tracing::{debug, info, warn};
 
+use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::handshake::{ServeContext, ServerHandshake, dial_backend, server_handshake};
+use crate::provider::dial_backend;
 
 /// How long to wait for the local `sshd` to accept a connection before
 /// giving up on a stream.
@@ -63,7 +64,7 @@ pub struct SshSpec {
     pub name: String,
     /// Local `sshd` to bridge to.
     pub local_addr: SocketAddr,
-    /// Secrets a peer may prove; see [`crate::handshake::ServeContext`].
+    /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
     pub accepted_secrets: Vec<Vec<u8>>,
     /// Optional login hint, for display only.
     pub user: Option<String>,

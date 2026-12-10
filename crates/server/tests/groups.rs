@@ -1,19 +1,6 @@
 //! Node-group integration tests: ad-hoc lifecycle, revocation, discovery, and
 //! cross-group relay isolation.
 //!
-//! The server binary has no `[lib]` target, so the private modules are
-//! re-included with `#[path]`, exactly like `tests/control.rs`.
-
-mod common;
-
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/control.rs"]
-mod control;
-#[path = "../src/policy.rs"]
-mod policy;
-#[path = "../src/registry.rs"]
-mod registry;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,8 +20,8 @@ use meshly_core_common::protocol::{
     SubscribeOk,
 };
 
-use crate::control::{ControlConfig, ControlHandler};
-use crate::registry::{GroupKind, ServerState};
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::registry::{GroupKind, ServerState};
 
 const PUBLIC_DOMAIN: &str = "meshly-server.test";
 
@@ -66,14 +53,14 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
-        policy: crate::policy::PolicyEngine::default_free(),
-        audit: crate::audit::AuditLog::new(),
+        policy: meshly_core_server::policy::PolicyEngine::default_free(),
+        audit: meshly_core_server::audit::AuditLog::new(),
     })
 }
 
 async fn spawn_server(state: Arc<ServerState>) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
-    common::test_provider(
+    meshly_core_test_support::test_provider(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state),
@@ -84,7 +71,7 @@ async fn spawn_server(state: Arc<ServerState>) -> (Endpoint, Router) {
 
 async fn make_client() -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint(dir.path()).await.unwrap().0
+    meshly_core_test_support::test_endpoint(dir.path()).await.unwrap().0
 }
 
 /// Open a control connection and send `Hello`; returns the connection and the
@@ -518,7 +505,7 @@ async fn relay_is_only_allowed_within_one_shared_group() {
             home_consumer,
             "home-consumer".into(),
             CapabilitySet::free_defaults(),
-            &crate::policy::PolicyEngine::default_free(),
+            &meshly_core_server::policy::PolicyEngine::default_free(),
         )
         .expect("home group");
     home_group.touch_session(home_provider, "home-provider".into());
@@ -535,7 +522,7 @@ async fn relay_is_only_allowed_within_one_shared_group() {
             work_consumer,
             "work-consumer".into(),
             CapabilitySet::free_defaults(),
-            &crate::policy::PolicyEngine::default_free(),
+            &meshly_core_server::policy::PolicyEngine::default_free(),
         )
         .expect("work group");
     work_group.touch_session(work_provider, "work-provider".into());
@@ -645,7 +632,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
             provider_a,
             "a".into(),
             CapabilitySet::free_defaults(),
-            &crate::policy::PolicyEngine::default_free(),
+            &meshly_core_server::policy::PolicyEngine::default_free(),
         )
         .expect("first home");
     let group_b = state
@@ -654,7 +641,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
             provider_b,
             "b".into(),
             CapabilitySet::free_defaults(),
-            &crate::policy::PolicyEngine::default_free(),
+            &meshly_core_server::policy::PolicyEngine::default_free(),
         )
         .expect("second home");
     state
@@ -675,7 +662,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
     // even though both groups expose a service called "web".
     assert_eq!(
         state.publish(&second, "web", provider_b, uuid),
-        Err(crate::registry::PublishError::UuidTaken)
+        Err(meshly_core_server::registry::PublishError::UuidTaken)
     );
 
     // Unpublishing in the *other* same-named group must not remove the first

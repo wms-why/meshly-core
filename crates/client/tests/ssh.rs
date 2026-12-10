@@ -11,21 +11,6 @@
 //! point: SSH is a labelling of the existing data plane, so a test that
 //! re-implemented the handshake would prove nothing about it.
 
-mod common;
-
-#[path = "../src/consume.rs"]
-mod consume;
-#[path = "../src/expose.rs"]
-mod expose;
-#[path = "../src/handshake.rs"]
-mod handshake;
-#[path = "../src/ssh.rs"]
-mod ssh;
-#[path = "../src/static_http.rs"]
-mod static_http;
-#[path = "../src/status.rs"]
-mod status;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,10 +24,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 use meshly_core_common::alpn::alpn_for_service;
 
-use crate::consume::{ConsumeSpec, ConsumeState, ReconnectConfig};
-use crate::expose::GroupControl;
-use crate::ssh::{SshHandler, SshSpec};
-use crate::status::RuntimeStatus;
+use meshly_core_client::consume;
+use meshly_core_client::consume::{ConsumeSpec, ConsumeState, ReconnectConfig};
+use meshly_core_client::expose::GroupControl;
+use meshly_core_client::ssh::{SshHandler, SshSpec};
+use meshly_core_client::status::RuntimeStatus;
 
 const TEST_SERVICE: &str = "home";
 const TEST_SECRET: &[u8] = b"ssh-integration-secret";
@@ -110,7 +96,7 @@ async fn spawn_ssh_provider(
         }),
     });
     let dir = tempdir().unwrap();
-    let (ep, router) = common::test_provider_in_lookup(
+    let (ep, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         alpn_for_service(service).unwrap(),
         handler,
@@ -123,7 +109,7 @@ async fn spawn_ssh_provider(
 
 async fn make_consumer(lookup: Arc<MemoryLookup>) -> Endpoint {
     let dir = tempdir().unwrap();
-    common::test_endpoint_in_lookup(dir.path(), lookup)
+    meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup)
         .await
         .unwrap()
         .0
@@ -334,14 +320,13 @@ async fn ssh_forward_rejects_wrong_shared_secret() {
     let mut client = TcpStream::connect(local).await.expect("connect failed");
     let mut buf = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf)).await;
-    match read {
-        // Either the stream is closed with nothing on it, or EOF
-        // surfaces as an error. What must never happen is a banner.
-        Ok(_) => assert!(
+    // Either the stream is closed with nothing on it, or EOF surfaces as an
+    // error (or a timeout). What must never happen is a banner.
+    if read.is_ok() {
+        assert!(
             buf.is_empty() || buf != FAKE_SSHD_BANNER,
             "rejected peer must not see the sshd banner, got {buf:?}"
-        ),
-        Err(_) => {} // timed out with no data: also acceptable
+        );
     }
 
     drop(state);

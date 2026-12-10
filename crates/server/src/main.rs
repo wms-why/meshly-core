@@ -1,20 +1,9 @@
 //! meshly-core-server entry point.
 
-mod admin;
-mod audit;
-mod cli;
-mod control;
-mod ctl;
-mod http;
-mod license;
-mod policy;
-mod ratelimit;
-mod registry;
-mod relay;
-mod self_update;
-mod status;
-mod store;
-mod tls;
+use meshly_core_server::{
+    admin, audit, cli, control, ctl, http, license, policy, ratelimit, registry, relay,
+    self_update, status, store,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -27,7 +16,7 @@ use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
+use meshly_core_server::cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
 use meshly_core_common::license::{LicenseState, ServerMode};
 use meshly_core_common::policy::Capability;

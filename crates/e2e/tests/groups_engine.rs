@@ -7,16 +7,6 @@
 //! `run_with_address_lookup` is the doc-hidden test seam that lets the engine
 //! resolve a same-host server; production `run` is unchanged.
 
-mod common;
-
-#[path = "../../server/src/audit.rs"]
-mod audit;
-#[path = "../../server/src/control.rs"]
-mod control;
-#[path = "../../server/src/policy.rs"]
-mod policy;
-#[path = "../../server/src/registry.rs"]
-mod registry;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -39,8 +29,8 @@ use meshly_core_common::config::{
 };
 use meshly_core_common::protocol::{CONTROL_DISCOVER, CONTROL_HELLO, Frame, HelloOk, RegisterOk};
 
-use crate::control::{ControlConfig, ControlHandler};
-use crate::registry::ServerState;
+use meshly_core_server::control::{ControlConfig, ControlHandler};
+use meshly_core_server::registry::ServerState;
 
 fn password_group(name: &str, password: &str) -> GroupConfig {
     GroupConfig {
@@ -67,8 +57,8 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: None,
         },
-        policy: crate::policy::PolicyEngine::default_free(),
-        audit: crate::audit::AuditLog::new(),
+        policy: meshly_core_server::policy::PolicyEngine::default_free(),
+        audit: meshly_core_server::audit::AuditLog::new(),
     })
 }
 
@@ -78,7 +68,7 @@ async fn spawn_control_server(
     lookup: Arc<MemoryLookup>,
 ) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
-    common::test_provider_in_lookup(
+    meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         make_handler(state),
@@ -309,7 +299,7 @@ async fn old_server_never_receives_a_discover_frame() {
     let lookup = Arc::new(MemoryLookup::new());
     let handler = Arc::new(OldServer::default());
     let dir = tempdir().unwrap();
-    let (server, router) = common::test_provider_in_lookup(
+    let (server, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
         meshly_core_common::alpn::alpn_control(),
         handler.clone(),
