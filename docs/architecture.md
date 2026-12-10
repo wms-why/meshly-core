@@ -23,6 +23,18 @@ crate's `tests/`; a suite that spans two lives in `crates/e2e`.
 Release artifacts land in `target/release/` (gitignored here; the desktop app
 commits its own copy under `binaries/`). Sample configs live in `examples/`.
 
+## Configuration
+
+One TOML file per process, one type per file: `server.toml` parses into
+`config::ServerConfig`, `client.toml` into `config::ClientConfig`. Each type
+declares only its own role's sections and sets `#[serde(deny_unknown_fields)]`,
+so `[policy]` in a client file or `[[expose]]` in a server file is a TOML parse
+error — a config cannot be "half server", and no call site has to sniff the role
+back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
+`ConfigError`, `EXIT_CONFIG_NOT_READY`, `GroupCredential`) live in
+`common::config`, which also re-exports every public section type so
+`meshly_core_common::config::<Type>` stays the one import path.
+
 ## Binaries
 
 - `meshly-core-server` — control-plane registry + data-plane relay fallback.
@@ -61,7 +73,7 @@ TCP provider handler. `lib.rs::run_inner` is then a short sequence —
 GUI clients embed the engine in-process instead of spawning the binary:
 
 ```rust
-pub async fn run(config: RootConfig, cancel: CancellationToken,
+pub async fn run(config: ClientConfig, cancel: CancellationToken,
                  events: mpsc::Sender<ClientEvent>) -> Result<()>;
 ```
 

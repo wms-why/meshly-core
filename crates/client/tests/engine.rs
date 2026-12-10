@@ -9,14 +9,14 @@ use std::time::Duration;
 use meshly_core_client::{
     CancellationToken, ClientEvent, ClientPhase, ControlState, RuntimeSnapshot, run,
 };
-use meshly_core_common::config::RootConfig;
+use meshly_core_common::config::ClientConfig;
 use tokio::sync::mpsc;
 
 /// A client config with no services and its own freshly generated identity.
-fn test_config(dir: &tempfile::TempDir) -> RootConfig {
+fn test_config(dir: &tempfile::TempDir) -> ClientConfig {
     let identity_path = dir.path().join("identity.key");
     let server = iroh::SecretKey::generate().public().to_string();
-    RootConfig {
+    ClientConfig {
         server_node_id: Some(server),
         group_token: Some("test-group-token".to_string()),
         common: meshly_core_common::config::CommonConfig {
@@ -106,21 +106,19 @@ async fn pre_cancelled_token_returns_promptly() {
     while rx.try_recv().is_ok() {}
 }
 
-#[tokio::test]
-async fn server_config_is_rejected() {
-    let mut cfg = RootConfig::default();
-    // `[[group]]` presence is what marks a config as server-side.
-    cfg.groups.push(meshly_core_common::config::GroupConfig {
-        name: "g".to_string(),
-        password: None,
-        group_token: Some("t".to_string()),
-    });
-
-    let (tx, _rx) = mpsc::channel(4);
-    let err = run(cfg, CancellationToken::new(), tx)
-        .await
-        .expect_err("a server config must not start as a client");
-    assert!(format!("{err:#}").contains("[[group]]"), "got: {err:#}");
+/// The role split is a type-level fact: a `server.toml` body does not even
+/// deserialize into a `ClientConfig`, so the engine needs no "am I really the
+/// client?" guard on its way in.
+#[test]
+fn server_toml_is_not_a_client_config() {
+    let server_toml = r#"
+[[group]]
+name = "g"
+group_token = "t"
+"#;
+    let err = toml::from_str::<ClientConfig>(server_toml)
+        .expect_err("a server.toml must not deserialize as a ClientConfig");
+    assert!(format!("{err}").contains("group"), "got: {err}");
 }
 
 /// A client joining two groups describes both in the snapshot, and never

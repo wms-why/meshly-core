@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, decode, decode_image,
 };
-use meshly_core_common::config::{ConfigError, EXIT_CONFIG_NOT_READY, RootConfig};
+use meshly_core_common::config::{ConfigError, EXIT_CONFIG_NOT_READY, ClientConfig};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -335,14 +335,7 @@ fn run_pair(args: PairArgs) -> Result<()> {
 /// Build a payload from the config's control-plane fields and one published
 /// service, then render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
-    let (config_path, cfg) =
-        load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
-    if cfg.is_server() {
-        anyhow::bail!(
-            "config {} defines [[group]]; a pairing payload describes a service this client publishes",
-            config_path.display()
-        );
-    }
+    let cfg = load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
     let srv = cfg.server_node_id.clone().ok_or_else(|| {
         anyhow!("config has no `server_node_id`; pairing needs the control-plane server")
     })?;
@@ -386,7 +379,7 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
 }
 
 /// Resolve `(service, shared_secret)` from whichever provider table declares it.
-fn find_published(cfg: &RootConfig, wanted: Option<&str>) -> Result<(String, String)> {
+fn find_published(cfg: &ClientConfig, wanted: Option<&str>) -> Result<(String, String)> {
     let mut found: Vec<(String, Option<String>)> = Vec::new();
     for e in &cfg.expose {
         found.push((e.name.clone(), e.shared_secret.clone()));
@@ -512,12 +505,9 @@ impl std::fmt::Display for LoadError {
 }
 
 /// Resolve the config path (see `meshly_core_client::config`) and load it.
-fn load_client_config(
-    explicit: Option<&std::path::Path>,
-) -> Result<(PathBuf, RootConfig), LoadError> {
+fn load_client_config(explicit: Option<&std::path::Path>) -> Result<ClientConfig, LoadError> {
     let path = meshly_core_client::config::resolve(explicit).map_err(LoadError::Missing)?;
-    let cfg = RootConfig::load(&path).map_err(LoadError::Config)?;
-    Ok((path, cfg))
+    ClientConfig::load(&path).map_err(LoadError::Config)
 }
 
 /// `meshly-core-client config init` / `config path`.
@@ -549,8 +539,8 @@ fn run_config(args: ConfigArgs) -> Result<()> {
 }
 
 async fn run_client(cli: RunArgs) -> Result<ExitCode> {
-    let (config_path, cfg) = match load_client_config(cli.config.as_deref()) {
-        Ok(loaded) => loaded,
+    let cfg = match load_client_config(cli.config.as_deref()) {
+        Ok(cfg) => cfg,
         Err(e) if e.is_not_ready() => {
             eprintln!("meshly-core-client: {e}");
             eprintln!(
@@ -561,12 +551,6 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
         }
         Err(e) => return Err(anyhow!("{e}")),
     };
-    if cfg.is_server() {
-        anyhow::bail!(
-            "config {} defines [[group]]; refusing to start as client",
-            config_path.display()
-        );
-    }
 
     let log_level = cfg.common.logging.level.clone();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log_level));
@@ -828,7 +812,7 @@ fn join_engine(joined: std::result::Result<Result<()>, tokio::task::JoinError>) 
 /// snapshot, and return Ok(()) only when the state is `Registered`.
 /// Used by `--status`.
 async fn status_query(
-    cfg: &RootConfig,
+    cfg: &ClientConfig,
     node_id: &str,
     events: &mut mpsc::Receiver<ClientEvent>,
     timeout_secs: u64,
@@ -880,14 +864,7 @@ async fn collect_snapshot(
 
 /// `meshly-core-client peers`: list same-group peers and their services.
 async fn run_peers(args: PeersArgs) -> Result<()> {
-    let (config_path, cfg) =
-        load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
-    if cfg.is_server() {
-        anyhow::bail!(
-            "config {} defines [[group]] / [groups]; refusing to start as client",
-            config_path.display()
-        );
-    }
+    let cfg = load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
     let server_node_id = cfg.server_node_id.clone();
     let (tx, mut rx) = mpsc::channel(64);
@@ -944,7 +921,7 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_status(cfg: &RootConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
+fn print_status(cfg: &ClientConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
     let out = serde_json::json!({
         "node_id": node_id,
         "server_node_id": cfg.server_node_id,
