@@ -8,8 +8,9 @@
 // CLI plumbing rather than engine behaviour.
 mod self_update;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -267,10 +268,29 @@ async fn main() -> ExitCode {
     match dispatch(Cli::parse()).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("meshly-core-client: error: {e:#}");
+            eprintln!("{}: error: {e:#}", command_name());
             ExitCode::from(1)
         }
     }
+}
+
+/// How the binary was invoked: `meshly` when it was reached through the
+/// symlink the installer creates, `meshly-core-client` when called directly.
+///
+/// Diagnostics must name the command the user actually typed — "meshly-core-client:
+/// error" under a `meshly` prompt reads like a different program failed.
+fn command_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::args_os()
+            .next()
+            .and_then(|arg| {
+                Path::new(&arg)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "meshly".to_string())
+    })
 }
 
 /// Subcommands return an `ExitCode` because `update --check` reserves 2 for
@@ -335,7 +355,7 @@ fn run_pair(args: PairArgs) -> Result<()> {
 /// Build a payload from the config's control-plane fields and one published
 /// service, then render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
-    let cfg = load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
+    let cfg = load_client_config_hinted(args.config.as_deref())?;
     let srv = cfg.server_node_id.clone().ok_or_else(|| {
         anyhow!("config has no `server_node_id`; pairing needs the control-plane server")
     })?;
@@ -510,6 +530,20 @@ fn load_client_config(explicit: Option<&std::path::Path>) -> Result<ClientConfig
     ClientConfig::load(&path).map_err(LoadError::Config)
 }
 
+/// [`load_client_config`] for the commands that need a *filled in* config
+/// (`pair show`, `peers`). A config that is still the shipped template parses
+/// fine but publishes nothing, and the validator's bare "defines no …" message
+/// does not tell the reader that the fix is uncommenting a section.
+fn load_client_config_hinted(explicit: Option<&std::path::Path>) -> Result<ClientConfig> {
+    load_client_config(explicit).map_err(|e| match &e {
+        LoadError::Config(err) if err.is_not_ready() => anyhow!(
+            "{e}\nthis config is still the commented-out template: uncomment the \
+             [[expose]] / [[static]] / [[ssh]] section you need, then re-run"
+        ),
+        _ => anyhow!("{e}"),
+    })
+}
+
 /// `meshly-core-client config init` / `config path`.
 fn run_config(args: ConfigArgs) -> Result<()> {
     match args.action {
@@ -526,7 +560,7 @@ fn run_config(args: ConfigArgs) -> Result<()> {
             };
             if meshly_core_client::config::write_template(&path, args.force)? {
                 println!("wrote {}", path.display());
-                println!("uncomment what you need, then run: meshly-core-client run");
+                println!("uncomment what you need, then run: {} run", command_name());
             } else {
                 println!(
                     "{} already exists; left unchanged (--force overwrites)",
@@ -542,10 +576,12 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     let cfg = match load_client_config(cli.config.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) if e.is_not_ready() => {
-            eprintln!("meshly-core-client: {e}");
+            eprintln!("{}: {e}", command_name());
             eprintln!(
-                "meshly-core-client: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
-                 an autostart supervisor retries, interactive use: `meshly-core-client config init`"
+                "{}: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
+                 an autostart supervisor retries, interactive use: `{} config init`",
+                command_name(),
+                command_name()
             );
             return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
         }
@@ -574,7 +610,8 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     if auth.resolve().is_none() {
         eprintln!(
             "not signed in: direct P2P mesh works; managed relay and public HTTP publish \
-             require 'meshly-core-client login'"
+             require '{} login'",
+            command_name()
         );
     }
 
@@ -588,7 +625,7 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     ));
 
     eprintln!("meshly-core-client node id: {}", node_id);
-    eprintln!("meshly-core-client: ctrl-c to stop");
+    eprintln!("{}: ctrl-c to stop", command_name());
 
     if cli.status {
         let outcome = status_query(&cfg, &node_id, &mut rx, cli.status_timeout_secs).await;
@@ -864,7 +901,7 @@ async fn collect_snapshot(
 
 /// `meshly-core-client peers`: list same-group peers and their services.
 async fn run_peers(args: PeersArgs) -> Result<()> {
-    let cfg = load_client_config(args.config.as_deref()).map_err(|e| anyhow!("{e}"))?;
+    let cfg = load_client_config_hinted(args.config.as_deref())?;
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
     let server_node_id = cfg.server_node_id.clone();
     let (tx, mut rx) = mpsc::channel(64);
