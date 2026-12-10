@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tracing::{debug, info, warn};
 
@@ -66,31 +66,48 @@ impl ExposeHandler {
         info!(service = %self.spec.name, remote = %conn.remote_id().fmt_short(),
             "expose: incoming connection");
 
-        // We accept the first bi-stream and run the auth handshake. The
-        // handshake itself is shared with [[static]] / [[ssh]]: it accepts
-        // the HMAC path (AuthHello) and, for public services, the server
-        // relay path (AuthRelay) after checking the peer NodeID.
-        let (send, recv) = conn.accept_bi().await?;
-        let ctx = ServeContext {
-            service: &self.spec.name,
-            accepted_secrets: &self.spec.accepted_secrets,
-            server_node_id: self.spec.server_node_id,
-            public: self.spec.public,
-        };
-        let (recv, send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
-            ServerHandshake::Authenticated { recv, send } => (recv, send),
-            ServerHandshake::Rejected(why) => {
-                debug!(service = %self.spec.name, why, "expose: handshake rejected");
-                return Ok(());
-            }
-        };
-        debug!(service = %self.spec.name, "expose: auth ok, bridging to backend");
-
-        // Dial local backend with a timeout.
-        let backend = dial_backend(self.spec.local_addr, BACKEND_CONNECT_TIMEOUT).await?;
-
-        let _stats = bridge(backend, BiStream::new(recv, send)).await?;
-        info!(service = %self.spec.name, "expose: tunnel closed");
-        Ok(())
+        // The same connection may carry many relayed consumers when the
+        // server pools provider connections, so every bi-stream gets its own
+        // authenticated bridge and its own failures.
+        let spec = self.spec.clone();
+        let service = self.spec.name.clone();
+        crate::provider::accept_streams(conn, &service, move |conn, send, recv| {
+            let spec = spec.clone();
+            async move { serve_stream(spec, conn, send, recv).await }
+        })
+        .await
     }
+}
+
+/// Authenticate and bridge exactly one bi-stream to the local TCP backend.
+async fn serve_stream(
+    spec: Arc<ExposeSpec>,
+    conn: Connection,
+    send: SendStream,
+    recv: RecvStream,
+) -> anyhow::Result<()> {
+    // The handshake itself is shared with [[static]] / [[ssh]]: it accepts
+    // the HMAC path (AuthHello) and, for public services, the server relay
+    // path (AuthRelay) after checking the peer NodeID.
+    let ctx = ServeContext {
+        service: &spec.name,
+        accepted_secrets: &spec.accepted_secrets,
+        server_node_id: spec.server_node_id,
+        public: spec.public,
+    };
+    let (recv, send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {
+        ServerHandshake::Authenticated { recv, send } => (recv, send),
+        ServerHandshake::Rejected(why) => {
+            debug!(service = %spec.name, why, "expose: handshake rejected");
+            return Ok(());
+        }
+    };
+    debug!(service = %spec.name, "expose: auth ok, bridging to backend");
+
+    // Dial local backend with a timeout.
+    let backend = dial_backend(spec.local_addr, BACKEND_CONNECT_TIMEOUT).await?;
+
+    let _stats = bridge(backend, BiStream::new(recv, send)).await?;
+    info!(service = %spec.name, "expose: tunnel closed");
+    Ok(())
 }

@@ -25,9 +25,9 @@ use meshly_core_common::auth::verify_entitlement_token;
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use meshly_core_common::protocol::{
-    CAPABILITY_DISCOVER, CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED,
-    CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED, DiscoverOk, Frame, HelloOk, Publish,
-    Register, Subscribe, Unpublish,
+    CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_HELLO_ALREADY_RECEIVED,
+    CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED,
+    DiscoverOk, Frame, HelloOk, Publish, Register, Subscribe, Unpublish,
 };
 
 use crate::audit::{AuditLog, DenialEntry};
@@ -161,12 +161,22 @@ impl ControlHandler {
         };
         let authenticated = session_auth.is_some();
 
+        // Provider capability negotiation: a client that serves many data
+        // streams on one QUIC connection says so in `Hello`; a legacy client
+        // omits the field and the server keeps dialing one connection per
+        // relayed stream for it.
+        let supports_multi_stream = hello
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_MULTI_STREAM);
+
         let group = match self.state.accept_session_with_auth(
             &hello.group_token,
             remote,
             node_label.clone(),
             caps,
             session_auth,
+            supports_multi_stream,
             &self.policy,
         ) {
             Ok(g) => g,

@@ -23,15 +23,15 @@
 //!    [`meshly_core_common::tunnel::RateLimitHandle`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointId};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::parse_endpoint_id;
 use meshly_core_common::policy::{Capability, Decision};
@@ -40,7 +40,14 @@ use meshly_core_common::tunnel::{RateLimitHandle, bridge_split, new_handle};
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_auth_code};
+use crate::pool::ProviderConnPool;
 use crate::registry::ServerState;
+
+/// Upper bound on dialing the provider and opening one bi-stream on it.
+///
+/// A relayed consumer must not be held hostage by a wedged provider: the
+/// tunnel fails and the consumer retries through its normal reconnect path.
+pub const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Protocol handler for the data-plane relay.
 #[derive(Debug, Clone)]
@@ -63,6 +70,32 @@ pub struct RelayHandler {
     pub policy: Arc<PolicyEngine>,
     /// Denial counters for `--status` / the admin snapshot.
     pub audit: Arc<AuditLog>,
+    /// Shared server → provider connection pool. Must be the same `Arc` the
+    /// registry holds (see [`ServerState::set_conn_pool`]) so eviction on
+    /// session drop also flushes the connections this handler uses.
+    pub pool: Arc<ProviderConnPool>,
+}
+
+impl RelayHandler {
+    /// Build a relay handler with its own pool — convenient for tests and for
+    /// embedders that do not share a pool with the HTTP ingress.
+    pub fn new(
+        endpoint: Endpoint,
+        state: Arc<ServerState>,
+        default_reply_bps: Option<RateLimitHandle>,
+        policy: Arc<PolicyEngine>,
+        audit: Arc<AuditLog>,
+    ) -> Self {
+        let pool = Arc::new(ProviderConnPool::new(endpoint.clone()));
+        Self {
+            endpoint,
+            state,
+            default_reply_bps,
+            policy,
+            audit,
+            pool,
+        }
+    }
 }
 
 impl ProtocolHandler for RelayHandler {
@@ -258,13 +291,13 @@ impl RelayHandler {
                 );
             }
 
-            let endpoint = self.endpoint.clone();
             let state = self.state.clone();
+            let pool = self.pool.clone();
             let svc = target_service.clone();
             let remote_str2 = remote_str.clone();
             tokio::spawn(async move {
                 if let Err(e) = run_relay(
-                    endpoint,
+                    pool,
                     state,
                     initial_reply_bps,
                     provider,
@@ -289,8 +322,9 @@ fn scope_key_prefix(scope_key: &str) -> String {
     meshly_core_common::group::redact_scope_key(scope_key)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay(
-    endpoint: Endpoint,
+    pool: Arc<ProviderConnPool>,
     state: Arc<ServerState>,
     initial_reply_bps: Option<u64>,
     provider: EndpointId,
@@ -298,17 +332,18 @@ async fn run_relay(
     consumer_send: iroh::endpoint::SendStream,
     consumer_recv: iroh::endpoint::RecvStream,
 ) -> anyhow::Result<()> {
-    let alpn = alpn_for_service(&target_service)?;
-    let addr = EndpointAddr::new(provider);
-    let provider_conn = endpoint
-        .connect(addr, &alpn)
+    let multi_stream = state.provider_supports_multi_stream(provider);
+    let provider_stream = pool
+        .open_bi(provider, &target_service, multi_stream, RELAY_DIAL_TIMEOUT)
         .await
-        .context("relay: connect to provider")?;
-
-    let (prov_send, prov_recv) = provider_conn
-        .open_bi()
-        .await
-        .context("relay: open_bi to provider")?;
+        .context("relay: open provider stream")?;
+    // The connection handle is kept alive until the bridge finishes; for a
+    // pooled (multi-stream) provider the pool holds its own clone anyway.
+    let (_provider_conn, prov_send, prov_recv) = (
+        provider_stream.conn,
+        provider_stream.send,
+        provider_stream.recv,
+    );
 
     // Per-connection rate handle. Only allocated when the master
     // switch is on; `None` means the relay will byte-bridge both

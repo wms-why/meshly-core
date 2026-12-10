@@ -92,6 +92,7 @@ async fn hello(
         client_info: "groups-test/0.1".into(),
         node_label: Some(label.to_string()),
         auth_token: None,
+        capabilities: Vec::new(),
     })
     .write_to(&mut send)
     .await

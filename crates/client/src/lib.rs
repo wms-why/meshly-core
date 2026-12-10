@@ -24,7 +24,10 @@ pub mod control_client;
 #[doc(hidden)]
 pub mod expose;
 pub mod pair;
-mod provider;
+/// Provider helpers (the shared per-connection stream loop), needed by the
+/// cross-crate end-to-end suites.
+#[doc(hidden)]
+pub mod provider;
 /// SSH provider handler, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod ssh;

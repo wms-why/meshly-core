@@ -63,6 +63,7 @@ async fn subscribe(
         client_info: "meshly-core-client/test".into(),
         node_label: None,
         auth_token: None,
+        capabilities: Vec::new(),
     })
     .write_to(&mut send)
     .await?;

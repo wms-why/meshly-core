@@ -236,6 +236,12 @@ pub struct UnpublishOk {
 /// `node_label` is an optional human-readable node name (usually the
 /// hostname) shown in `Discover` results. Old servers ignore it, and an old
 /// client simply omits it.
+///
+/// `capabilities` is the provider-role feature list (`multi-stream`, and
+/// anything later). It is optional and additive: an old server ignores the
+/// field (there is no `deny_unknown_fields`), a legacy client omits it, and
+/// the empty list is never serialized, so the bytes of a legacy `Hello` are
+/// unchanged.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Hello {
     pub group_token: String,
@@ -245,6 +251,9 @@ pub struct Hello {
     /// Optional managed-auth entitlement token. Never logged (`Debug` below).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Optional provider capabilities; see [`CAPABILITY_MULTI_STREAM`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// Manual `Debug` so an entitlement token can never leak into a log line.
@@ -261,6 +270,7 @@ impl std::fmt::Debug for Hello {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -285,6 +295,12 @@ pub struct HelloOk {
 
 /// The `HelloOk.capabilities` entry that enables group discovery.
 pub const CAPABILITY_DISCOVER: &str = "discover";
+
+/// The `Hello.capabilities` entry a provider advertises when its handlers
+/// accept many data streams on one QUIC connection. Without it the server
+/// dials a fresh connection per relayed stream, which is what every legacy
+/// provider expects.
+pub const CAPABILITY_MULTI_STREAM: &str = "multi-stream";
 
 /// Register (control plane): client → server.
 ///
@@ -791,11 +807,44 @@ mod tests {
             client_info: "meshly-core-client/0.1".into(),
             node_label: Some("host-a".into()),
             auth_token: Some("entitlement-token-that-must-not-leak".into()),
+            capabilities: vec![CAPABILITY_MULTI_STREAM.to_string()],
         };
         let debug = format!("{hello:?}");
         assert!(!debug.contains("legacy-group-secret-that-must-not-leak"));
         assert!(!debug.contains("entitlement-token-that-must-not-leak"));
         assert!(debug.contains("<redacted>"));
+        // Capabilities are operational metadata, safe to log.
+        assert!(debug.contains(CAPABILITY_MULTI_STREAM));
+    }
+
+    #[test]
+    fn legacy_hello_without_capabilities_decodes() {
+        // The exact JSON an old client sends. `Hello` has no
+        // `deny_unknown_fields`, and a new client omits an empty list, so
+        // this is also the encoding a capability-less client produces.
+        let legacy = r#"{"group_token":"g1:00","client_info":"client/0.1"}"#;
+        let Frame::Hello(hello) = Frame::decode(CONTROL_HELLO, legacy.as_bytes()).unwrap() else {
+            panic!("expected a Hello");
+        };
+        assert!(hello.capabilities.is_empty());
+        assert_eq!(hello.node_label, None);
+        assert_eq!(hello.auth_token, None);
+    }
+
+    #[test]
+    fn empty_capabilities_are_not_serialized() {
+        // Byte-compatibility: an empty list must vanish so a legacy reader
+        // sees exactly the payload it always saw.
+        let payload = Frame::Hello(Hello {
+            group_token: "t".into(),
+            client_info: "c".into(),
+            node_label: None,
+            auth_token: None,
+            capabilities: Vec::new(),
+        })
+        .encode_payload()
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&payload).contains("capabilities"));
     }
 
     #[test]
@@ -805,6 +854,7 @@ mod tests {
             client_info: "meshly-core-client/0.1".into(),
             node_label: Some("host-a".into()),
             auth_token: None,
+            capabilities: Vec::new(),
         });
         let payload = f.encode_payload().unwrap();
         let back = Frame::decode(CONTROL_HELLO, &payload).unwrap();
@@ -933,12 +983,14 @@ mod tests {
                 client_info: "client/0.1".into(),
                 node_label: None,
                 auth_token: None,
+                capabilities: Vec::new(),
             }),
             Frame::Hello(Hello {
                 group_token: "g1:00".into(),
                 client_info: "client/0.2".into(),
                 node_label: Some("laptop".into()),
                 auth_token: None,
+                capabilities: vec![CAPABILITY_MULTI_STREAM.to_string()],
             }),
             Frame::HelloOk(HelloOk {
                 session_id: 42,
@@ -1136,6 +1188,7 @@ mod tests {
             client_info: "c".into(),
             node_label: None,
             auth_token: None,
+            capabilities: Vec::new(),
         })
         .encode_payload()
         .unwrap();

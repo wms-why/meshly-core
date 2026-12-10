@@ -80,11 +80,10 @@ installable, and never let a missing key mean "allow".
   `[common.*]`, or open an explicit `[common]` block to reset scope. For the same
   reason `[policy.publish]` exists: the top-level `publish` key is already taken
   by the `[[publish]]` array of tables.
-- **`keepalive_secs = 0` is a busy-loop trap.** Absent *and* `0` both mean "keep
-  iroh's default"; there is no "disabled" spelling, because iroh 1.0's
-  `keep_alive_interval(Duration)` always stores `Some(..)` and quinn reads
-  `Some(ZERO)` as a zero-second interval. `transport_config_for` filters `0` out
-  for exactly this reason — keep that guard.
+- **`keepalive_secs = 0` is a busy-loop trap.** Absent *and* `0` mean "keep
+  iroh's default"; there is no "disabled" spelling, because iroh 1.0 always
+  stores `Some(..)` and quinn reads `Some(ZERO)` as a zero-second interval.
+  `transport_config_for` filters `0` out — keep that guard.
 - **`validate_public_uuid` is the single source of truth** for client, server and
   ingress: canonical lowercase v4, hyphenated `8-4-4-4-12`, 36 chars. No
   uppercase, braces or unhyphenated form; two entries may not share a uuid.
@@ -93,12 +92,13 @@ installable, and never let a missing key mean "allow".
   grows (it gained `publishers`, then `groups`), and each new field is a
   source-level break for an exhaustive literal.
 - **Server and clients share the default `<config_dir>/meshly-core/identity.key`**
-  when `[common].identity_path` is unset. Two processes on one machine collide on
-  one NodeID. Always set a distinct path per process.
+  when `[common].identity_path` is unset; two processes collide on one NodeID.
+  Always set a distinct path per process.
 - **Windows + iroh 1.0 + public DERP:** (a) QUIC multipath bug
-  `PATH_CIDS_BLOCKED next sequence number larger than in local state` when direct
-  streams open during relay migration — falls back to relay, likely upstream;
-  (b) the heartbeat sweep is aggressive, so use `heartbeat.timeout_secs >= 600`.
+  `PATH_CIDS_BLOCKED ...` when direct streams open during relay migration —
+  falls back to relay, likely upstream; (b) use `heartbeat.timeout_secs >= 600`.
+- **Pool only `multi-stream` providers.** Relay and public HTTP share the pool;
+  legacy ones get a connection per stream — one bad bi-stream must not close it.
 
 ## Reference index
 

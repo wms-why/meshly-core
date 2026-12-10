@@ -1,8 +1,8 @@
 //! meshly-core-server entry point.
 
 use meshly_core_server::{
-    admin, audit, cli, control, ctl, http, license, policy, registry, relay, self_update, status,
-    store,
+    admin, audit, cli, control, ctl, http, license, policy, pool, registry, relay, self_update,
+    status, store,
 };
 
 use std::path::{Path, PathBuf};
@@ -299,6 +299,13 @@ async fn real_main() -> Result<ExitCode> {
             .map(|h| h.base_domain.to_ascii_lowercase()),
     };
 
+    // One server → provider pool, shared by the relay and the public HTTP
+    // ingress. Attaching it to the registry is what makes session drop, kick,
+    // revocation and heartbeat expiry evict a provider's cached connections.
+    let conn_pool = Arc::new(pool::ProviderConnPool::new(endpoint.clone()));
+    state.set_conn_pool(conn_pool.clone());
+    let conn_pool_sweeper = conn_pool.spawn_sweeper();
+
     let router = Router::builder(endpoint.clone())
         .accept(
             alpn_control(),
@@ -317,6 +324,7 @@ async fn real_main() -> Result<ExitCode> {
                 default_reply_bps,
                 policy: policy.clone(),
                 audit: audit.clone(),
+                pool: conn_pool.clone(),
             },
         )
         .spawn();
@@ -363,15 +371,14 @@ async fn real_main() -> Result<ExitCode> {
 
     let http_task = match cfg.http.clone() {
         Some(hcfg) => {
-            let endpoint = endpoint.clone();
             let state = state.clone();
+            let pool = conn_pool.clone();
             let policies = cfg.publish.clone();
             let cancel = tokio_util::sync::CancellationToken::new();
             Some((
                 cancel.clone(),
                 tokio::spawn(async move {
-                    if let Err(e) = http::run(endpoint, state, hcfg, policies, policy, cancel).await
-                    {
+                    if let Err(e) = http::run(state, pool, hcfg, policies, policy, cancel).await {
                         tracing::error!(err = %e, "public HTTP ingress stopped with an error");
                     }
                 }),
@@ -405,6 +412,7 @@ async fn real_main() -> Result<ExitCode> {
         cancel.cancel();
         let _ = task.await;
     }
+    conn_pool_sweeper.abort();
     router.shutdown().await.ok();
     Ok(ExitCode::SUCCESS)
 }

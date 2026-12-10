@@ -13,6 +13,7 @@ pub mod ctl;
 pub mod http;
 pub mod license;
 pub mod policy;
+pub mod pool;
 pub mod registry;
 pub mod relay;
 pub mod self_update;
