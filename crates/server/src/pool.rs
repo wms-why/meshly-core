@@ -25,6 +25,17 @@
 //! - **Stale entries are replaced, not trusted.** A cached connection whose
 //!   `open_bi()` fails is cleared only if it is still the same connection
 //!   (`stable_id`), never clobbering a fresher one dialed by another task.
+//! - **Removal re-validates in the same step as the decision.** A sweeper takes
+//!   its decision from a snapshot, so the removal itself
+//!   ([`ProviderConnPool::remove_stale`]) re-checks under the slot lock while
+//!   `DashMap` holds the shard lock. A slot a caller holds, or an entry
+//!   refreshed since the snapshot, is left alone: deciding in one pass and
+//!   removing in another without that re-check closed connections a caller had
+//!   just dialed into, and detached slots that were being filled.
+//! - **Only a dead connection is closed.** Removing a healthy entry is a
+//!   detach: the handles in flight finish and the last drop closes the QUIC
+//!   connection. `close()` is reserved for entries that are already closed or
+//!   idle past the TTL, and for forced eviction on revocation/kick.
 //! - **Eviction is driven by the registry.** `ServerState` calls
 //!   [`ProviderConnPool::evict_provider`] on session drop, kick, revocation and
 //!   heartbeat expiry, so no lifecycle path can leave a dead provider cached.
@@ -240,9 +251,10 @@ impl ProviderConnPool {
     /// Use this when a *reused* pooled connection turns out to be half-open:
     /// the entry is removed only when it still holds `conn` (compared by
     /// `stable_id`), so a fresher connection dialed by a concurrent task is
-    /// never dropped. `conn` itself is always closed — the caller has proven
-    /// it unusable, and closing releases the QUIC state now rather than when
-    /// the last handle happens to drop.
+    /// never dropped. `conn` is closed only when it is really gone
+    /// (`close_reason()` is set): a per-stream failure on a healthy shared
+    /// connection must not tear down the sibling streams multiplexed on it, so
+    /// otherwise the entry is dropped and the handles in flight finish.
     pub async fn invalidate(&self, provider: EndpointId, service: &str, conn: &Connection) {
         let key = PoolKey {
             provider,
@@ -264,7 +276,13 @@ impl ProviderConnPool {
             provider = %provider.fmt_short(), service,
             "provider pool: invalidating a stale provider connection"
         );
-        conn.close(0u32.into(), b"stale");
+        // Only a connection that is already gone is closed. Closing a healthy
+        // one here kills streams nobody asked to drop: a stream-level handshake
+        // failure is not evidence that the connection is dead, and the pool
+        // entry is detached either way, so the next caller dials fresh.
+        if conn.close_reason().is_some() {
+            conn.close(0u32.into(), b"stale");
+        }
     }
 
     /// Remove every cached connection belonging to `provider`.
@@ -287,29 +305,26 @@ impl ProviderConnPool {
             "provider pool: evicting provider connections"
         );
         for key in keys {
-            self.remove_and_close(&key, b"evicted");
+            self.remove_forced(&key, b"evicted");
         }
     }
 
     /// Drop entries that are empty, closed, or idle past `idle_ttl`.
+    ///
+    /// The scan below only picks candidates; every removal re-validates under
+    /// the slot lock, so a slot a caller locked after this snapshot, or an entry
+    /// refreshed after it, survives.
     pub fn sweep(&self) {
         let stale: Vec<PoolKey> = self
             .entries
             .iter()
             .filter_map(|e| {
                 let guard = e.value().try_lock().ok()?;
-                let stale = match guard.as_ref() {
-                    None => true,
-                    Some(entry) => {
-                        entry.conn.close_reason().is_some()
-                            || entry.last_used.elapsed() >= self.idle_ttl
-                    }
-                };
-                stale.then(|| e.key().clone())
+                self.is_stale(guard.as_ref()).then(|| e.key().clone())
             })
             .collect();
         for key in stale {
-            self.remove_and_close(&key, b"idle");
+            self.remove_stale(&key, b"idle");
         }
     }
 
@@ -427,42 +442,110 @@ impl ProviderConnPool {
 
     /// Drop exactly one idle-or-oldest entry to free a slot.
     ///
-    /// Returns `false` when every entry is locked by an in-flight caller.
+    /// Returns `false` when every entry is locked by an in-flight caller, or
+    /// when the removals below lost their race with one.
     fn evict_oldest_idle(&self) -> bool {
+        // One snapshot pass. A held slot is invisible here (`try_lock` fails),
+        // and every decision is re-validated under the slot lock below, so a
+        // caller that locked or refreshed a slot in between keeps it.
+        let mut stale: Option<PoolKey> = None;
         let mut oldest: Option<(PoolKey, Instant)> = None;
         for e in self.entries.iter() {
             let Ok(guard) = e.value().try_lock() else {
                 continue;
             };
-            let Some(entry) = guard.as_ref() else {
-                let key = e.key().clone();
-                drop(guard);
-                drop(e);
-                self.remove_and_close(&key, b"idle");
-                return true;
-            };
-            if entry.conn.close_reason().is_some() || entry.last_used.elapsed() >= self.idle_ttl {
-                let key = e.key().clone();
-                drop(guard);
-                drop(e);
-                self.remove_and_close(&key, b"idle");
-                return true;
+            let is_stale = self.is_stale(guard.as_ref());
+            let last_used = guard.as_ref().map(|entry| entry.last_used);
+            drop(guard);
+            if is_stale {
+                stale.get_or_insert_with(|| e.key().clone());
+            } else if let Some(last_used) = last_used
+                && oldest.as_ref().is_none_or(|(_, t)| last_used < *t)
+            {
+                oldest = Some((e.key().clone(), last_used));
             }
-            if oldest.as_ref().is_none_or(|(_, t)| entry.last_used < *t) {
-                oldest = Some((e.key().clone(), entry.last_used));
-            }
+        }
+        if let Some(key) = stale
+            && self.remove_stale(&key, b"idle")
+        {
+            return true;
         }
         let Some((key, _)) = oldest else {
             return false;
         };
-        self.remove_and_close(&key, b"capacity");
+        // Capacity eviction of a healthy entry detaches it without closing it:
+        // streams are still running on that connection, and closing here killed
+        // them. The last handle closes it when it is dropped.
+        self.detach(&key)
+    }
+
+    /// Whether a slot's contents are garbage: no entry, a closed connection, or
+    /// a connection idle past `idle_ttl`.
+    fn is_stale(&self, entry: Option<&PoolEntry>) -> bool {
+        match entry {
+            None => true,
+            Some(entry) => {
+                entry.conn.close_reason().is_some() || entry.last_used.elapsed() >= self.idle_ttl
+            }
+        }
+    }
+
+    /// Remove `key` when it is still stale, as one atomic step, and close the
+    /// connection it held (it is already dead or past its TTL).
+    ///
+    /// The re-check runs under the slot lock *and* the `DashMap` shard lock, so
+    /// a slot a caller holds — dialing into it — is left alone, and an entry
+    /// refreshed since the sweeper's snapshot is re-examined instead of trusted.
+    /// No map access happens inside the closure: `DashMap` holds the shard lock
+    /// for its duration, and touching the map there would deadlock.
+    ///
+    /// Returns whether the slot was taken out of the map.
+    fn remove_stale(&self, key: &PoolKey, reason: &[u8]) -> bool {
+        let mut removed: Option<PoolEntry> = None;
+        let taken = self.entries.remove_if(key, |_, slot| {
+            let Ok(mut guard) = slot.try_lock() else {
+                return false;
+            };
+            if !self.is_stale(guard.as_ref()) {
+                return false;
+            }
+            removed = guard.take();
+            true
+        });
+        if taken.is_none() {
+            return false;
+        }
+        // `close()` runs outside the shard lock: it wakes the connection's
+        // tasks, and those must never need the shard we are holding.
+        if let Some(entry) = removed {
+            entry.conn.close(0u32.into(), reason);
+        }
         true
     }
 
-    /// Take one slot out of the map and close its cached connection when the
-    /// slot is lockable right now. Dropping the `Arc` is enough otherwise: the
-    /// last in-flight user closes the connection when it is done.
-    fn remove_and_close(&self, key: &PoolKey, reason: &[u8]) {
+    /// Take `key` out of the map when no caller holds its slot, without closing
+    /// the connection: the last handle closes it when it is dropped, and closing
+    /// here would cut streams that are legitimately in flight.
+    fn detach(&self, key: &PoolKey) -> bool {
+        self.entries
+            .remove_if(key, |_, slot| {
+                let Ok(guard) = slot.try_lock() else {
+                    return false;
+                };
+                drop(guard);
+                true
+            })
+            .is_some()
+    }
+
+    /// Take one slot out of the map unconditionally and close its cached
+    /// connection when the slot is lockable right now.
+    ///
+    /// The forced path: the provider's session is gone (drop, kick, revocation,
+    /// heartbeat expiry), so the connection must not survive even a caller that
+    /// holds its slot. Dropping the `Arc` is enough otherwise — the last
+    /// in-flight user closes the connection when it is done.
+    fn remove_forced(&self, key: &PoolKey, reason: &[u8]) {
         let Some((_, slot)) = self.entries.remove(key) else {
             return;
         };
@@ -620,6 +703,153 @@ mod tests {
         assert!(
             pool.attach(&second).await.is_some(),
             "a released slot is evictable and makes room"
+        );
+    }
+
+    /// A provider that accepts a connection and holds it open, so a dialed
+    /// connection stays healthy for the duration of a test.
+    #[derive(Debug)]
+    struct HoldConn;
+
+    impl iroh::protocol::ProtocolHandler for HoldConn {
+        async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
+            conn.closed().await;
+            Ok(())
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    /// A pool that can really dial a provider: two endpoints on one in-memory
+    /// lookup, and a router that accepts `meshly-core/web`. Keep the router
+    /// alive for the duration of the test — dropping it cancels the handler.
+    async fn pool_with_provider(
+        max_entries: usize,
+    ) -> (ProviderConnPool, EndpointId, iroh::protocol::Router) {
+        use iroh::address_lookup::memory::MemoryLookup;
+        use iroh::protocol::Router;
+        use meshly_core_test_support::test_endpoint_in_lookup_offline;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lookup = Arc::new(MemoryLookup::new());
+        let (provider, _) = test_endpoint_in_lookup_offline(dir.path(), lookup.clone())
+            .await
+            .expect("bind the provider endpoint");
+        let router = Router::builder(provider.clone())
+            .accept(
+                alpn_for_service("web").expect("a valid service name"),
+                Arc::new(HoldConn),
+            )
+            .spawn();
+        let (dialer, _) = test_endpoint_in_lookup_offline(dir.path(), lookup)
+            .await
+            .expect("bind the dialing endpoint");
+        let pool = ProviderConnPool::with_limits(
+            dialer,
+            Duration::from_secs(60),
+            max_entries,
+            Duration::from_secs(30),
+        );
+        (pool, provider.id(), router)
+    }
+
+    /// The race the phase-1/phase-2 split in `sweep()` and
+    /// `evict_oldest_idle()` leaves open: both decide staleness in one pass and
+    /// remove in a second, and the second pass never re-checks. A caller that
+    /// refreshes the slot in between — the normal case once an entry ages past
+    /// the idle TTL — loses a live connection: the entry is dropped from the
+    /// map and `close()` kills every stream on it.
+    ///
+    /// This drives phase 2 directly, which is exactly what both sweepers call
+    /// after taking their phase-1 snapshot. It must fail until the removal
+    /// re-validates the entry under the slot lock (or the snapshot and the
+    /// removal become one atomic step). If a fix splits "forced" removal
+    /// (`evict_provider`) from "re-validating" removal, point this at the
+    /// sweeper's variant — the invariant belongs to the sweeper, not to the
+    /// primitive's name.
+    #[tokio::test]
+    async fn a_stale_sweep_decision_must_not_evict_a_refreshed_entry() {
+        let (pool, provider, _router) = pool_with_provider(8).await;
+
+        let stream = pool
+            .open_bi(provider, "web", true, Duration::from_secs(15))
+            .await
+            .expect("the pool dials the provider");
+        let conn = stream.conn.clone();
+        let key = key(provider, "web");
+        let slot = pool.slot(&key).expect("the dial is cached");
+
+        assert!(
+            pool.is_current(&key, &slot),
+            "precondition: the dial is cached in the map"
+        );
+        assert!(
+            conn.close_reason().is_none(),
+            "precondition: the cached connection is healthy"
+        );
+
+        // Phase 2 of a sweep whose phase 1 saw this slot as stale (idle past
+        // the TTL, closed, or empty) — before the caller refreshed it.
+        pool.remove_stale(&key, b"idle");
+
+        let still_cached = pool.is_current(&key, &slot);
+        let closed = conn.close_reason().is_some();
+        assert!(
+            still_cached && !closed,
+            "a sweep decision must not act on a stale snapshot: \
+             entry still cached = {still_cached}, connection closed = {closed}"
+        );
+    }
+
+    /// Capacity eviction frees a slot; it must not close the connection it took
+    /// out. `close()` there killed streams that were still in flight on a
+    /// healthy connection — the opposite of what a full pool may do.
+    #[tokio::test]
+    async fn capacity_eviction_must_not_close_a_healthy_connection() {
+        let (pool, provider, _router) = pool_with_provider(1).await;
+
+        let stream = pool
+            .open_bi(provider, "web", true, Duration::from_secs(15))
+            .await
+            .expect("the pool dials the provider");
+        let conn = stream.conn.clone();
+        drop(stream);
+
+        assert!(pool.evict_oldest_idle(), "a healthy entry is evictable");
+
+        let closed = conn.close_reason().is_some();
+        assert!(
+            !closed,
+            "capacity eviction must detach, not close: connection closed = {closed}"
+        );
+        assert!(pool.is_empty(), "the slot really is free");
+    }
+
+    /// `invalidate()` runs on every stream-level handshake failure on a
+    /// *reused* connection (see `http::open_relay_tunnel`). Only a connection
+    /// that is really dead may be closed: closing a healthy one tears down every
+    /// sibling stream multiplexed on it.
+    #[tokio::test]
+    async fn invalidate_must_not_close_a_healthy_connection() {
+        let (pool, provider, _router) = pool_with_provider(8).await;
+
+        let stream = pool
+            .open_bi(provider, "web", true, Duration::from_secs(15))
+            .await
+            .expect("the pool dials the provider");
+        let conn = stream.conn.clone();
+        let key = key(provider, "web");
+        let slot = pool.slot(&key).expect("the dial is cached");
+
+        pool.invalidate(provider, "web", &conn).await;
+
+        let still_cached = pool.is_current(&key, &slot);
+        let closed = conn.close_reason().is_some();
+        assert!(!still_cached, "the failed entry must leave the pool");
+        assert!(
+            !closed,
+            "a stream-level failure must not close the shared connection: \
+             connection closed = {closed}"
         );
     }
 }
