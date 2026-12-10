@@ -11,6 +11,8 @@
 //! codes.
 
 pub mod auth;
+/// Config discovery (`client.toml` lookup order) and the `config init` template.
+pub mod config;
 mod consume;
 mod expose;
 mod handshake;
