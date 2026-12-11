@@ -9,10 +9,13 @@ pub mod admin;
 pub mod alpn;
 pub mod auth;
 pub mod config;
+pub mod defaults;
+pub mod discovery;
 pub mod endpoint;
 pub mod group;
 pub mod handshake;
 pub mod identity;
+pub mod invite;
 #[cfg(feature = "license")]
 pub mod license;
 pub mod net;
@@ -26,9 +29,20 @@ pub mod uuid;
 pub use alpn::{AlpnError, alpn_control, alpn_data, alpn_for_service, validate_service_name};
 pub use config::{
     ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, LoggingConfig, ReconnectConfig,
+    ResolvedServerTarget, ServerTargetMode, ServerTargetConfig,
 };
 #[cfg(feature = "server-config")]
 pub use config::{GroupConfig, ServerConfig};
+pub use defaults::{
+    DEFAULT_SERVER_URL, DEFAULT_SERVER_URL_ENV, DEFAULT_WEB_URL, DEFAULT_WEB_URL_ENV,
+    default_server_url, default_web_url,
+};
+pub use discovery::{
+    CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryError, DiscoveryServerEntry,
+    DiscoverySignature, SERVER_CACHE_FILE, ServerCache, ServerCacheEntry, ServerSelection,
+    TTL_MAX_SECS, TTL_MIN_SECS, TrustAnchor, TrustRequest, TrustStatus, WELL_KNOWN_CONTROL_PATH,
+    decide_trust, discovery_document_url, normalize_node_id, normalize_server_url,
+};
 pub use endpoint::parse_endpoint_id;
 pub use group::{
     GroupError, SCOPE_KEY_PREFIX, canonical_message, derive_data_key, derive_scope_key,
@@ -39,6 +53,11 @@ pub use identity::{
     CONFIG_DIR_NAME, IdentityPaths, adopt_legacy_file, canonical_node_id, default_key_file,
     default_key_file_path, key_file_candidates, load_or_generate, load_or_generate_at,
 };
+pub use invite::{
+    GroupInvite, INVITE_PREFIX_V1, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError, InviteKind,
+    InvitePayload, MAX_PAYLOAD_BYTES, ServerInvite, ServiceInvite, decode_invite,
+    encode as encode_invite, is_loopback_bind,
+};
 pub use handshake::{
     HandshakeError, ServeContext, ServerHandshake, any_secret_matches, client_hmac_handshake,
     relay_allowed, relay_open_handshake, server_handshake,
@@ -46,8 +65,8 @@ pub use handshake::{
 #[cfg(feature = "license")]
 pub use license::{
     CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEY,
-    LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState,
-    ServerMode, default_license_path, default_sig_path, install_license, license_ceiling,
+    LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState, ServerMode,
+    default_license_path, default_sig_path, install_license, license_ceiling,
     license_pubkey_b64, load_license_from_disk, now_secs, resolve_license_pubkey, verify_license,
 };
 pub use net::{CidrError, IpCidr, parse_ip_cidrs};

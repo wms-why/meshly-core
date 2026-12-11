@@ -9,11 +9,21 @@
 //! version, and one set of validation rules, instead of a QR encoder re-derived
 //! per GUI.
 //!
+//! ## What changed when the invite format was unified
+//!
+//! The codec itself now lives in [`meshly_core_common::invite`], because the
+//! server issues invite codes too and the Desktop app has to read them. This
+//! module keeps [`PairingPayload`] as the *service-shaped* face of that codec:
+//! the same six fields the engine and its embedders have always used, encoding
+//! to `kind = "service"` and decoding both `meshly2.` and legacy `meshly1.`
+//! strings. Validation is delegated, so the loopback-bind rule and the
+//! service-name rule cannot drift from the server's.
+//!
 //! ## What a payload carries
 //!
 //! Everything a consumer needs to write a `[[consume]]` entry, and nothing
-//! else: the control-plane server, the group token, the service name, and the
-//! per-service shared secret. `bind` is a *suggestion* for the consumer's
+//! else: the control-plane server, the group credential, the service name, and
+//! the per-service shared secret. `bind` is a *suggestion* for the consumer's
 //! `local_bind` — the consumer may override it, but it must stay on loopback,
 //! and this module refuses to emit a payload that suggests otherwise.
 //!
@@ -28,25 +38,31 @@
 //! code would make every re-pairing necessary after an application restart.
 //! Consumers fetch those through the tunnel once it is up.
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use meshly_core_common::alpn::validate_service_name;
+use meshly_core_common::invite::{
+    self, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError, InvitePayload, ServiceInvite,
+};
 
 /// Prefix identifying this format, so a scan of an unrelated QR is rejected
 /// with a clear message instead of a confusing JSON error.
-pub const PAYLOAD_PREFIX: &str = "meshly1.";
+pub const PAYLOAD_PREFIX: &str = INVITE_PREFIX_V2;
 
 /// The only payload version this build understands.
-pub const PAYLOAD_VERSION: u32 = 1;
+pub const PAYLOAD_VERSION: u32 = INVITE_SCHEMA_VERSION;
 
 /// Upper bound on the encoded payload, in bytes.
 ///
 /// A QR code can physically hold ~2.9 KB, but a code that dense is unscannable
 /// on a screen. Refusing loudly at 1 KB is better than emitting a QR nobody
-/// can photograph.
-pub const MAX_PAYLOAD_BYTES: usize = 1024;
+/// can photograph. Shared with every other invite kind.
+pub const MAX_PAYLOAD_BYTES: usize = invite::MAX_PAYLOAD_BYTES;
+
+/// Whether a consumer bind address keeps the Host header on loopback.
+///
+/// Re-exported from the invite codec so the rule has one implementation, but
+/// kept on this path for callers that only import this module.
+pub use meshly_core_common::invite::is_loopback_bind;
 
 /// Error correction level for generated codes.
 ///
@@ -64,7 +80,10 @@ pub struct PairingPayload {
     /// Control-plane server NodeID (hex or unpadded base32; the engine accepts
     /// either).
     pub srv: String,
-    /// Group token shared by every client in the group.
+    /// Legacy group token shared by every client in the group.
+    ///
+    /// Still the shape a `meshly1.` code carries. New codes issued for a
+    /// `[[join]]` group use [`Self::group`] + [`Self::password`] instead.
     pub grp: String,
     /// Service name to consume.
     pub svc: String,
@@ -88,7 +107,7 @@ pub enum PairError {
     #[error("pairing payload is not valid base64url")]
     BadBase64,
     #[error("pairing payload is not valid JSON: {0}")]
-    BadJson(#[from] serde_json::Error),
+    BadJson(String),
     #[error("unsupported pairing payload version {0}; this build speaks {PAYLOAD_VERSION}")]
     BadVersion(u32),
     #[error("pairing payload has an empty `{0}`")]
@@ -101,6 +120,8 @@ pub enum PairError {
     BadBind(String),
     #[error("pairing payload is {len} bytes, over the {max}-byte scannable limit")]
     TooLarge { len: usize, max: usize },
+    #[error("pairing payload is invalid: {0}")]
+    Invalid(String),
     #[error("no QR code could be decoded from the image")]
     NoQr,
     #[cfg(feature = "pair-image")]
@@ -109,6 +130,27 @@ pub enum PairError {
     #[cfg(feature = "pair-image")]
     #[error(transparent)]
     Image(#[from] image::ImageError),
+}
+
+/// Map a shared-codec error onto this module's (older, narrower) error type.
+///
+/// The variants are kept because callers match on them; the mapping is total so
+/// a `group`-shaped problem surfacing here becomes [`PairError::Invalid`]
+/// rather than being silently dropped.
+fn from_invite_error(err: InviteError) -> PairError {
+    match err {
+        InviteError::Empty => PairError::Empty,
+        InviteError::WrongPrefix => PairError::WrongPrefix,
+        InviteError::BadBase64 => PairError::BadBase64,
+        InviteError::BadJson(msg) => PairError::BadJson(msg),
+        InviteError::UnsupportedVersion(v) => PairError::BadVersion(v),
+        InviteError::EmptyField(field) => PairError::EmptyField(field),
+        InviteError::BadService(name) => PairError::BadService(name),
+        InviteError::BadServer(id) => PairError::BadServer(id),
+        InviteError::BadBind(bind) => PairError::BadBind(bind),
+        InviteError::TooLarge { len, max } => PairError::TooLarge { len, max },
+        other => PairError::Invalid(other.to_string()),
+    }
 }
 
 impl PairingPayload {
@@ -137,65 +179,79 @@ impl PairingPayload {
         Ok(payload)
     }
 
+    /// The invite payload this pairing code stands for.
+    fn as_invite(&self) -> InvitePayload {
+        InvitePayload::Service(ServiceInvite {
+            v: self.v,
+            srv: self.srv.clone(),
+            url: None,
+            group: None,
+            password: None,
+            grp: Some(self.grp.clone()),
+            svc: self.svc.clone(),
+            sec: Some(self.sec.clone()),
+            bind: self.bind.clone(),
+            label: self.label.clone(),
+        })
+    }
+
     /// Re-check every field. Called on construction and again on decode.
+    ///
+    /// Delegates to the shared codec: the rules (canonical NodeID, loopback
+    /// bind, service-name syntax, the version gate) are the invite format's,
+    /// not this module's.
     pub fn validate(&self) -> Result<(), PairError> {
-        if self.v != PAYLOAD_VERSION {
-            return Err(PairError::BadVersion(self.v));
-        }
-        for (field, value) in [
-            ("srv", &self.srv),
-            ("grp", &self.grp),
-            ("svc", &self.svc),
-            ("sec", &self.sec),
-        ] {
-            if value.trim().is_empty() {
-                return Err(PairError::EmptyField(field));
-            }
-        }
-        validate_service_name(&self.svc).map_err(|_| PairError::BadService(self.svc.clone()))?;
-        if self.srv.len() < 32 || !self.srv.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(PairError::BadServer(self.srv.clone()));
-        }
-        if let Some(bind) = &self.bind
-            && !is_loopback_bind(bind)
-        {
-            return Err(PairError::BadBind(bind.clone()));
-        }
-        Ok(())
+        self.as_invite()
+            .validate()
+            .map_err(from_invite_error)
     }
 
     /// Serialise to the single-line string a QR code carries.
     pub fn encode(&self) -> Result<String, PairError> {
-        self.validate()?;
-        let json = serde_json::to_vec(self)?;
-        if json.len() > MAX_PAYLOAD_BYTES {
-            return Err(PairError::TooLarge {
-                len: json.len(),
-                max: MAX_PAYLOAD_BYTES,
-            });
-        }
-        Ok(format!("{PAYLOAD_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+        invite::encode(&self.as_invite()).map_err(from_invite_error)
     }
 
     /// Parse a scanned or pasted payload string.
     ///
-    /// Tolerates surrounding whitespace and the `meshly-pair:` scheme some
-    /// scanners prepend, because those are conveniences the camera adds rather
-    /// than anything the codec emitted.
+    /// Accepts both `meshly2.` and the legacy `meshly1.`, and tolerates
+    /// surrounding whitespace and the `meshly-pair:` scheme some scanners
+    /// prepend, because those are conveniences the camera adds rather than
+    /// anything the codec emitted.
     pub fn decode(text: &str) -> Result<Self, PairError> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(PairError::Empty);
+        match invite::decode_invite(text).map_err(from_invite_error)? {
+            InvitePayload::Service(service) => Self::from_service(service),
+            // A `server` or `group` code is a valid invite but not a pairing
+            // payload; the caller wants the inviter for those.
+            other => Err(PairError::Invalid(format!(
+                "invite code is a `{}` invite, not a service pairing code",
+                other.kind()
+            ))),
         }
-        let body = trimmed
-            .strip_prefix("meshly-pair:")
-            .unwrap_or(trimmed)
-            .strip_prefix(PAYLOAD_PREFIX)
-            .ok_or(PairError::WrongPrefix)?;
-        let json = URL_SAFE_NO_PAD.decode(body).map_err(|_| PairError::BadBase64)?;
-        let payload: Self = serde_json::from_slice(&json)?;
-        payload.validate()?;
-        Ok(payload)
+    }
+
+    /// Convert the shared service payload back to this module's shape.
+    fn from_service(service: ServiceInvite) -> Result<Self, PairError> {
+        // A `group` + `password` code describes a derived credential, which
+        // this legacy-shaped type cannot represent; only `grp` fits.
+        let Some(grp) = service.grp else {
+            return Err(PairError::Invalid(
+                "pairing code uses a `[[join]]` group credential; read it with the invite \
+                 importer instead of the pairing payload type"
+                    .into(),
+            ));
+        };
+        let Some(sec) = service.sec else {
+            return Err(PairError::EmptyField("sec"));
+        };
+        Ok(Self {
+            v: PAYLOAD_VERSION,
+            srv: service.srv,
+            grp,
+            svc: service.svc,
+            sec,
+            bind: service.bind,
+            label: service.label,
+        })
     }
 
     /// Render this payload as a standalone SVG document.
@@ -240,33 +296,6 @@ impl PairingPayload {
     }
 }
 
-/// Whether a consumer bind address keeps the Host header on loopback.
-///
-/// An application behind the tunnel (a browser, most obviously) sends `Host`
-/// naming the consumer's own loopback address, and loopback-only services
-/// generally refuse anything else. A payload that suggests `0.0.0.0` would
-/// push every consumer toward exactly that mistake, so it is refused here as
-/// well as in the consumer.
-pub fn is_loopback_bind(bind: &str) -> bool {
-    let Some((host, port)) = bind.rsplit_once(':') else {
-        return false;
-    };
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    match host {
-        "localhost" | "[::1]" => true,
-        _ => {
-            let octets: Vec<&str> = host.split('.').collect();
-            octets.len() == 4
-                && octets[0] == "127"
-                && octets
-                    .iter()
-                    .all(|o| !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()) && o.len() <= 3)
-        }
-    }
-}
-
 /// Decode a pairing payload from a pasted payload string.
 ///
 /// Free-function form of [`PairingPayload::decode`], so an embedder that only
@@ -297,9 +326,11 @@ pub fn decode_image(bytes: &[u8]) -> Result<PairingPayload, PairError> {
 mod tests {
     use super::*;
 
+    const SERVER: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+
     fn sample() -> PairingPayload {
         PairingPayload::new(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            SERVER,
             "group-token-value",
             "dsh",
             "per-service-secret",
@@ -328,7 +359,10 @@ mod tests {
     #[test]
     fn decode_tolerates_scanner_noise() {
         let text = sample().encode().unwrap();
-        assert_eq!(PairingPayload::decode(&format!("  {text}\n")).unwrap(), sample());
+        assert_eq!(
+            PairingPayload::decode(&format!("  {text}\n")).unwrap(),
+            sample()
+        );
         assert_eq!(
             PairingPayload::decode(&format!("meshly-pair:{text}")).unwrap(),
             sample()
@@ -350,14 +384,20 @@ mod tests {
 
     #[test]
     fn rejects_a_foreign_version() {
+        use base64::Engine as _;
         let text = sample().encode().unwrap();
         let body = text.strip_prefix(PAYLOAD_PREFIX).unwrap();
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(body)
+                .unwrap(),
+        )
+        .unwrap();
         json["v"] = serde_json::json!(99);
         let forged = format!(
             "{PAYLOAD_PREFIX}{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json).unwrap())
         );
         assert!(matches!(
             PairingPayload::decode(&forged),
@@ -366,40 +406,73 @@ mod tests {
     }
 
     #[test]
+    fn decodes_a_legacy_meshly1_code() {
+        use base64::Engine as _;
+        let json = serde_json::json!({
+            "v": 1,
+            "srv": SERVER,
+            "grp": "legacy-token",
+            "svc": "dsh",
+            "sec": "secret",
+            "bind": "127.0.0.1:19093",
+        });
+        let legacy = format!(
+            "meshly1.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json).unwrap())
+        );
+        let decoded = PairingPayload::decode(&legacy).expect("legacy code decodes");
+        assert_eq!(decoded.srv, SERVER);
+        assert_eq!(decoded.grp, "legacy-token");
+        assert_eq!(decoded.svc, "dsh");
+        assert_eq!(decoded.sec, "secret");
+        assert_eq!(decoded.v, PAYLOAD_VERSION);
+        // Re-encoding emits the current prefix, not the legacy one.
+        assert!(decoded.encode().unwrap().starts_with("meshly2."));
+    }
+
+    #[test]
+    fn a_group_invite_is_not_a_pairing_payload() {
+        let invite = meshly_core_common::invite::InvitePayload::Group(
+            meshly_core_common::invite::GroupInvite {
+                v: INVITE_SCHEMA_VERSION,
+                srv: SERVER.into(),
+                url: None,
+                addrs: Vec::new(),
+                relay: None,
+                group: "home".into(),
+                password: "group-password".into(),
+                label: None,
+            },
+        );
+        let text = invite::encode(&invite).unwrap();
+        assert!(matches!(
+            PairingPayload::decode(&text),
+            Err(PairError::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn rejects_an_invalid_service_name() {
-        assert!(PairingPayload::new(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "g",
-            "Not Valid",
-            "s",
-            None,
-            None
-        )
-        .is_err());
-        assert!(PairingPayload::new(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "g",
-            "control",
-            "s",
-            None,
-            None
-        )
-        .is_err());
+        assert!(
+            PairingPayload::new(SERVER, "g", "Not Valid", "s", None, None).is_err()
+        );
+        assert!(PairingPayload::new(SERVER, "g", "control", "s", None, None).is_err());
+    }
+
+    #[test]
+    fn rejects_an_invalid_server_node_id() {
+        assert!(matches!(
+            PairingPayload::new("not-a-node-id", "g", "dsh", "s", None, None),
+            Err(PairError::BadServer(_))
+        ));
     }
 
     #[test]
     fn rejects_a_non_loopback_bind() {
         for bind in ["0.0.0.0:19093", "192.168.1.5:19093", "example.com:443"] {
             assert!(
-                PairingPayload::new(
-                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                    "g",
-                    "dsh",
-                    "s",
-                    Some(bind.into()),
-                    None
-                )
-                .is_err(),
+                PairingPayload::new(SERVER, "g", "dsh", "s", Some(bind.into()), None).is_err(),
                 "refuses to suggest {bind}"
             );
         }
@@ -420,7 +493,7 @@ mod tests {
     #[test]
     fn rejects_an_oversized_payload() {
         let payload = PairingPayload::new(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            SERVER,
             "g".repeat(MAX_PAYLOAD_BYTES),
             "dsh",
             "s",
@@ -428,10 +501,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(
-            payload.encode(),
-            Err(PairError::TooLarge { .. })
-        ));
+        assert!(matches!(payload.encode(), Err(PairError::TooLarge { .. })));
     }
 
     #[cfg(feature = "pair-image")]

@@ -14,9 +14,21 @@
 # and %APPDATA% on Windows. Anything else needs an explicit `-c`.
 
 # --- control plane ----------------------------------------------------------
-# NodeID of the control-plane server (`meshly-core-server id` on its host).
-# Required by both providers and consumers; the mesh itself stays peer-to-peer.
-# server_node_id = "REPLACE_WITH_SERVER_NODE_ID"
+# Which control-plane server to use. Omit everything to connect to the official
+# control plane (the default: nothing else is needed to start).
+#
+# Self-hosted with a domain: the client fetches
+# https://<host>/.well-known/meshly-control.json and pins what it finds.
+#   [server]
+#   url = "https://mesh.mycorp.com"
+#
+# Self-hosted without a domain: identity only, no HTTP discovery at all.
+# `meshly-core-server id` on the server host prints the NodeID.
+#   [server]
+#   node_id = "<64-hex NodeID>"
+#
+# Legacy spelling of the same pin (kept for older configs; mutually exclusive
+# with [server].node_id).
 
 # --- group identity (pick ONE of the two forms) -----------------------------
 # Preferred: a name + password. The scope key and data key are derived from

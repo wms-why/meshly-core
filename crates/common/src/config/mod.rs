@@ -23,8 +23,9 @@ pub mod client;
 pub mod server;
 
 pub use client::{
-    ClientConfig, ConsumeConfig, ExposeConfig, JoinGroupConfig, ReconnectConfig, SshExposeConfig,
-    SshForwardConfig, StaticConfig,
+    ClientConfig, ConsumeConfig, ExposeConfig, JoinGroupConfig, ReconnectConfig,
+    ResolvedServerTarget, ServerTargetMode, ServerTargetConfig, SshExposeConfig, SshForwardConfig,
+    StaticConfig,
 };
 #[cfg(feature = "server-config")]
 pub use server::{

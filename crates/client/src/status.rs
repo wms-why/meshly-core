@@ -192,6 +192,36 @@ pub struct AuthStatus {
     pub warning: Option<String>,
 }
 
+/// How the running engine resolved its control plane.
+///
+/// Reported verbatim by `meshly-core-client status` (and by the Desktop app's
+/// Overview) so a human can tell "official, fetched live" from "self-hosted,
+/// identity pinned in the config" without reading logs. Every string is a
+/// stable enum name from `common::config` / `common::discovery`; the fields
+/// stay `String` rather than those enums so a status document written by a
+/// newer build still deserialises here.
+///
+/// Empty before startup, which is why `RuntimeSnapshot: Default` still works.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPlaneStatus {
+    /// `"official"` or `"self_hosted"`.
+    #[serde(default)]
+    pub mode: String,
+    /// `"live"`, `"cached"` or `"static"`.
+    #[serde(default)]
+    pub source: String,
+    /// `"pinned_by_config"`, `"verified_signature"`, `"tofu_first_use"`,
+    /// `"tofu_matched"` or `"tofu_mismatch"`.
+    #[serde(default)]
+    pub trust: String,
+    /// Normalised discovery URL, when the target had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The effective server NodeID (canonical 64 lowercase hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+}
+
 pub struct RuntimeStatus {
     /// Aggregate control state, preserved for embedders that only look at
     /// the top-level field. With several groups it reports `Registered` only
@@ -201,6 +231,8 @@ pub struct RuntimeStatus {
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
     publishers: RwLock<BTreeMap<String, PublisherStatus>>,
     auth: RwLock<AuthStatus>,
+    /// How the control plane was resolved; written once at startup.
+    control_plane: RwLock<ControlPlaneStatus>,
     /// Signalled (coalesced, one permit) after every actual state change.
     ///
     /// The embeddable engine awaits [`RuntimeStatus::changed`] to push a
@@ -224,6 +256,7 @@ impl RuntimeStatus {
             consumers: RwLock::new(consumers),
             publishers: RwLock::new(BTreeMap::new()),
             auth: RwLock::new(AuthStatus::default()),
+            control_plane: RwLock::new(ControlPlaneStatus::default()),
             changed: Notify::new(),
         })
     }
@@ -245,7 +278,23 @@ impl RuntimeStatus {
             consumers: self.consumers.read().await.clone(),
             publishers: self.publishers.read().await.clone(),
             auth: self.auth.read().await.clone(),
+            control_plane: self.control_plane.read().await.clone(),
         }
+    }
+
+    /// Record how the control plane was resolved.
+    ///
+    /// Called once, before the first control attempt, so a status document
+    /// always explains itself even if the server is unreachable.
+    pub async fn set_control_plane(&self, status: ControlPlaneStatus) {
+        {
+            let mut current = self.control_plane.write().await;
+            if *current == status {
+                return;
+            }
+            *current = status;
+        }
+        self.touch();
     }
 
     /// Replace the managed-auth sign-in status (never a raw token).
@@ -449,6 +498,10 @@ impl RuntimeStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
     pub control: ControlStatus,
+    /// How this process resolved its control plane (mode / source / trust).
+    /// Default (all empty) until the engine has resolved one.
+    #[serde(default)]
+    pub control_plane: ControlPlaneStatus,
     /// Per-group control state and discovered peers, keyed by local group
     /// name. Empty for a legacy config only after startup; every joined group
     /// is described before its first connection attempt.
@@ -565,7 +618,20 @@ fn status_document(
         "config_path": meta.config_path,
         "source": meta.source,
         "node_id": node_id,
-        "server_node_id": cfg.server_node_id,
+        // The *effective* server NodeID: what the engine actually resolved
+        // (discovery, pin, or official default), falling back to what this
+        // config declares when the snapshot predates the engine's resolution.
+        // Keeping the key means old JSON consumers still find it; it is no
+        // longer `null` for the official and `[server]` spellings.
+        "server_node_id": snapshot
+            .control_plane
+            .node_id
+            .clone()
+            .or_else(|| cfg.resolved_server_target().node_id),
+        // How the control plane was resolved: mode (official / self_hosted),
+        // source (live / cached / static) and the trust verdict. Additive; a
+        // config that names no server reports the official default.
+        "control_plane": snapshot.control_plane,
         // Group names only: passwords and derived keys never appear here.
         // Derived from `group_credentials()` so a legacy token config reports
         // its single `default` group instead of an empty list.
@@ -949,6 +1015,56 @@ pub(crate) async fn watch_state_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_document_reports_the_effective_server_node_id() {
+        let pinned = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+        let discovered = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+        let meta = StatusMeta {
+            config_path: "client.toml",
+            version: "test",
+            generated_at_ms: 0,
+            uptime_ms: 0,
+            source: "probe",
+        };
+        let body = "group_token = \"tok\"\n\n[[expose]]\nname = \"ssh\"\nlocal_addr = \"127.0.0.1:22\"\nshared_secret = \"a\"\n";
+
+        // A legacy config that pins the identity, with a snapshot written by a
+        // build that did not record a resolution yet: report the pin.
+        let legacy = ClientConfig::load_from_str(&format!("server_node_id = \"{pinned}\"\n{body}"))
+            .expect("legacy config");
+        let doc = status_document(
+            &legacy,
+            &"cd".repeat(32),
+            &RuntimeSnapshot::default(),
+            &meta,
+        );
+        assert_eq!(doc["server_node_id"], pinned);
+
+        // A resolved snapshot outranks the config: it is what the engine
+        // actually dialled (a discovered identity, or the official default).
+        let snapshot = RuntimeSnapshot {
+            control_plane: ControlPlaneStatus {
+                node_id: Some(discovered.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let doc = status_document(&legacy, &"cd".repeat(32), &snapshot, &meta);
+        assert_eq!(doc["server_node_id"], discovered);
+
+        // The zero-config official path has no pin, so the key stays null
+        // rather than inventing one: the identity lives in discovery.
+        let official = ClientConfig::load_from_str(body).expect("official config");
+        let doc = status_document(
+            &official,
+            &"cd".repeat(32),
+            &RuntimeSnapshot::default(),
+            &meta,
+        );
+        assert_eq!(doc["server_node_id"], serde_json::Value::Null);
+        assert_eq!(doc["control_plane"]["mode"], "");
+    }
 
     fn sample_state(pid: u32) -> ClientState {
         ClientState {

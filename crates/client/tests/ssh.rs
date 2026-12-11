@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointAddr};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
 use tempfile::tempdir;
@@ -128,7 +128,7 @@ fn ssh_forward_state(
             local_bind: "127.0.0.1:0".parse().unwrap(),
             shared_secret: TEST_SECRET.to_vec(),
         },
-        server_node_id: provider_id,
+        server_addr: EndpointAddr::new(provider_id),
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         // Pre-cached so the dial skips `subscribe()`; these tests are

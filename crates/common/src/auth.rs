@@ -29,8 +29,12 @@ use crate::policy::{Capability, CapabilitySet};
 pub const ENTITLEMENT_TYP: &str = "meshly-entitlement";
 /// Token format version.
 pub const ENTITLEMENT_VERSION: u32 = 1;
-/// Default issuer.
-pub const DEFAULT_ISSUER: &str = "https://meshly.link";
+/// Default issuer: the web origin entitlement tokens are minted at.
+///
+/// Points at [`crate::defaults::DEFAULT_WEB_URL`] so the domain lives in one
+/// place. `server.toml` may still override it per install (`[auth].issuer`),
+/// which is what keeps tokens minted under an older domain verifying.
+pub const DEFAULT_ISSUER: &str = crate::defaults::DEFAULT_WEB_URL;
 /// Default accepted clock skew.
 pub const DEFAULT_CLOCK_SKEW_SECS: i64 = 300;
 
@@ -270,11 +274,14 @@ mod tests {
 
     #[test]
     fn pinned_p5_vector_verifies_with_relay_and_publish() {
+        // The vector's `iss` predates the current default domain, so it is
+        // passed explicitly: a pinned cross-repo token must keep verifying
+        // whatever `DEFAULT_ISSUER` becomes.
         let verified = verify_entitlement_token(
             &key(),
             TOKEN,
             &node(),
-            Some(DEFAULT_ISSUER),
+            Some("https://meshly.link"),
             1_700_000_100,
             0,
         )

@@ -125,7 +125,7 @@ pub struct AuthConfig {
     /// `mode = "required"`; validated whenever present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
-    /// Accepted issuer; defaults to `https://meshly.link`.
+    /// Accepted issuer; defaults to [`crate::defaults::DEFAULT_WEB_URL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     /// Clock skew for `iat`/`exp`, in seconds (default 300).

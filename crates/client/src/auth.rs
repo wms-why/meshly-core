@@ -21,8 +21,13 @@ use meshly_core_common::auth::{EntitlementClaims, decode_unverified_claims};
 
 /// Override token env var. `main` checks it before falling back to the file.
 pub const AUTH_TOKEN_ENV: &str = "MESHLY_AUTH_TOKEN";
-/// Default web control plane.
-pub const DEFAULT_WEB_URL: &str = "https://meshly.link";
+/// Default web control plane: the domain lives in [`meshly_core_common::defaults`]
+/// so `meshly-web` and every client move together.
+///
+/// `login --web-url` uses [`meshly_core_common::defaults::default_web_url`], which
+/// additionally honours `MESHLY_DEFAULT_WEB_URL`; this constant is the built-in
+/// value and stays available for callers that need a compile-time string.
+pub use meshly_core_common::defaults::DEFAULT_WEB_URL;
 
 /// Where a control loop should get its token from.
 #[derive(Clone)]
