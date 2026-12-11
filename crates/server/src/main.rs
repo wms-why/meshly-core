@@ -18,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 
 use meshly_core_server::cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
+use meshly_core_common::config::{EXIT_CONFIG_NOT_READY, ServerConfig};
 use meshly_core_common::license::{LicenseState, ServerMode};
 use meshly_core_common::policy::Capability;
 
@@ -33,6 +34,9 @@ async fn main() -> ExitCode {
 }
 
 async fn real_main() -> Result<ExitCode> {
+    // Uptime in the status document counts from here, so a live snapshot and
+    // the process it describes agree on one start.
+    status::note_process_start();
     let cli = Cli::parse();
 
     // `--version` with no value: print the version, as before. Keeping this
@@ -84,6 +88,22 @@ async fn real_main() -> Result<ExitCode> {
     if let Some(Command::Ctl(args)) = &cli.command {
         return run_ctl(args, &cli.config).await;
     }
+    // `status` is the third pure-JSON surface, for the same reason: live mode
+    // needs no config, and no tracing subscriber may interleave with the
+    // document.
+    if let Some(Command::Status(args)) = &cli.command {
+        return run_status(args, &cli.config).await;
+    }
+
+    // The old top-level flag keeps working for one release. It is the offline
+    // document only; anything that needs a running server is `status`.
+    if cli.status {
+        eprintln!(
+            "meshly-core-server: --status is deprecated; \
+             use `meshly-core-server status --offline`"
+        );
+        return run_status_offline(&cli.config, false);
+    }
 
     // Load config first so we can configure logging + identity in one place.
     let cfg = meshly_core_common::config::ServerConfig::load(&cli.config)
@@ -102,80 +122,10 @@ async fn real_main() -> Result<ExitCode> {
     // Kept separately: `secret_key` moves into the endpoint builder below.
     let server_endpoint_id = secret_key.public();
 
-    // Server state.
-    // Parse [[relay.rate_override]] rows into (EndpointId, u64) so the
-    // registry can serve them with O(1) lookup at tunnel-open time.
-    // Anything that failed to parse at validate_server should already
-    // have been rejected; we silently skip rows that didn't survive
-    // serde round-trip for any reason, to avoid crashing startup.
-    let rate_overrides: Vec<(iroh::EndpointId, u64)> = cfg
-        .relay
-        .as_ref()
-        .map(|r| {
-            r.rate_overrides
-                .iter()
-                .filter_map(|o| {
-                    meshly_core_common::parse_endpoint_id(&o.node_id)
-                        .map(|id| (id, o.bytes_per_sec))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Server state. `groups_policy` is kept for the ad-hoc log line below.
     let groups_policy = cfg.groups_policy.clone().unwrap_or_default();
-    let state = registry::ServerState::new(&cfg.groups, &groups_policy, &rate_overrides);
-
-    // Local policy: `[policy]` when present, Free standalone otherwise.
-    let policy_doc = match cfg.policy.as_ref() {
-        Some(local) => local.to_policy().context("resolve [policy]")?,
-        None => meshly_core_common::policy::Policy::default_free(),
-    };
-    info!(
-        rev = policy_doc.rev,
-        capabilities = ?policy_doc.capabilities.short_names(),
-        publish_admission = ?policy_doc.publish_admission,
-        "policy loaded"
-    );
-    // Offline licence: loaded before the policy engine so the very first decision
-    // already sees the effective (base ⊓ licence) policy. A missing, expired
-    // or invalid licence is never fatal: the server runs Free standalone.
-    let (license_state, license_path) =
-        license::load_at_startup(cfg.license.as_ref(), secret_key.public());
-    info!(
-        path = %license_path.display(),
-        state = license_state.state_name(),
-        "license loaded"
-    );
-    let explicit_caps = cfg
-        .policy
-        .as_ref()
-        .is_some_and(|p| p.capabilities.is_some());
-    let policy =
-        policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
-    policy.set_publish_allowlist(cfg.publish.clone());
-
-    // Managed auth: resolve `[auth]` once. `mode = "off"` (the default) keeps
-    // the unauthenticated behaviour, but a configured key still lets Gate 1
-    // report `authenticated` for an optional token.
-    if let Some(auth) = &cfg.auth {
-        let verifying_key = match auth.public_key.as_ref() {
-            Some(hex) => Some(
-                meshly_core_common::admin::parse_verifying_key_hex(hex)
-                    .context("[auth].public_key")?,
-            ),
-            None => None,
-        };
-        policy.set_auth_config(policy::ServerAuthConfig {
-            mode: auth.mode,
-            verifying_key,
-            issuer: auth.issuer().to_string(),
-            clock_skew_secs: auth.clock_skew(),
-        });
-        info!(
-            mode = ?auth.mode,
-            issuer = %auth.issuer(),
-            "entitlement auth policy resolved"
-        );
-    }
+    let state = resolve_state(&cfg);
+    let policy = resolve_policy(&cfg, server_endpoint_id)?;
 
     // Remote bundle: restore the last applied one before anything can connect.
     // No TTL
@@ -251,7 +201,7 @@ async fn real_main() -> Result<ExitCode> {
         info!(
             relay_enabled = true,
             default_reply_bps = default_bps,
-            relay_overrides = rate_overrides.len(),
+            relay_overrides = state.relay_rate_overrides_snapshot().len(),
             "relay: rate limiting ENABLED"
         );
         Some(meshly_core_common::tunnel::new_handle(default_bps))
@@ -259,15 +209,6 @@ async fn real_main() -> Result<ExitCode> {
         info!("relay: rate limiting DISABLED at master switch");
         None
     };
-
-    if cli.status {
-        let out = status::build(&state, &node_id, cfg.http.as_ref(), &policy, &audit);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
 
     // Bind endpoint.
     let endpoint = Endpoint::builder(presets::N0)
@@ -411,28 +352,225 @@ async fn real_main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Registry state from the resolved config.
+///
+/// `[[relay.rate_override]]` rows are parsed into `(EndpointId, u64)` so the
+/// registry can serve them with O(1) lookup at tunnel-open time. Anything that
+/// failed to parse at `validate_server` should already have been rejected;
+/// rows that did not survive the serde round-trip for any reason are skipped
+/// rather than crashing startup.
+///
+/// Shared by startup and `status --offline`, so the offline document describes
+/// the same state the server would have built.
+fn resolve_state(cfg: &ServerConfig) -> Arc<registry::ServerState> {
+    let rate_overrides: Vec<(iroh::EndpointId, u64)> = cfg
+        .relay
+        .as_ref()
+        .map(|r| {
+            r.rate_overrides
+                .iter()
+                .filter_map(|o| {
+                    meshly_core_common::parse_endpoint_id(&o.node_id)
+                        .map(|id| (id, o.bytes_per_sec))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let groups_policy = cfg.groups_policy.clone().unwrap_or_default();
+    registry::ServerState::new(&cfg.groups, &groups_policy, &rate_overrides)
+}
+
+/// The effective policy engine: local `[policy]` (Free standalone otherwise),
+/// the offline licence, `[auth]`, and the publish allowlist.
+///
+/// Shared by startup and `status --offline`, so the two can never disagree
+/// about which capabilities the config grants.
+fn resolve_policy(
+    cfg: &ServerConfig,
+    node_id: iroh::EndpointId,
+) -> Result<Arc<policy::PolicyEngine>> {
+    // Local policy: `[policy]` when present, Free standalone otherwise.
+    let policy_doc = match cfg.policy.as_ref() {
+        Some(local) => local.to_policy().context("resolve [policy]")?,
+        None => meshly_core_common::policy::Policy::default_free(),
+    };
+    info!(
+        rev = policy_doc.rev,
+        capabilities = ?policy_doc.capabilities.short_names(),
+        publish_admission = ?policy_doc.publish_admission,
+        "policy loaded"
+    );
+    // Offline licence: loaded before the policy engine so the very first decision
+    // already sees the effective (base ⊓ licence) policy. A missing, expired
+    // or invalid licence is never fatal: the server runs Free standalone.
+    let (license_state, license_path) = license::load_at_startup(cfg.license.as_ref(), node_id);
+    info!(
+        path = %license_path.display(),
+        state = license_state.state_name(),
+        "license loaded"
+    );
+    let explicit_caps = cfg
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.capabilities.is_some());
+    let policy =
+        policy::PolicyEngine::new_with_explicit_caps(policy_doc, license_state, explicit_caps);
+    policy.set_publish_allowlist(cfg.publish.clone());
+
+    // Managed auth: resolve `[auth]` once. `mode = "off"` (the default) keeps
+    // the unauthenticated behaviour, but a configured key still lets Gate 1
+    // report `authenticated` for an optional token.
+    if let Some(auth) = &cfg.auth {
+        let verifying_key = match auth.public_key.as_ref() {
+            Some(hex) => Some(
+                meshly_core_common::admin::parse_verifying_key_hex(hex)
+                    .context("[auth].public_key")?,
+            ),
+            None => None,
+        };
+        policy.set_auth_config(policy::ServerAuthConfig {
+            mode: auth.mode,
+            verifying_key,
+            issuer: auth.issuer().to_string(),
+            clock_skew_secs: auth.clock_skew(),
+        });
+        info!(
+            mode = ?auth.mode,
+            issuer = %auth.issuer(),
+            "entitlement auth policy resolved"
+        );
+    }
+    Ok(policy)
+}
+
+/// `status`: live over the admin plane by default, `--offline` for the
+/// resolved-config document (which is all the old `--status` ever printed).
+async fn run_status(args: &cli::StatusArgs, config_path: &Path) -> Result<ExitCode> {
+    if args.offline {
+        return run_status_offline(config_path, args.compact);
+    }
+    run_status_live(args, config_path).await
+}
+
+/// `status` live: `GET /admin/v1/snapshot` over the resolved admin target.
+///
+/// Exit codes: 0 when the server answered 2xx, 1 when it answered with an error
+/// document (a remote `403 not_licensed` is a degraded answer, not an
+/// unreachable one), 3 when the control plane could not be reached at all, 64
+/// when the remote target was named without its signing flags.
+async fn run_status_live(args: &cli::StatusArgs, config_path: &Path) -> Result<ExitCode> {
+    // The remote binding only accepts signed requests, so a `--url` read
+    // without them would come back 401 and read as a sick server. Refuse it
+    // before connecting: this is a usage error, not a degraded answer. The
+    // local socket is unauthenticated by design and never reaches this check.
+    if args.url.is_some() && (args.signing_key.is_none() || args.server_id.is_none()) {
+        eprintln!(
+            "meshly-core-server: `status --url` needs --signing-key and --server-id: \
+             the remote admin binding only accepts signed requests"
+        );
+        return Ok(ExitCode::from(64));
+    }
+
+    let target = resolve_target(
+        args.socket.clone(),
+        args.url.clone(),
+        args.signing_key.clone(),
+        args.server_id.clone(),
+        args.ca_cert.clone(),
+        config_path,
+    )?;
+    let response = match ctl::request(&target, "GET", "/admin/v1/snapshot", None).await {
+        Ok(response) => response,
+        Err(e) => {
+            // No silent fallback: an unreachable admin plane is exit 3 and the
+            // operator picks between fixing the target and reading the config.
+            eprintln!("meshly-core-server: admin control plane unreachable: {e:#}");
+            eprintln!(
+                "hint: `meshly-core-server status --offline` prints the resolved \
+                 config without a running server"
+            );
+            return Ok(ExitCode::from(3));
+        }
+    };
+    print_body(&response.body, args.compact);
+    Ok(if response.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// `status --offline`: the resolved-config document, built the way startup
+/// builds its state and policy, with `pid: null` and `source: "offline"`.
+///
+/// Exit codes: 78 when there is no usable config yet (the code the client uses
+/// for that state), 1 when the licence makes the server unhealthy, else 0.
+fn run_status_offline(config_path: &Path, compact: bool) -> Result<ExitCode> {
+    let cfg = match ServerConfig::load(config_path) {
+        Ok(cfg) => cfg,
+        Err(e) if e.is_not_ready() => {
+            eprintln!(
+                "meshly-core-server: no usable config at {} ({e}); \
+                 `status --offline` needs a server.toml",
+                config_path.display()
+            );
+            return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
+        }
+        Err(e) => {
+            let err = anyhow::Error::new(e)
+                .context(format!("load config {}", config_path.display()));
+            return Err(err);
+        }
+    };
+
+    let (secret_key, node_id) = registry::load_identity(cfg.common.identity_path.as_deref())?;
+    let state = resolve_state(&cfg);
+    let policy = resolve_policy(&cfg, secret_key.public())?;
+
+    // A managed server persists the last applied bundle, and the old `--status`
+    // reflected it; `--offline` must show the same policy. A config whose
+    // `[admin]` cannot resolve simply has no bundle to restore.
+    let admin_cfg = cfg.admin.clone().unwrap_or_default();
+    if let Ok(listeners) = admin::AdminListeners::resolve(&admin_cfg)
+        && let Ok(Some(bundle)) = store::PolicyStore::new(&listeners.state_dir).load()
+    {
+        store::apply_bundle(&state, &policy, &bundle)
+            .map_err(anyhow::Error::msg)
+            .context("apply persisted policy bundle")?;
+    }
+
+    let audit = audit::AuditLog::new();
+    let healthy = status::healthy(&policy);
+    let document = status::build(
+        &state,
+        &node_id,
+        cfg.http.as_ref(),
+        &policy,
+        &audit,
+        &status::RuntimeInfo::offline(),
+    );
+    print_json_with(&document, compact);
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 /// Load `server.toml` for a licence command, but never require it.
 ///
 /// A default-named `server.toml` that does not exist is simply "no config":
 /// `license status --path ...` must work in a bare directory. An explicitly
 /// passed `-c` path is always loaded and its errors are fatal.
 async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
-    let cfg = optional_config(config_path)?;
-    let admin = cfg.as_ref().and_then(|c| c.admin.clone());
-    let socket = args
-        .socket
-        .clone()
-        .or_else(|| admin.as_ref().and_then(|a| a.local_socket()))
-        // No config at all: the default local socket still exists when the
-        // server runs with default admin settings.
-        .or_else(|| meshly_core_common::config::AdminConfig::default().local_socket());
-    let target = ctl::CtlTarget {
-        socket,
-        url: args.url.clone(),
-        signing_key: args.signing_key.clone(),
-        server_id: args.server_id.clone(),
-        ca_cert: args.ca_cert.clone(),
-    };
+    let target = resolve_target(
+        args.socket.clone(),
+        args.url.clone(),
+        args.signing_key.clone(),
+        args.server_id.clone(),
+        args.ca_cert.clone(),
+        config_path,
+    )?;
 
     let (method, path, body): (&str, String, Option<Vec<u8>>) = match &args.action {
         CtlAction::Snapshot => ("GET", "/admin/v1/snapshot".into(), None),
@@ -551,6 +689,33 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
     })
 }
 
+/// Resolve the admin target flags against the config.
+///
+/// Explicit `--socket` wins, then `[admin].local_socket`, then the default
+/// socket (which exists whenever the server runs with default admin settings).
+/// One implementation, so `ctl` and `status` always reach the same binding.
+fn resolve_target(
+    socket: Option<PathBuf>,
+    url: Option<String>,
+    signing_key: Option<String>,
+    server_id: Option<String>,
+    ca_cert: Option<PathBuf>,
+    config_path: &Path,
+) -> Result<ctl::CtlTarget> {
+    let cfg = optional_config(config_path)?;
+    let admin = cfg.as_ref().and_then(|c| c.admin.clone());
+    let socket = socket
+        .or_else(|| admin.as_ref().and_then(|a| a.local_socket()))
+        .or_else(|| meshly_core_common::config::AdminConfig::default().local_socket());
+    Ok(ctl::CtlTarget {
+        socket,
+        url,
+        signing_key,
+        server_id,
+        ca_cert,
+    })
+}
+
 fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::ServerConfig>> {
     let is_default = path == Path::new("server.toml");
     if is_default && !path.exists() {
@@ -618,11 +783,35 @@ fn run_license_command(action: &LicenseAction, config_path: &Path) -> Result<Exi
     }
 }
 
+/// Print one admin response body.
+///
+/// `ctl` and `status` without `--compact` pass the body through verbatim, so
+/// `| jq` sees exactly what the server sent. `--compact` re-emits JSON as one
+/// line and falls back to the verbatim body when it is not JSON (an error
+/// page, a proxy response).
+fn print_body(body: &str, compact: bool) {
+    if !compact {
+        println!("{body}");
+        return;
+    }
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => print_json_with(&value, true),
+        Err(_) => println!("{body}"),
+    }
+}
+
 /// Print one JSON document to stdout; stdout carries nothing else on these
 /// paths (no tracing subscriber is installed).
 fn print_json(value: &serde_json::Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
-    );
+    print_json_with(value, false);
+}
+
+/// As [`print_json`], one line when `compact` is set.
+fn print_json_with(value: &serde_json::Value, compact: bool) {
+    let text = if compact {
+        serde_json::to_string(value)
+    } else {
+        serde_json::to_string_pretty(value)
+    };
+    println!("{}", text.unwrap_or_else(|_| "{}".into()));
 }

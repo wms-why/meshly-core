@@ -2,11 +2,15 @@
 //!
 //! In its own module so integration tests can exercise parsing with
 //! `Cli::try_parse_from` through the library, without running the server.
+//!
+//! `ctl`'s target flags and actions live in [`crate::ctl_args`] and are
+//! re-exported here, so this file stays a flat list of top-level verbs.
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use meshly_core_common::admin::RevocationKind;
+use clap::{Args, Parser, Subcommand};
+
+pub use crate::ctl_args::{CtlAction, CtlArgs, GroupAction, PolicyAction, RevokeKindArg};
 
 /// The automatic `--version` flag is disabled because `--version <TAG>` is also
 /// how `--update` selects a release; the manual flag below does both jobs.
@@ -24,8 +28,8 @@ pub struct Cli {
     #[arg(short, long, default_value = "server.toml", global = true)]
     pub config: PathBuf,
 
-    /// Print server status as JSON and exit.
-    #[arg(long)]
+    /// Deprecated alias for `status --offline`; hidden from help.
+    #[arg(long, hide = true)]
     pub status: bool,
 
     /// Print one JSON object describing the available update, then exit.
@@ -82,6 +86,53 @@ pub enum Command {
 
     /// Talk to a running server's admin control plane.
     Ctl(CtlArgs),
+
+    /// Print server status as JSON: live over the admin plane by default.
+    ///
+    /// `--offline` prints the resolved config instead (what `--status` always
+    /// did). Live reads `GET /admin/v1/snapshot` over `[admin].local_socket`,
+    /// which needs no signature; `--url` targets a remote binding and then
+    /// needs `--signing-key` + `--server-id`.
+    Status(StatusArgs),
+}
+
+/// Global target flags for `status`.
+///
+/// The same five flags `ctl` takes; not flattened from [`CtlArgs`] because that
+/// type carries `ctl`'s action subcommand. Resolution is shared in `main`, so
+/// both verbs reach the same binding.
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    /// Print the resolved config (the old `--status`) instead of asking a
+    /// running server.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// One line of JSON instead of the pretty-printed document.
+    #[arg(long)]
+    pub compact: bool,
+
+    /// Local admin Unix socket (default: `[admin].local_socket`).
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+
+    /// Base URL, e.g. `http://127.0.0.1:9444` or the managed HTTPS binding.
+    #[arg(long)]
+    pub url: Option<String>,
+
+    /// Ed25519 signing key (64 hex chars, or a file containing it); needed
+    /// only for the remote `--url` binding.
+    #[arg(long)]
+    pub signing_key: Option<String>,
+
+    /// Server NodeID (64 hex) the signature is bound to; paired with
+    /// `--signing-key`.
+    #[arg(long)]
+    pub server_id: Option<String>,
+
+    /// PEM CA certificate for an HTTPS `--url`.
+    #[arg(long)]
+    pub ca_cert: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -111,139 +162,4 @@ pub enum LicenseAction {
         #[arg(long, alias = "license-path")]
         path: Option<PathBuf>,
     },
-}
-
-/// Global target/signing flags for `ctl`.
-#[derive(Args, Debug)]
-pub struct CtlArgs {
-    /// Local admin Unix socket (default: `[admin].local_socket`).
-    #[arg(long, global = true)]
-    pub socket: Option<PathBuf>,
-
-    /// Base URL, e.g. `http://127.0.0.1:9444` or the managed HTTPS binding.
-    #[arg(long, global = true)]
-    pub url: Option<String>,
-
-    /// Ed25519 signing key (64 hex chars, or a file containing it).
-    #[arg(long, global = true)]
-    pub signing_key: Option<String>,
-
-    /// Server NodeID (64 hex) the signature is bound to.
-    #[arg(long, global = true)]
-    pub server_id: Option<String>,
-
-    /// PEM CA certificate for an HTTPS `--url`.
-    #[arg(long, global = true)]
-    pub ca_cert: Option<PathBuf>,
-
-    #[command(subcommand)]
-    pub action: CtlAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum CtlAction {
-    /// Print the server snapshot (the `--status` document plus rev/mode).
-    Snapshot,
-
-    /// Print audit events with `seq > since`.
-    Audit {
-        #[arg(long)]
-        since: Option<u64>,
-    },
-
-    /// Policy bundle operations.
-    Policy {
-        #[command(subcommand)]
-        action: PolicyAction,
-    },
-
-    /// Managed group operations.
-    Group {
-        #[command(subcommand)]
-        action: GroupAction,
-    },
-
-    /// Close a node's control session(s).
-    Kick {
-        node_id: String,
-        #[arg(long)]
-        scope_key: Option<String>,
-    },
-
-    /// Withdraw a public uuid.
-    Unpublish { uuid: String },
-
-    /// Revoke the old scope and create the new one.
-    RotateGroup {
-        #[arg(long)]
-        old_scope_key: String,
-        #[arg(long)]
-        new_scope_key: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-
-    /// Set a relay stream and/or per-consumer reply rate.
-    SetRelayRate {
-        #[arg(long)]
-        stream_id: Option<u64>,
-        #[arg(long)]
-        node_id: Option<String>,
-        #[arg(long)]
-        bytes_per_sec: u64,
-    },
-
-    /// Record a scope/token/node revocation.
-    Revoke {
-        #[arg(long, value_enum)]
-        kind: RevokeKindArg,
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PolicyAction {
-    /// Apply a `policy.json` bundle (monotonic `rev` enforced by the server).
-    Apply { file: PathBuf },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum GroupAction {
-    /// Create or update a managed group.
-    Add {
-        #[arg(long)]
-        scope_key: String,
-        #[arg(long)]
-        name: String,
-    },
-    /// Delete a managed group (and optionally revoke its scope).
-    Delete {
-        scope_key: String,
-        #[arg(long)]
-        revoke: bool,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum RevokeKindArg {
-    Scope,
-    Token,
-    Node,
-}
-
-impl RevokeKindArg {
-    pub fn to_wire(self) -> RevocationKind {
-        match self {
-            RevokeKindArg::Scope => RevocationKind::Scope,
-            RevokeKindArg::Token => RevocationKind::Token,
-            RevokeKindArg::Node => RevocationKind::Node,
-        }
-    }
 }

@@ -10,6 +10,7 @@ pub mod audit;
 pub mod cli;
 pub mod control;
 pub mod ctl;
+pub mod ctl_args;
 pub mod http;
 pub mod license;
 pub mod policy;
