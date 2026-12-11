@@ -57,7 +57,7 @@ pub use identity::{
 pub use invite::{
     GroupInvite, INVITE_PREFIX_V1, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError, InviteKind,
     InvitePayload, MAX_PAYLOAD_BYTES, ServerInvite, ServiceInvite, decode_invite,
-    encode as encode_invite, is_loopback_bind,
+    encode as encode_invite, is_loopback_bind, looks_like_invite,
 };
 pub use handshake::{
     HandshakeError, ServeContext, ServerHandshake, any_secret_matches, client_hmac_handshake,

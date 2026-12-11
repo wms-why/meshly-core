@@ -52,6 +52,14 @@ pub enum Command {
     Auth(AuthArgs),
     /// Config file helper: write or locate this host's `client.toml`.
     Config(ConfigArgs),
+    /// Apply an invite code (`meshly2.` / `meshly1.`) to `client.toml`.
+    ///
+    /// The code may be inline, a text file, a QR image, or `-` for stdin. One
+    /// code can carry the server, the group and the service, so this is the
+    /// single command a self-hosted operator hands to a user.
+    Import(ImportArgs),
+    /// Point this client at a control plane, or accept a changed identity.
+    Server(ServerArgs),
     /// Update this binary from the published `meshly-core` release.
     ///
     /// Replaces the running executable in place and keeps the previous one as
@@ -259,6 +267,135 @@ pub enum ConfigAction {
     Init(ConfigInitArgs),
     /// Print the config file `run` would use.
     Path,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ImportArgs {
+    /// The invite code, a file holding one (text or QR image), or `-` for stdin.
+    pub source: String,
+
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Show what would change and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Do not ask before replacing an existing group or service credential.
+    /// Required when stdin is not a terminal.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// Replace a *different* self-hosted control plane instead of refusing.
+    ///
+    /// An invite that names a different server than the config is refused by
+    /// default: silently repointing a client would abandon the services it
+    /// already consumes.
+    #[arg(long)]
+    pub switch_server: bool,
+
+    /// `local_bind` for an imported service. Loopback only.
+    ///
+    /// Overrides whatever the code suggests; defaults to the code's value, then
+    /// `127.0.0.1:0` (kernel-assigned port).
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServerArgs {
+    #[command(subcommand)]
+    pub action: ServerAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServerAction {
+    /// Set the control plane to a URL and/or a NodeID.
+    ///
+    /// A URL resolves its identity through discovery (or `--pin`); a NodeID
+    /// skips discovery HTTP entirely. Replaces the whole `[server]` block, so
+    /// pass the hints again to keep them.
+    Set(ServerSetArgs),
+    /// Drop `[server]` and the legacy `server_node_id`: back to the official
+    /// control plane.
+    Reset(ServerResetArgs),
+    /// Report the control plane this client would use, and why.
+    Status(ServerStatusArgs),
+    /// Accept a changed discovery fingerprint.
+    ///
+    /// Shows the pinned and the offered NodeID, then updates
+    /// `server-cache.json`. The engine is fail-closed on a changed identity, so
+    /// this is the only way past it; a `[server].node_id` pin still outranks it.
+    Trust(ServerTrustArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServerSetArgs {
+    /// An `https://` URL, or a NodeID (64 hex or 52-char base32).
+    pub target: String,
+
+    /// Hard-pin the identity, instead of trusting discovery.
+    #[arg(long, value_name = "NODE_ID")]
+    pub pin: Option<String>,
+
+    /// Region preference, for a document offering several servers.
+    #[arg(long)]
+    pub region: Option<String>,
+
+    /// Direct `ip:port` dial hint. Repeatable; replaces the previous list.
+    #[arg(long, value_name = "IP:PORT")]
+    pub addr: Vec<std::net::SocketAddr>,
+
+    /// Custom iroh relay URL.
+    #[arg(long, value_name = "URL")]
+    pub relay: Option<String>,
+
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServerResetArgs {
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServerStatusArgs {
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Where `server-cache.json` lives; defaults to `<config_dir>/meshly/`.
+    #[arg(long, value_name = "PATH")]
+    pub cache: Option<PathBuf>,
+
+    /// Print the machine-readable JSON document instead of the human block.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServerTrustArgs {
+    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
+    /// then `<config_dir>/meshly/client.toml`.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+
+    /// Where `server-cache.json` lives; defaults to `<config_dir>/meshly/`.
+    #[arg(long, value_name = "PATH")]
+    pub cache: Option<PathBuf>,
+
+    /// Do not ask before replacing the pinned fingerprint.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[derive(clap::Args, Debug)]

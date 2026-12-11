@@ -321,7 +321,7 @@ impl Default for ReconnectConfig {
 /// `deny_unknown_fields` matters here: a typo such as `noed_id` would otherwise
 /// silently fall back to official discovery, which is exactly the kind of
 /// quiet downgrade this schema exists to prevent.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerTargetConfig {
     /// Control-plane Discovery URL (e.g. `"https://mesh.mycorp.com"`).
@@ -897,9 +897,15 @@ impl ClientConfig {
     ///
     /// A client config may name *no* server at all — that is the zero-config
     /// official path. What it may not do is contradict itself (two node ids),
-    /// carry an unusable URL, or set `region` / `addrs` / `relay_url` without
-    /// saying which server they apply to.
-    fn validate_server_target(&self) -> Result<(), ConfigError> {
+    /// carry an unusable URL, or set `addrs` / `relay_url` without saying which
+    /// server they apply to.
+    ///
+    /// Public because a tool that *writes* a config (an import of a
+    /// `kind = "server"` invite into a fresh file, `meshly server set`) has no
+    /// group to validate yet, and [`ClientConfig::validate`] would refuse the
+    /// half-written file. Such a tool checks this instead, so what it saves is
+    /// the same thing `run` will later accept.
+    pub fn validate_server_target(&self) -> Result<(), ConfigError> {
         let v = |s: String| ConfigError::Validate(s);
 
         if let Some(node_id) = &self.server_node_id {

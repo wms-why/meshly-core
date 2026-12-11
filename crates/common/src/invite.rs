@@ -455,6 +455,18 @@ impl From<serde_json::Error> for InviteError {
     }
 }
 
+/// Whether `text` looks like an invite code at all.
+///
+/// For a caller that has to decide "is this a code or a file path" before
+/// decoding: a CLI argument can be either, and a scanner may have prefixed the
+/// string with its own scheme.
+pub fn looks_like_invite(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(INVITE_PREFIX_V2)
+        || text.starts_with(INVITE_PREFIX_V1)
+        || text.starts_with(SCANNER_SCHEME)
+}
+
 /// Encode a payload as the single-line string a QR code carries.
 pub fn encode(payload: &InvitePayload) -> Result<String, InviteError> {
     payload.validate()?;
@@ -642,6 +654,16 @@ mod tests {
             bind: Some("127.0.0.1:19093".into()),
             label: Some("macbook dsh".into()),
         })
+    }
+
+    #[test]
+    fn code_detection_covers_both_prefixes_and_scanner_noise() {
+        assert!(looks_like_invite("meshly2.abc"));
+        assert!(looks_like_invite("  meshly1.abc\n"));
+        assert!(looks_like_invite("meshly-pair:meshly2.abc"));
+        assert!(!looks_like_invite("meshly3.abc"));
+        assert!(!looks_like_invite("/tmp/invite.txt"));
+        assert!(!looks_like_invite(""));
     }
 
     #[test]
