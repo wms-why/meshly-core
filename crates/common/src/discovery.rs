@@ -553,7 +553,12 @@ fn validate_region(region: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_server_id(id: &str) -> Result<(), DiscoveryError> {
+/// Validate a `servers[].id` / `[http].server_id` tag.
+///
+/// Public because `server.toml` has to reject the same shapes the document
+/// schema does: one rule, two call sites, instead of a second regex that
+/// drifts.
+pub fn validate_server_id(id: &str) -> Result<(), DiscoveryError> {
     let ok = !id.is_empty()
         && id.len() <= 32
         && id
@@ -564,6 +569,53 @@ fn validate_server_id(id: &str) -> Result<(), DiscoveryError> {
     } else {
         Err(DiscoveryError::InvalidServerId(id.to_string()))
     }
+}
+
+/// Public form of [`validate_region`], for `server.toml` validation.
+///
+/// The internal helper returns a `&'static str` reason because it feeds
+/// [`DiscoveryError::InvalidServerField`]; a config error wants an owned
+/// message.
+pub fn validate_region_tag(region: &str) -> Result<(), String> {
+    validate_region(region).map_err(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// Caching validators (`ETag`)
+// ---------------------------------------------------------------------------
+
+/// Length, in hex characters, of the `ETag` digest prefix.
+///
+/// 32 hex chars (128 bits) of the sha256 of the exact payload bytes: collision
+/// resistance is irrelevant here (the ETag never authorises anything), but a
+/// short value keeps the header small.
+const ETAG_HEX_LEN: usize = 32;
+
+/// `ETag` for a discovery document: a quoted sha256 prefix of the exact bytes.
+///
+/// Both ends use this: the server tags the body it serves, the client sends the
+/// tag back as `If-None-Match`. Hashing the *served bytes* (not the parsed
+/// document) is what makes a hosted, externally signed payload stable.
+pub fn document_etag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(bytes));
+    format!("\"{}\"", &digest[..ETAG_HEX_LEN])
+}
+
+/// Whether an `If-None-Match` request header matches `etag`.
+///
+/// Handles what a real client sends: one or more comma-separated tags, an
+/// optional `W/` weakness prefix, and the `*` wildcard. A missing or
+/// non-UTF-8 header never matches (the caller then sends a full response).
+pub fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(header) = if_none_match else {
+        return false;
+    };
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*"
+            || candidate.trim_start_matches("W/") == etag.trim_start_matches("W/")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,6 +1818,48 @@ mod tests {
         assert_eq!(entry.selection(None).unwrap().id, "primary");
         assert!(entry.is_fresh_at(entry.fetched_at + 100));
         assert!(!entry.is_fresh_at(entry.expires_at()));
+    }
+
+    #[test]
+    fn the_document_etag_tracks_the_exact_served_bytes() {
+        let a = serde_json::to_vec(&document()).unwrap();
+        let mut b = a.clone();
+        // Whitespace matters: the tag is over the bytes on the wire, which is
+        // what keeps a hosted, externally signed payload stable.
+        b.push(b' ');
+
+        let tag = document_etag(&a);
+        assert_eq!(tag, document_etag(&a));
+        assert_ne!(tag, document_etag(&b));
+        assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+        assert_eq!(tag.len(), 2 + 32);
+    }
+
+    #[test]
+    fn if_none_match_accepts_what_clients_actually_send() {
+        let tag = document_etag(b"{}");
+        assert!(etag_matches(Some(&tag), &tag));
+        assert!(etag_matches(Some("*"), &tag));
+        assert!(etag_matches(Some(&format!("W/{tag}")), &tag));
+        assert!(etag_matches(Some(&format!("\"other\", {tag}")), &tag));
+
+        assert!(!etag_matches(Some("\"other\""), &tag));
+        assert!(!etag_matches(Some(""), &tag));
+        assert!(!etag_matches(None, &tag));
+    }
+
+    #[test]
+    fn the_public_validators_match_the_schema() {
+        assert!(validate_server_id("primary").is_ok());
+        assert!(validate_server_id("eu-1").is_ok());
+        assert!(validate_server_id("Primary").is_err());
+        assert!(validate_server_id("").is_err());
+        assert!(validate_server_id(&"a".repeat(33)).is_err());
+
+        assert!(validate_region_tag("ap").is_ok());
+        assert!(validate_region_tag("us-east_1").is_ok());
+        assert!(validate_region_tag("EU").is_err());
+        assert!(validate_region_tag("").is_err());
     }
 
     #[test]

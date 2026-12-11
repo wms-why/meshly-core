@@ -41,7 +41,8 @@ pub use discovery::{
     CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryError, DiscoveryServerEntry,
     DiscoverySignature, SERVER_CACHE_FILE, ServerCache, ServerCacheEntry, ServerSelection,
     TTL_MAX_SECS, TTL_MIN_SECS, TrustAnchor, TrustRequest, TrustStatus, WELL_KNOWN_CONTROL_PATH,
-    decide_trust, discovery_document_url, normalize_node_id, normalize_server_url,
+    decide_trust, discovery_document_url, document_etag, etag_matches, normalize_node_id,
+    normalize_server_url, validate_region_tag, validate_server_id,
 };
 pub use endpoint::parse_endpoint_id;
 pub use group::{

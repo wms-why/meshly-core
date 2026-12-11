@@ -398,6 +398,13 @@ fn default_relay_bytes_per_sec() -> u64 {
     100 * 1024
 }
 
+/// `[http].discovery` defaults to on: without it a client that only knows a URL
+/// cannot learn this server's NodeID, which is the permissionless self-hosting
+/// path.
+fn default_discovery() -> bool {
+    true
+}
+
 impl Default for RelayConfig {
     fn default() -> Self {
         // Master switch is OFF by default: rate limiting is opt-in.
@@ -501,6 +508,45 @@ pub struct HttpConfig {
     /// misleading config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ca_pem: Option<PathBuf>,
+    /// Serve the control-plane discovery document on the bare `base_domain`.
+    ///
+    /// Defaults to `true`: a client that names only `[server] url = …` needs
+    /// `GET /.well-known/meshly-control.json` to find this server's NodeID.
+    /// Turning it off is for an install that no client should discover (e.g. a
+    /// private deployment behind `meshly import` codes only).
+    #[serde(default = "default_discovery")]
+    pub discovery: bool,
+    /// Logical id of this server inside the discovery document
+    /// (`[a-z0-9-]{1,32}`). Defaults to `"primary"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    /// Display name for the document; defaults to `base_domain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Region tag (`[a-z0-9_-]`), so a client can select this server from a
+    /// multi-server document with `[server].region`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Direct `ip:port` hints published in the document, for a client that can
+    /// reach this server before DNS or the relay view settles. Empty by
+    /// default, which is right for anything reachable by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_addrs: Vec<SocketAddr>,
+    /// Custom `iroh` relay published in the document, if this server does not
+    /// use the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Host an externally produced (and possibly signed) v1 document verbatim.
+    ///
+    /// For the official multi-region setup: the file is validated as a v1
+    /// `DiscoveryDocument` at startup and then served **byte for byte**, never
+    /// re-serialised, because a re-serialisation would break the Ed25519
+    /// signature over the canonical bytes. The server never holds the signing
+    /// key. Setting this makes `server_id` / `server_name` / `region` /
+    /// `public_addrs` / `relay_url` meaningless, so combinations are rejected
+    /// rather than silently ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_payload_path: Option<PathBuf>,
 }
 
 impl HttpConfig {
@@ -551,6 +597,32 @@ impl HttpConfig {
     /// hand-built config.
     pub fn max_request(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.max_request_secs.unwrap_or(300).max(1))
+    }
+
+    /// `servers[].id` this server publishes. Defaults to `"primary"`.
+    pub fn server_id(&self) -> &str {
+        self.server_id.as_deref().unwrap_or("primary")
+    }
+
+    /// Human-readable name in the document; the base domain unless overridden.
+    pub fn server_name(&self) -> &str {
+        self.server_name.as_deref().unwrap_or(&self.base_domain)
+    }
+
+    /// Public discovery URL, when discovery is enabled.
+    ///
+    /// Uses the scheme visitors are told to use (`public_url_scheme`), because
+    /// that is where a client's TLS will actually terminate (Caddy in the
+    /// supported deployment).
+    pub fn discovery_url(&self) -> Option<String> {
+        self.discovery.then(|| {
+            format!(
+                "{}://{}{}",
+                self.public_url_scheme(),
+                self.base_domain,
+                crate::discovery::WELL_KNOWN_CONTROL_PATH
+            )
+        })
     }
 }
 
@@ -996,6 +1068,77 @@ impl ServerConfig {
                                 path.display()
                             )));
                         }
+                    }
+                }
+            }
+
+            // ---- control-plane discovery -----------------------------------
+            // The document this server publishes is what makes a
+            // `[server] url`-only client work, so a field that would not
+            // reach the document (because a hosted payload is authoritative)
+            // is rejected rather than ignored.
+            crate::discovery::validate_server_id(http.server_id())
+                .map_err(|err| v(format!("[http].server_id: {err}")))?;
+            if let Some(region) = &http.region {
+                crate::discovery::validate_region_tag(region)
+                    .map_err(|reason| v(format!("[http].region {region:?}: {reason}")))?;
+            }
+            for addr in &http.public_addrs {
+                if addr.port() == 0 {
+                    return Err(v(format!(
+                        "[http].public_addrs: {addr} has port 0, which no client can dial"
+                    )));
+                }
+                if addr.ip().is_unspecified() {
+                    return Err(v(format!(
+                        "[http].public_addrs: {addr} is a wildcard bind address, not a reachable \
+                         host; publish the address clients should dial"
+                    )));
+                }
+            }
+            if let Some(relay) = &http.relay_url {
+                crate::discovery::validate_relay_url(relay)
+                    .map_err(|reason| v(format!("[http].relay_url: {reason}")))?;
+            }
+            if let Some(path) = &http.discovery_payload_path {
+                if !http.discovery {
+                    return Err(v(
+                        "[http].discovery_payload_path requires [http].discovery = true; the \
+                         payload would never be served"
+                            .into(),
+                    ));
+                }
+                for (field, present) in [
+                    ("server_id", http.server_id.is_some()),
+                    ("server_name", http.server_name.is_some()),
+                    ("region", http.region.is_some()),
+                    ("public_addrs", !http.public_addrs.is_empty()),
+                    ("relay_url", http.relay_url.is_some()),
+                ] {
+                    if present {
+                        return Err(v(format!(
+                            "[http].{field} is ignored when [http].discovery_payload_path is \
+                             set: the hosted payload is authoritative"
+                        )));
+                    }
+                }
+                // Shape only: the bytes are served verbatim, so a parse here
+                // is the only chance to catch a broken or version-skewed
+                // payload before clients do.
+                match std::fs::read(path) {
+                    Err(err) => {
+                        return Err(v(format!(
+                            "[http].discovery_payload_path {}: {err}",
+                            path.display()
+                        )));
+                    }
+                    Ok(bytes) => {
+                        crate::discovery::DiscoveryDocument::from_slice(&bytes).map_err(|err| {
+                            v(format!(
+                                "[http].discovery_payload_path {}: {err}",
+                                path.display()
+                            ))
+                        })?;
                     }
                 }
             }
@@ -1521,6 +1664,154 @@ uuid = "{UUID_A}"
         assert_eq!(cfg.publish[0].max_conns, 64);
         assert_eq!(cfg.publish[0].idle_timeout_secs, 120);
         assert_eq!(cfg.publish[0].bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn discovery_defaults_to_a_single_generated_server() {
+        // Absent keys mean the zero-configuration case: one `primary` entry,
+        // named after the base domain, served on the apex.
+        let cfg = ServerConfig::load_from_str(&server_with(
+            r#"
+[http]
+base_domain = "mesh.example.com"
+listen = "127.0.0.1:8443"
+"#,
+        ))
+        .unwrap();
+        let http = cfg.http.as_ref().unwrap();
+        assert!(http.discovery);
+        assert_eq!(http.server_id(), "primary");
+        assert_eq!(http.server_name(), "mesh.example.com");
+        assert_eq!(http.region, None);
+        assert!(http.public_addrs.is_empty());
+        assert_eq!(http.relay_url, None);
+        assert_eq!(http.discovery_payload_path, None);
+        assert_eq!(
+            http.discovery_url().as_deref(),
+            Some("https://mesh.example.com/.well-known/meshly-control.json")
+        );
+
+        // A plaintext deployment publishes the URL a client can actually open.
+        let mut plaintext = http.clone();
+        plaintext.public_scheme = Some("http".into());
+        assert_eq!(
+            plaintext.discovery_url().as_deref(),
+            Some("http://mesh.example.com/.well-known/meshly-control.json")
+        );
+        plaintext.discovery = false;
+        assert_eq!(plaintext.discovery_url(), None);
+    }
+
+    #[test]
+    fn parses_the_full_discovery_section() {
+        let cfg = ServerConfig::load_from_str(&server_with(
+            r#"
+[http]
+base_domain = "mesh.example.com"
+listen = "127.0.0.1:8443"
+discovery = true
+server_id = "eu-1"
+server_name = "EU Primary"
+region = "eu"
+public_addrs = ["203.0.113.7:11204", "[2001:db8::7]:11204"]
+relay_url = "https://relay.example.com"
+"#,
+        ))
+        .unwrap();
+        let http = cfg.http.as_ref().unwrap();
+        assert_eq!(http.server_id(), "eu-1");
+        assert_eq!(http.server_name(), "EU Primary");
+        assert_eq!(http.region.as_deref(), Some("eu"));
+        assert_eq!(http.public_addrs.len(), 2);
+        assert_eq!(http.relay_url.as_deref(), Some("https://relay.example.com"));
+    }
+
+    #[test]
+    fn rejects_a_bad_discovery_section() {
+        let body = |extra: &str| {
+            server_with(&format!(
+                r#"
+[http]
+base_domain = "mesh.example.com"
+listen = "127.0.0.1:8443"
+{extra}
+"#
+            ))
+        };
+
+        for (extra, needle) in [
+            ("server_id = \"Primary\"", "server_id"),
+            ("server_id = \"\"", "server_id"),
+            ("region = \"EU\"", "region"),
+            ("relay_url = \"ftp://relay.example.com\"", "relay_url"),
+            ("public_addrs = [\"0.0.0.0:11204\"]", "wildcard"),
+            ("public_addrs = [\"203.0.113.7:0\"]", "port 0"),
+            (
+                "discovery = false\ndiscovery_payload_path = \"/tmp/d.json\"",
+                "never be served",
+            ),
+        ] {
+            let err = ServerConfig::load_from_str(&body(extra)).unwrap_err();
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains(needle),
+                "expected {needle:?} for {extra:?}, got {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hosted_payload_is_validated_and_bounded_to_its_own_fields() {
+        let dir = std::env::temp_dir().join(format!("meshly-payload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("discovery.json");
+        let node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+        let payload = format!(
+            r#"{{"version":1,"generated_at":1,"ttl_secs":300,"default_server_id":"a","servers":[{{"id":"a","node_id":"{node_id}"}}]}}"#
+        );
+        std::fs::write(&path, &payload).unwrap();
+
+        let body = |extra: &str| {
+            server_with(&format!(
+                r#"
+[http]
+base_domain = "mesh.example.com"
+listen = "127.0.0.1:8443"
+discovery_payload_path = "{}"
+{extra}
+"#,
+                path.display()
+            ))
+        };
+
+        // The payload alone is fine.
+        let cfg = ServerConfig::load_from_str(&body("")).unwrap();
+        let http = cfg.http.as_ref().unwrap();
+        assert_eq!(http.discovery_payload_path.as_deref(), Some(path.as_path()));
+
+        // The generated-mode fields would never reach the wire.
+        for extra in [
+            "server_id = \"primary\"",
+            "server_name = \"x\"",
+            "region = \"eu\"",
+            "public_addrs = [\"203.0.113.7:11204\"]",
+            "relay_url = \"https://relay.example.com\"",
+        ] {
+            let err = ServerConfig::load_from_str(&body(extra)).unwrap_err();
+            assert!(
+                err.to_string().contains("authoritative"),
+                "{extra:?}: {err}"
+            );
+        }
+
+        // A payload that is not a v1 document is rejected at load time, before
+        // any client can be handed an unusable document.
+        std::fs::write(&path, br#"{"version":2,"generated_at":1,"default_server_id":"a","servers":[]}"#)
+            .unwrap();
+        let err = ServerConfig::load_from_str(&body("")).unwrap_err();
+        assert!(err.to_string().contains("discovery_payload_path"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
