@@ -150,8 +150,16 @@ fn run_pair(args: PairArgs) -> Result<()> {
 /// service, then render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
     let cfg = load_client_config_hinted(args.config.as_deref())?;
-    let srv = cfg.server_node_id.clone().ok_or_else(|| {
-        anyhow!("config has no `server_node_id`; pairing needs the control-plane server")
+    // Resolve through the same target logic the engine uses, so a
+    // `[server].node_id`, a legacy top-level `server_node_id` and the official
+    // default all work. Pairing embeds the *identity*, never a discovered one:
+    // a code that changes with DNS would be useless offline.
+    let srv = cfg.resolved_server_target().node_id.ok_or_else(|| {
+        anyhow!(
+            "config names no control-plane NodeID; pairing needs one. Set `[server].node_id` \
+             (or the legacy top-level `server_node_id`) to the value printed by \
+             `meshly-core-server id`"
+        )
     })?;
     // Pairing predates `[[join]]`: it embeds one legacy group token plus one
     // explicit service secret. A derived-group service has no `group_token`
@@ -833,7 +841,9 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode> {
 /// instead (and can disturb the live client, see R-1).
 async fn run_peers(args: PeersArgs) -> Result<()> {
     let cfg = load_client_config_hinted(args.config.as_deref())?;
-    let server_node_id = cfg.server_node_id.clone();
+    // The config's *declared* target: `peers` reports what this process was
+    // configured to dial (the live resolution is in `snapshot.control_plane`).
+    let server_node_id = cfg.resolved_server_target().node_id;
 
     let (node_id, snapshot) = if args.probe {
         let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
@@ -888,6 +898,7 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
         serde_json::json!({
             "node_id": node_id,
             "server_node_id": server_node_id,
+            "control_plane": snapshot.control_plane,
             "groups": groups,
         })
     };

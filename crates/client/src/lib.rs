@@ -24,6 +24,10 @@ pub mod consume;
 /// loop, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod control_client;
+/// Control-plane resolution: discovery fetch, trust gate, `server-cache.json`
+/// and the offline fallback.
+///
+pub mod discovery;
 /// Provider handlers, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod expose;
@@ -39,7 +43,6 @@ pub mod ssh;
 #[doc(hidden)]
 pub mod static_http;
 pub mod status;
-
 pub use auth::{AuthCredential, StoredAuth, default_auth_path, load_auth_file, save_auth_file};
 #[doc(hidden)]
 pub use consume::{
@@ -54,6 +57,7 @@ pub use control_client::{
 pub use pair::{PairError, PairingPayload, decode};
 #[cfg(feature = "pair-image")]
 pub use pair::decode_image;
+pub use discovery::{DiscoveryOptions, ResolutionSource, ResolvedControlPlane};
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
     PeerStatus, PublisherState, PublisherStatus, RuntimeSnapshot, RuntimeStatus,
@@ -70,7 +74,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use iroh::endpoint::presets;
 use iroh::protocol::{Router, RouterBuilder};
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -185,7 +189,8 @@ pub async fn run_with_auth_and_config_path(
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
 ///
-/// The production engine dials `EndpointAddr::new(server_id)`, which resolves
+/// The production engine dials the `EndpointAddr` that discovery resolved
+/// (identity plus any `addrs` / `relay_url` hints), which otherwise resolves
 /// through n0's DNS/pkarr — unreachable from a sandboxed test. Integration
 /// tests that run a real `ControlHandler` on the same host need an in-memory
 /// lookup for the engine to find it. This is **not** part of the embedding
@@ -444,7 +449,9 @@ async fn register_providers(
 /// seven-argument signature.
 struct Engine<'a> {
     endpoint: &'a Endpoint,
-    server_node_id: EndpointId,
+    /// The same identity plus every dial hint discovery resolved, used for the
+    /// control, relay and publish dials.
+    server_addr: EndpointAddr,
     auth: &'a crate::auth::AuthCredential,
     cancel: &'a CancellationToken,
     events: &'a mpsc::Sender<ClientEvent>,
@@ -473,7 +480,7 @@ fn spawn_control_loops(
             .expect("every credential has a control handle");
         control_tasks.spawn(control_loop(ControlContext {
             endpoint: engine.endpoint.clone(),
-            server_node_id: engine.server_node_id,
+            server_addr: engine.server_addr.clone(),
             control,
             registration: Registration {
                 scope_key: groups.scope_keys[&name].clone(),
@@ -586,7 +593,7 @@ async fn spawn_consumers(
                 local_bind: entry.local_bind,
                 shared_secret,
             },
-            server_node_id: engine.server_node_id,
+            server_addr: engine.server_addr.clone(),
             group: control,
             endpoint: engine.endpoint.clone(),
             cached_provider: tokio::sync::Mutex::new(None),
@@ -667,14 +674,36 @@ async fn run_inner(
     // Beside the identity key, so `status` finds it from the config alone.
     let state_path = crate::status::state_file_path_for_identity(&identity_file).ok();
 
-    let server_node_id: EndpointId = config
-        .server_node_id
-        .as_ref()
-        .context("client config missing server_node_id")?
-        .parse()
-        .context("parse server_node_id")?;
+    let target = config.resolved_server_target();
+    // One resolution, at startup: discovery only runs for a target that has a
+    // URL. A self-hosted `[server].node_id` resolves without touching the
+    // network at all (see `crate::discovery`).
+    let control_plane = crate::discovery::resolve(&target)
+        .await
+        .context("resolve the control plane")?;
+    let server_node_id = control_plane.endpoint_id()?;
+    let server_addr = control_plane.endpoint_addr()?;
+    info!(
+        mode = control_plane.mode.as_str(),
+        source = control_plane.source.as_str(),
+        trust = control_plane.trust.as_str(),
+        discovery_url = control_plane.url.as_deref().unwrap_or("-"),
+        server = %server_node_id.fmt_short(),
+        dial_hints = server_addr.addrs.len(),
+        "control plane resolved"
+    );
 
     let groups = init_groups(&config).await?;
+    groups
+        .status
+        .set_control_plane(crate::status::ControlPlaneStatus {
+            mode: control_plane.mode.as_str().to_string(),
+            source: control_plane.source.as_str().to_string(),
+            trust: control_plane.trust.as_str().to_string(),
+            url: control_plane.url.clone(),
+            node_id: Some(control_plane.node_id.clone()),
+        })
+        .await;
 
     let mut endpoint_builder = Endpoint::builder(presets::N0).secret_key(secret_key);
     if let Some(lookup) = address_lookup {
@@ -712,7 +741,7 @@ async fn run_inner(
 
     let engine = Engine {
         endpoint: &endpoint,
-        server_node_id,
+        server_addr,
         auth: &auth,
         cancel: &cancel,
         events: &events,

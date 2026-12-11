@@ -46,7 +46,15 @@ required-features = ["cli"]
 # Embedders (the desktop app) take `default-features = false`: the engine, the
 # pairing *payload* format and the credential store need no CLI or QR crates.
 [features]
-default = ["cli", "pair-image"]
+default = ["cli", "pair-image", "discovery"]
+# Control-plane discovery: fetch `/.well-known/meshly-control.json`, run the
+# trust gate and keep `server-cache.json`. Needs an HTTPS client, which is why
+# it is a feature rather than unconditional: the engine itself only speaks
+# QUIC, and an embedder that pins `[server].node_id` needs no HTTP stack.
+#
+# `cli` implies it because `meshly run` must find an official control plane with
+# no configuration at all.
+discovery = ["dep:reqwest", "dep:rustls"]
 # The `meshly-core-client` binary: argument parsing, logging, browser sign-in
 # and the self-update CLI. `meshly-core-client pair` renders QR images too, so
 # `cli` pulls in `pair-image`.
@@ -57,6 +65,7 @@ cli = [
     "dep:rustls",
     "meshly-core-common/update",
     "pair-image",
+    "discovery",
 ]
 # QR rendering/scanning: `pair --svg/--png` and `pair scan <image>`.
 pair-image = ["dep:qrcode", "dep:rqrr", "dep:image"]

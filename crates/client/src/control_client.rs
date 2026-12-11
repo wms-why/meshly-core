@@ -22,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
@@ -140,15 +140,21 @@ impl ControlSession {
 /// A failed `Publish` is **not** fatal: an old server without `[http]`
 /// answers with `ControlError`, and the group functionality must keep
 /// working. The caller warns and moves on.
+///
+/// `server` accepts either a bare [`iroh::EndpointId`] (identity only, resolved
+/// through n0's DNS/pkarr) or a full [`EndpointAddr`] carrying the
+/// `addrs` / `relay_url` hints a discovery document supplied. Taking
+/// `impl Into<EndpointAddr>` keeps existing callers unchanged while letting the
+/// engine pass everything it resolved.
 pub async fn register_with_server(
     endpoint: &Endpoint,
-    server_node_id: iroh::EndpointId,
+    server: impl Into<EndpointAddr>,
     registration: &Registration,
     auth_token: Option<&str>,
 ) -> Result<ControlSession> {
     let alpn = alpn_control();
     let conn = endpoint
-        .connect(EndpointAddr::new(server_node_id), &alpn)
+        .connect(server.into(), &alpn)
         .await
         .context("connect to server control plane")?;
 
@@ -508,7 +514,8 @@ pub async fn unpublish_all(conn: &Connection, services: &[String]) {
 /// from the engine.
 pub(crate) struct ControlContext {
     pub(crate) endpoint: Endpoint,
-    pub(crate) server_node_id: EndpointId,
+    /// Control-plane identity **plus** every resolved dial hint.
+    pub(crate) server_addr: EndpointAddr,
     /// Shared handle consumers use to reach this group's session.
     pub(crate) control: Arc<GroupControl>,
     pub(crate) registration: Registration,
@@ -569,7 +576,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
             _ = ctx.cancel.cancelled() => return,
             r = register_with_server(
                 &ctx.endpoint,
-                ctx.server_node_id,
+                ctx.server_addr.clone(),
                 &registration,
                 auth_token.as_deref(),
             ) => r,

@@ -19,7 +19,7 @@ use anyhow::anyhow as anyhow_macro;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -149,7 +149,7 @@ async fn make_consume_state(
     let status = RuntimeStatus::new(vec![service.to_string()]);
     Arc::new(ConsumeState {
         spec,
-        server_node_id,
+        server_addr: EndpointAddr::new(server_node_id),
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         cached_provider: tokio::sync::Mutex::new(Some(provider_id)),

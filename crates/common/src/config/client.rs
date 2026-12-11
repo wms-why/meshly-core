@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{CommonConfig, ConfigError, GroupCredential, LEGACY_GROUP_NAME, REDACTED};
 use crate::alpn::{alpn_for_service, validate_service_name};
+use crate::discovery::{normalize_node_id, normalize_server_url, validate_relay_url};
 use crate::uuid::validate_public_uuid;
 
 /// Client-side: one node group this client joins.
@@ -310,6 +311,121 @@ impl Default for ReconnectConfig {
     }
 }
 
+/// Client-side: which control plane to talk to.
+///
+/// Every field is optional, and an absent `[server]` table means "the official
+/// control plane" — the zero-config default. The moment anything here is set
+/// to a non-default value the client is in *self-hosted* mode and must not
+/// contact the official domain at all (see [`ClientConfig::resolved_server_target`]).
+///
+/// `deny_unknown_fields` matters here: a typo such as `noed_id` would otherwise
+/// silently fall back to official discovery, which is exactly the kind of
+/// quiet downgrade this schema exists to prevent.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTargetConfig {
+    /// Control-plane Discovery URL (e.g. `"https://mesh.mycorp.com"`).
+    ///
+    /// Omitted together with `node_id` means "use the official control
+    /// plane". `https://` only; `http://127.0.0.1` and `http://[::1]` are
+    /// accepted for local integration tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Explicit server NodeID (64 hex, or 52-char base32; normalised on load).
+    ///
+    /// Alone it means "self-hosted server without a domain". Together with
+    /// `url` it hard-pins the discovered identity: discovery must produce
+    /// exactly this NodeID or the client refuses to connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Optional region preference, used to pick from a multi-server document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Optional direct `ip:port` hints, injected into the iroh `EndpointAddr`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Optional custom iroh relay URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+}
+
+impl std::fmt::Debug for ServerTargetConfig {
+    // Nothing secret lives here, but the derive would print the whole table in
+    // one line; field-by-field keeps `--status` output and bug reports legible.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerTargetConfig")
+            .field("url", &self.url)
+            .field("node_id", &self.node_id)
+            .field("region", &self.region)
+            .field("addrs", &self.addrs)
+            .field("relay_url", &self.relay_url)
+            .finish()
+    }
+}
+
+/// Which control plane a client config resolved to.
+///
+/// `Official` is the only mode allowed to contact the official domains;
+/// `SelfHosted` must keep zero outbound traffic to them (a hard requirement:
+/// self-hosted users are frequently air-gapped or deliberately off-cloud).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerTargetMode {
+    /// Default control plane, discovered from the built-in domain.
+    Official,
+    /// An explicitly configured control plane.
+    SelfHosted,
+}
+
+impl ServerTargetMode {
+    /// Stable lowercase name, as reported by `meshly server status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerTargetMode::Official => "official",
+            ServerTargetMode::SelfHosted => "self_hosted",
+        }
+    }
+}
+
+impl std::fmt::Display for ServerTargetMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The effective control-plane target, derived from the config once.
+///
+/// Deriving it in one place is what makes "official vs self-hosted" a single
+/// decision instead of an if-chain repeated by the engine, the CLI and the
+/// status document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedServerTarget {
+    /// `Official` or `SelfHosted`.
+    pub mode: ServerTargetMode,
+    /// Discovery URL to fetch. `None` means "no HTTP discovery at all" — the
+    /// self-hosted, identity-only path.
+    pub url: Option<String>,
+    /// Pinned NodeID (canonical 64 lowercase hex), if configured.
+    pub node_id: Option<String>,
+    /// Region preference for multi-server documents.
+    pub region: Option<String>,
+    /// Direct dial hints.
+    pub addrs: Vec<SocketAddr>,
+    /// Custom relay URL.
+    pub relay_url: Option<String>,
+}
+
+impl ResolvedServerTarget {
+    /// Whether resolving this target may talk to the network at all.
+    ///
+    /// False only for the identity-only self-hosted case: with a NodeID and no
+    /// URL there is nothing to discover, and a client must not invent a
+    /// request (in particular never to the official domain).
+    pub fn uses_discovery(&self) -> bool {
+        self.url.is_some()
+    }
+}
+
 /// The `client.toml` schema.
 ///
 /// Only client-authoritative keys exist here: which server and which groups
@@ -325,8 +441,16 @@ pub struct ClientConfig {
     #[serde(default)]
     pub common: CommonConfig,
     /// The server's Iroh NodeID (hex): the control plane this client dials.
+    ///
+    /// Deprecated in favour of `[server].node_id`; kept so configs written
+    /// before the connection rework keep loading. Setting it together with
+    /// `[server].node_id` is a validation error, because two identities in one
+    /// file is exactly the ambiguity the `[server]` table removes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_node_id: Option<String>,
+    /// Which control plane to use; absent means the official default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerTargetConfig>,
     /// Legacy shared group token.
     ///
     /// Mutually exclusive with `[[join]]`. Kept for configs written before
@@ -368,6 +492,7 @@ impl std::fmt::Debug for ClientConfig {
         f.debug_struct("ClientConfig")
             .field("common", &self.common)
             .field("server_node_id", &self.server_node_id)
+            .field("server", &self.server)
             .field("group_token", &self.group_token.as_ref().map(|_| REDACTED))
             .field("join", &self.join)
             .field("expose", &self.expose)
@@ -583,13 +708,7 @@ impl ClientConfig {
     fn validate_sections(&self) -> Result<(), ConfigError> {
         let v = |s: String| ConfigError::Validate(s);
 
-        let node_id = self
-            .server_node_id
-            .as_ref()
-            .ok_or_else(|| v("client config missing server_node_id".into()))?;
-        if node_id.is_empty() {
-            return Err(v("server_node_id is empty".into()));
-        }
+        self.validate_server_target()?;
 
         // ---- group identity ---------------------------------------------
         if !self.join.is_empty() && self.group_token.is_some() {
@@ -773,6 +892,137 @@ impl ClientConfig {
         Ok(())
     }
 
+    /// Validate the control-plane target: the legacy top-level
+    /// `server_node_id` and the structured `[server]` table.
+    ///
+    /// A client config may name *no* server at all — that is the zero-config
+    /// official path. What it may not do is contradict itself (two node ids),
+    /// carry an unusable URL, or set `region` / `addrs` / `relay_url` without
+    /// saying which server they apply to.
+    fn validate_server_target(&self) -> Result<(), ConfigError> {
+        let v = |s: String| ConfigError::Validate(s);
+
+        if let Some(node_id) = &self.server_node_id {
+            if node_id.trim().is_empty() {
+                return Err(v("server_node_id is empty".into()));
+            }
+            if normalize_node_id(node_id).is_none() {
+                return Err(v(format!(
+                    "server_node_id {node_id:?} is not a NodeID (expected 64 hex characters; the \
+                     base32 form `id --base32` prints is also accepted)"
+                )));
+            }
+        }
+
+        let Some(server) = &self.server else {
+            return Ok(());
+        };
+
+        if let (Some(legacy), Some(explicit)) = (&self.server_node_id, &server.node_id) {
+            return Err(v(format!(
+                "client config sets both the top-level `server_node_id` ({legacy:?}) and \
+                 `[server].node_id` ({explicit:?}); they are mutually exclusive — keep \
+                 `[server].node_id` and delete the top-level key"
+            )));
+        }
+
+        if let Some(url) = &server.url {
+            normalize_server_url(url).map_err(|err| v(format!("[server].url: {err}")))?;
+        }
+        if let Some(node_id) = &server.node_id
+            && normalize_node_id(node_id).is_none()
+        {
+            return Err(v(format!(
+                "[server].node_id {node_id:?} is not a NodeID (expected 64 hex characters; the \
+                 base32 form `id --base32` prints is also accepted)"
+            )));
+        }
+        if let Some(region) = &server.region
+            && region.trim().is_empty()
+        {
+            return Err(v("[server].region is present but empty".into()));
+        }
+        if let Some(relay) = &server.relay_url {
+            validate_relay_url(relay)
+                .map_err(|reason| v(format!("[server].relay_url: {reason}")))?;
+        }
+
+        // `addrs` / `relay_url` alone describe no identity: the client would
+        // have nothing to dial. `region` is deliberately *not* in this list —
+        // it selects among the servers of the official discovery document, so
+        // `[server]` with only `region` is a valid official multi-region
+        // config, not a half-written self-hosted one.
+        let has_identity = server.url.is_some()
+            || server.node_id.is_some()
+            // The legacy top-level key is the same identity, spelled the old
+            // way; `[server] addrs` next to it must not be rejected.
+            || self.server_node_id.is_some();
+        let has_dial_hint = !server.addrs.is_empty() || server.relay_url.is_some();
+        if !has_identity && has_dial_hint {
+            return Err(v(
+                "[server] sets addrs / relay_url without `url` or `node_id`; add the \
+                 control-plane URL or NodeID they belong to, or remove the section"
+                    .into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// The effective control-plane target, derived once from the config.
+    ///
+    /// The mode rules are deliberate and asymmetric:
+    ///
+    /// * nothing configured, or exactly the official URL with no pin →
+    ///   [`ServerTargetMode::Official`] — including `[server] region = "…"`
+    ///   alone, which just picks a region of the official multi-server
+    ///   document;
+    /// * anything else — any other URL, any NodeID (including the legacy
+    ///   top-level one) → [`ServerTargetMode::SelfHosted`], which forbids the client
+    ///   from contacting the official domains at all.
+    ///
+    /// A self-hosted target with a NodeID and no URL resolves to `url: None`:
+    /// there is nothing to discover, so no HTTP request is ever made.
+    ///
+    /// Call this after [`ClientConfig::validate`]. A URL that fails
+    /// normalisation is returned trimmed rather than panicking; `validate` is
+    /// where it becomes an error.
+    pub fn resolved_server_target(&self) -> ResolvedServerTarget {
+        let server = self.server.as_ref();
+
+        let legacy_pin = self.server_node_id.as_deref().and_then(normalize_node_id);
+        let server_pin = server
+            .and_then(|s| s.node_id.as_deref())
+            .and_then(normalize_node_id);
+        let node_id = legacy_pin.or(server_pin);
+
+        let official = crate::defaults::default_server_url();
+        let url = match server.and_then(|s| s.url.as_deref()) {
+            Some(raw) => Some(
+                normalize_server_url(raw)
+                    .unwrap_or_else(|_| raw.trim().trim_end_matches('/').to_string()),
+            ),
+            // Identity-only self-hosted: no URL, therefore no discovery HTTP.
+            None if node_id.is_some() => None,
+            None => Some(official.clone()),
+        };
+
+        let mode = if node_id.is_none() && url.as_deref() == Some(official.as_str()) {
+            ServerTargetMode::Official
+        } else {
+            ServerTargetMode::SelfHosted
+        };
+
+        ResolvedServerTarget {
+            mode,
+            url,
+            node_id,
+            region: server.and_then(|s| s.region.clone()),
+            addrs: server.map(|s| s.addrs.clone()).unwrap_or_default(),
+            relay_url: server.and_then(|s| s.relay_url.clone()),
+        }
+    }
+
     /// Names of the groups this client joins, in config order.
     ///
     /// Legacy single-token configs report [`LEGACY_GROUP_NAME`].
@@ -854,7 +1104,7 @@ mod tests {
     use super::*;
 
     const GOOD_CLIENT: &str = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "secret"
 
 [[expose]]
@@ -878,7 +1128,7 @@ shared_secret = "s"
     #[test]
     fn rejects_same_name_expose_consume() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -901,7 +1151,7 @@ shared_secret = "b"
     #[test]
     fn rejects_bad_service_name() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -919,7 +1169,7 @@ shared_secret = "a"
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[static]]
@@ -941,7 +1191,7 @@ allow_directory_listing = true
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[static]]
@@ -958,7 +1208,7 @@ shared_secret = "s"
     #[test]
     fn rejects_static_with_missing_root_dir() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[static]]
@@ -979,7 +1229,7 @@ shared_secret = "s"
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[static]]
@@ -1001,7 +1251,7 @@ shared_secret = "s"
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[static]]
@@ -1025,7 +1275,7 @@ shared_secret = "s"
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1143,8 +1393,10 @@ shared_secret = "s"
     // -- rejected client configs -------------------------------------------
 
     #[test]
-    fn rejects_client_missing_server_node_id() {
-        let bad = r#"
+    fn a_client_without_a_server_node_id_is_now_ready_for_the_official_plane() {
+        // Omitting the control plane is no longer an error: it is the
+        // zero-config official path, which resolves to DEFAULT_SERVER_URL.
+        let cfg = r#"
 group_token = "tok"
 
 [[expose]]
@@ -1152,11 +1404,11 @@ name = "ssh"
 local_addr = "127.0.0.1:22"
 shared_secret = "a"
 "#;
-        let err = ClientConfig::load_from_str(bad).unwrap_err();
-        match err {
-            ConfigError::Validate(s) => assert!(s.contains("server_node_id")),
-            other => panic!("expected validate error, got {other:?}"),
-        }
+        let cfg = ClientConfig::load_from_str(cfg).expect("official default needs no server_node_id");
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::Official);
+        assert_eq!(target.url.as_deref(), Some(crate::defaults::DEFAULT_SERVER_URL));
+        assert_eq!(target.node_id, None);
     }
 
     #[test]
@@ -1180,7 +1432,7 @@ shared_secret = "a"
     #[test]
     fn rejects_client_missing_group_token() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[expose]]
 name = "ssh"
@@ -1197,7 +1449,7 @@ shared_secret = "a"
     #[test]
     fn rejects_duplicate_expose_names() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1220,7 +1472,7 @@ shared_secret = "b"
     #[test]
     fn consume_referencing_unknown_service_is_allowed() {
         let cfg_str = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[consume]]
@@ -1252,7 +1504,7 @@ shared_secret = "s"
     #[test]
     fn rejects_bad_log_level() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [common.logging]
@@ -1276,7 +1528,7 @@ shared_secret = "s"
     #[test]
     fn server_sections_are_rejected_by_the_client_schema() {
         let base = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1322,7 +1574,7 @@ shared_secret = "s"
     fn passwords_and_secrets_are_redacted_from_debug() {
         let cfg = ClientConfig::load_from_str(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = "home"
@@ -1355,7 +1607,7 @@ shared_secret = "consumer-secret"
     fn client_config_debug_redacts_the_legacy_group_token() {
         let cfg = ClientConfig::load_from_str(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "legacy-token-must-not-leak"
 
 [[expose]]
@@ -1377,7 +1629,7 @@ shared_secret = "s"
     // -- [[ssh]] / [[ssh_forward]] ---------------------------------------
 
     const GOOD_SSH: &str = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh]]
@@ -1436,7 +1688,7 @@ keepalive_secs = 15
     #[test]
     fn rejects_duplicate_ssh_name() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh]]
@@ -1461,7 +1713,7 @@ shared_secret = "b"
         // Both publish ALPN `meshly-core/home`; two handlers on one
         // ALPN would race.
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1486,7 +1738,7 @@ shared_secret = "b"
     #[test]
     fn rejects_ssh_forward_name_colliding_with_consume() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[consume]]
@@ -1514,7 +1766,7 @@ shared_secret = "b"
     #[test]
     fn rejects_ssh_with_empty_shared_secret() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh]]
@@ -1534,7 +1786,7 @@ shared_secret = ""
         for name in ["Home", "home_1", "-home", "control"] {
             let bad = format!(
                 r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh]]
@@ -1556,7 +1808,7 @@ shared_secret = "s"
         // `user` is pasted into a shell command in the startup log, so
         // anything that would make that command ambiguous is refused.
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh_forward]]
@@ -1575,7 +1827,7 @@ user = "ubuntu; rm -rf /"
     #[test]
     fn rejects_ssh_keepalive_above_maximum() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh_forward]]
@@ -1598,7 +1850,7 @@ keepalive_secs = 86400
         // `Some(ZERO)` as a zero-second (busy-loop) interval. So 0 must
         // parse and round-trip, and must NOT be treated as a disable.
         let cfg_str = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[ssh_forward]]
@@ -1646,7 +1898,7 @@ keepalive_secs = 0
     fn parses_expose_with_public_uuid() {
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1673,7 +1925,7 @@ uuid = "{UUID_A}"
         ] {
             let cfg_str = format!(
                 r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1699,7 +1951,7 @@ uuid = "{bad}"
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1730,7 +1982,7 @@ uuid = "{UUID_A}"
         // collides with a service name.
         let cfg_str = format!(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
 [[expose]]
@@ -1753,7 +2005,7 @@ uuid = "{UUID_B}"
     // -- node groups ------------------------------------------------------
 
     const MULTI_GROUP_CLIENT: &str = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = "home"
@@ -1836,7 +2088,7 @@ group = "work"
     fn single_group_shortcut_allows_omitting_group_fields() {
         let cfg = ClientConfig::load_from_str(
             r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = "home"
@@ -1876,7 +2128,7 @@ local_bind = "127.0.0.1:3307"
             "group_token = \"g1:{}\"\n\n[[expose]]\nname = \"ssh\"\nlocal_addr = \"127.0.0.1:22\"\nshared_secret = \"s\"\n",
             "a".repeat(64)
         );
-        let bad = format!("server_node_id = \"abcd\"\n{bad}");
+        let bad = format!("server_node_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n{bad}");
         let err = ClientConfig::load_from_str(&bad).unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("g1:"), "msg: {s}"),
@@ -1887,7 +2139,7 @@ local_bind = "127.0.0.1:3307"
     #[test]
     fn legacy_token_still_requires_shared_secrets() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "legacy"
 
 [[expose]]
@@ -1904,7 +2156,7 @@ local_addr = "127.0.0.1:22"
     #[test]
     fn duplicate_join_names_are_rejected() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = "home"
@@ -1928,7 +2180,7 @@ local_bind = "127.0.0.1:3307"
     #[test]
     fn invalid_join_name_or_password_is_rejected() {
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = ""
@@ -1944,7 +2196,7 @@ local_bind = "127.0.0.1:3307"
         ));
 
         let bad = r#"
-server_node_id = "abcd"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[join]]
 name = "home"
@@ -1979,8 +2231,8 @@ local_bind = "127.0.0.1:3307"
     }
 
     #[test]
-    fn join_only_config_without_server_node_id_reports_the_client_error() {
-        let bad = r#"
+    fn join_only_config_without_server_node_id_is_valid_and_official() {
+        let cfg = r#"
 [[join]]
 name = "home"
 password = "client-pw"
@@ -1989,12 +2241,246 @@ password = "client-pw"
 name = "nas"
 local_addr = "127.0.0.1:8080"
 "#;
-        // The file is a client config by construction, and the error names the
-        // missing `server_node_id` rather than "no sections".
+        // A join-only file is a complete client config; nothing about it needs
+        // a control-plane NodeID any more.
+        let cfg = ClientConfig::load_from_str(cfg).expect("valid join-only client");
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::Official);
+        assert!(target.uses_discovery());
+    }
+
+    // -- [server] table ------------------------------------------------------
+
+    #[test]
+    fn a_server_table_with_a_url_is_self_hosted_and_pins_nothing() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+[server]
+url = "https://mesh.mycorp.com"
+region = "eu"
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#,
+        )
+        .expect("valid self-hosted config");
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::SelfHosted);
+        assert_eq!(target.url.as_deref(), Some("https://mesh.mycorp.com"));
+        assert_eq!(target.node_id, None);
+        assert_eq!(target.region.as_deref(), Some("eu"));
+        assert_eq!(target.mode.as_str(), "self_hosted");
+    }
+
+    #[test]
+    fn a_server_table_with_only_a_node_id_never_uses_discovery() {
+        let node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+[server]
+node_id = "{node_id}"
+addrs = ["10.0.0.5:11204"]
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#
+        ))
+        .expect("valid identity-only config");
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::SelfHosted);
+        assert_eq!(target.url, None, "identity-only means zero HTTP discovery");
+        assert!(!target.uses_discovery());
+        assert_eq!(target.node_id.as_deref(), Some(node_id));
+        assert_eq!(target.addrs.len(), 1);
+    }
+
+    #[test]
+    fn the_legacy_top_level_node_id_is_self_hosted() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+group_token = "tok"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+shared_secret = "a"
+"#,
+        )
+        .expect("legacy config still loads");
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::SelfHosted);
+        assert_eq!(target.url, None);
+    }
+
+    #[test]
+    fn naming_the_official_url_explicitly_is_still_official() {
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+[server]
+url = "{}"
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#,
+            crate::defaults::DEFAULT_SERVER_URL
+        ))
+        .expect("valid config");
+        assert_eq!(cfg.resolved_server_target().mode, ServerTargetMode::Official);
+    }
+
+    #[test]
+    fn a_region_only_server_table_is_an_official_multi_region_config() {
+        // `[server] region = "ap"` picks a region of the *official* document:
+        // pasting the old top-level NodeID around is no longer required, and
+        // the target stays official (so no zero-outbound self-hosted rule
+        // applies).
+        let cfg = ClientConfig::load_from_str(
+            r#"
+[server]
+region = "ap"
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#,
+        )
+        .expect("a region alone is a valid official selection");
+
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::Official);
+        assert_eq!(target.region.as_deref(), Some("ap"));
+        assert_eq!(
+            target.url.as_deref(),
+            Some(crate::defaults::DEFAULT_SERVER_URL)
+        );
+        assert_eq!(target.node_id, None);
+        assert!(target.uses_discovery());
+    }
+
+    #[test]
+    fn dial_hints_may_follow_the_legacy_node_id() {
+        // The legacy top-level key is still an identity, so `[server] addrs`
+        // next to it is a legitimate upgrade path rather than an error.
+        let node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+server_node_id = "{node_id}"
+
+[server]
+addrs = ["10.0.0.5:11204"]
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#
+        ))
+        .expect("a dial hint next to the legacy pin is fine");
+
+        let target = cfg.resolved_server_target();
+        assert_eq!(target.mode, ServerTargetMode::SelfHosted);
+        assert_eq!(target.node_id.as_deref(), Some(node_id));
+        assert_eq!(target.addrs.len(), 1);
+        assert_eq!(target.url, None, "an identity-only target never dials HTTP");
+    }
+
+    #[test]
+    fn the_two_node_id_spellings_are_mutually_exclusive() {
+        let bad = r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[server]
+node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#;
         let err = ClientConfig::load_from_str(bad).unwrap_err();
         match err {
-            ConfigError::Validate(s) => assert!(s.contains("server_node_id"), "msg: {s}"),
+            ConfigError::Validate(s) => assert!(s.contains("mutually exclusive"), "msg: {s}"),
             other => panic!("expected validate error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_server_table_rejects_bad_urls_ids_and_unknown_keys() {
+        let body = r#"
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#;
+
+        for (server, needle) in [
+            ("[server]\nurl = \"http://mesh.mycorp.com\"\n", "https"),
+            ("[server]\nurl = \"https://mesh.mycorp.com/?a=1\"\n", "query"),
+            ("[server]\nnode_id = \"nope\"\n", "nodeid"),
+            ("[server]\nrelay_url = \"ftp://relay.mycorp.com\"\n", "relay_url"),
+            ("[server]\nregion = \" \"\n", "region"),
+            ("[server]\naddrs = [\"10.0.0.5:11204\"]\n", "without"),
+            ("[server]\nnoed_id = \"x\"\n", "unknown field"),
+        ] {
+            let text = format!("{server}{body}");
+            let err = ClientConfig::load_from_str(&text).unwrap_err();
+            let rendered = err.to_string();
+            assert!(
+                rendered.to_lowercase().contains(needle),
+                "expected {needle:?} in {rendered:?} for {server:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_http_server_url_is_accepted_for_integration_tests() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+[server]
+url = "http://127.0.0.1:8443"
+
+[[join]]
+name = "home"
+password = "client-pw"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+"#,
+        )
+        .expect("loopback http is allowed for tests");
+        assert_eq!(
+            cfg.resolved_server_target().url.as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
     }
 }

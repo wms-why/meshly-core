@@ -43,7 +43,9 @@ pub struct ConsumeSpec {
 /// connection to the provider.
 pub struct ConsumeState {
     pub spec: ConsumeSpec,
-    pub server_node_id: EndpointId,
+    /// Control-plane identity **plus** the `addrs` / `relay_url` hints that
+    /// discovery supplied, so the relay dial does not depend on DNS alone.
+    pub server_addr: EndpointAddr,
     /// The control session of the group this consumer resolves in.
     ///
     /// Subscriptions go through the group's long-lived session (`Hello`
@@ -165,7 +167,7 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         service = %state.spec.name,
         requested = %state.spec.local_bind,
         local = %local_addr,
-        provider = %state.server_node_id.fmt_short(),
+        provider = %state.server_addr.id.fmt_short(),
         "consumer service ready"
     );
     if let Some(hint) = connect_hint(state.kind, state.ssh_user.as_deref(), local_addr) {
@@ -405,7 +407,7 @@ pub async fn dial_relay(
     let alpn = alpn_data();
     let conn = state
         .endpoint
-        .connect(EndpointAddr::new(state.server_node_id), &alpn)
+        .connect(state.server_addr.clone(), &alpn)
         .await
         .context("connect to server relay")?;
     let (mut send, mut recv) = conn.open_bi().await?;
