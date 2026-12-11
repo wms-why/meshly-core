@@ -1,20 +1,43 @@
-//! Shared runtime status for `--status` and future observability.
+//! Shared runtime status: the in-process snapshot and its state file.
 //!
 //! The control-plane registration task and each `consume` service push
-//! state transitions into this struct through an `Arc`. A snapshot is
-//! taken by `print_status` and (eventually) by an HTTP / IPC endpoint.
+//! state transitions into [`RuntimeStatus`] through an `Arc`. The engine writes
+//! a snapshot to the client state file beside the identity key, so `status`
+//! and `peers` can observe a running client without booting a second endpoint
+//! on the same NodeID.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
 
+use meshly_core_common::config::ClientConfig;
 use meshly_core_common::protocol::PeerInfo;
 
+/// Schema version of the `status` JSON document.
+///
+/// Bumped only for a breaking change; the document grows additively.
+pub const STATUS_SCHEMA: u32 = 1;
+
+/// Schema version of the client state file.
+pub const STATE_SCHEMA: u32 = 1;
+
+/// How often a running engine rewrites the state file even without a change.
+///
+/// A reader treats a file older than [`STATE_MAX_AGE`] as stale.
+pub const STATE_WRITE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How old a state file may be before `status` refuses it.
+pub const STATE_MAX_AGE: Duration = Duration::from_secs(15);
+
 /// State of the control-plane session.
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlState {
     #[default]
@@ -24,8 +47,23 @@ pub enum ControlState {
     Reconnecting,
 }
 
+impl ControlState {
+    /// Lowercase spelling used by the `status` document and human output.
+    ///
+    /// Must match `#[serde(rename_all = "snake_case")]` above; the test below
+    /// pins the two together.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControlState::Unregistered => "unregistered",
+            ControlState::Registering => "registering",
+            ControlState::Registered => "registered",
+            ControlState::Reconnecting => "reconnecting",
+        }
+    }
+}
+
 /// State of a single `consume` service.
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsumerState {
     #[default]
@@ -35,7 +73,7 @@ pub enum ConsumerState {
     Failed,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub state: ControlState,
     pub last_registered_at_ms: Option<i64>,
@@ -44,7 +82,7 @@ pub struct ControlStatus {
 }
 
 /// State of one public (`uuid`) endpoint requested by this client.
-#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PublisherState {
     /// Declared in the config, not yet acknowledged by the server.
@@ -58,7 +96,7 @@ pub enum PublisherState {
 }
 
 /// Status of one public endpoint, keyed by service name.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PublisherStatus {
     pub state: PublisherState,
     /// The uuid from the config. This is the client's own endpoint, so
@@ -71,7 +109,7 @@ pub struct PublisherStatus {
 
 /// One online peer in the same group, as reported by the server's
 /// `Discover` capability.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerStatus {
     /// Canonical 64-char lowercase hex NodeID.
     pub node_id: String,
@@ -80,7 +118,7 @@ pub struct PeerStatus {
 }
 
 /// One service published by a discovered peer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerServiceStatus {
     pub name: String,
     /// `"tcp"` | `"static"` | `"ssh"`.
@@ -94,7 +132,7 @@ pub struct PeerServiceStatus {
 ///
 /// One of these exists for every joined group. A failure in group A shows up
 /// here for A only; group B keeps its own `ControlStatus`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GroupStatus {
     /// Local name from `[[join]]` (or `"default"` for a legacy token).
     pub name: String,
@@ -108,7 +146,7 @@ pub struct GroupStatus {
     pub peers: Vec<PeerStatus>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConsumerStatus {
     pub state: ConsumerState,
     /// The group this consumer resolves its provider in.
@@ -137,7 +175,7 @@ pub struct ConsumerStatus {
 }
 
 /// Managed-auth sign-in status. Never contains the raw token.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub signed_in: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -408,7 +446,7 @@ impl RuntimeStatus {
 /// can opt out of future fields with `..Default::default()`. Adding a field
 /// here is still a source-level break for an exhaustive literal; see
 /// `docs/architecture.md` (embedding API).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
     pub control: ControlStatus,
     /// Per-group control state and discovered peers, keyed by local group
@@ -469,16 +507,653 @@ pub fn peer_status(peer: &PeerInfo) -> PeerStatus {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
+/// Whether the aggregate control state counts as healthy.
+pub fn is_healthy(snapshot: &RuntimeSnapshot) -> bool {
+    snapshot.control.state == ControlState::Registered
+}
+
+/// Exit code for a status document: 0 healthy, 1 degraded.
+///
+/// Degradation is *reported in the document*, never as an `Err` from the
+/// subcommand: a `status` run that cannot register is a valid observation,
+/// not a crash.
+pub fn exit_code(snapshot: &RuntimeSnapshot) -> ExitCode {
+    if is_healthy(snapshot) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Where a document's observability keys come from: the live probe or the
+/// state file.
+struct StatusMeta<'a> {
+    config_path: &'a str,
+    version: &'a str,
+    generated_at_ms: i64,
+    uptime_ms: u64,
+    source: &'a str,
+}
+
+/// Build the machine-readable status document.
+///
+/// Existing keys (`node_id`, `server_node_id`, `groups`, `expose`, `static`,
+/// `ssh`, `consume`, `ssh_forward`, `runtime`) keep their shape; the
+/// observability keys are additive. The probe path and the state-file path
+/// differ only in `version`, `generated_at_ms`, `uptime_ms`, `config_path` and
+/// `source`.
+fn status_document(
+    cfg: &ClientConfig,
+    node_id: &str,
+    snapshot: &RuntimeSnapshot,
+    meta: &StatusMeta<'_>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": STATUS_SCHEMA,
+        "version": meta.version,
+        "healthy": is_healthy(snapshot),
+        "state": snapshot.control.state.as_str(),
+        "generated_at_ms": meta.generated_at_ms,
+        "uptime_ms": meta.uptime_ms,
+        "config_path": meta.config_path,
+        "source": meta.source,
+        "node_id": node_id,
+        "server_node_id": cfg.server_node_id,
+        // Group names only: passwords and derived keys never appear here.
+        // Derived from `group_credentials()` so a legacy token config reports
+        // its single `default` group instead of an empty list.
+        "groups": cfg.group_credentials().iter().map(|c| serde_json::json!({
+            "name": c.name(),
+            "kind": if c.is_legacy() { "legacy" } else { "derived" },
+        })).collect::<Vec<_>>(),
+        "expose": cfg.expose.iter().map(|e| serde_json::json!({
+            "name": e.name,
+            "local_addr": e.local_addr.to_string(),
+            "groups": cfg.provider_groups(&e.groups),
+            "uuid": e.uuid,
+        })).collect::<Vec<_>>(),
+        "static": cfg.static_services.iter().map(|s| serde_json::json!({
+            "name": s.name,
+            "root_dir": s.root_dir.display().to_string(),
+            "allow_directory_listing": s.allow_directory_listing,
+            "groups": cfg.provider_groups(&s.groups),
+            "uuid": s.uuid,
+        })).collect::<Vec<_>>(),
+        "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
+            "name": s.name,
+            "local_addr": s.local_addr.to_string(),
+            "user": s.user,
+            "keepalive_secs": s.keepalive_secs,
+            "groups": cfg.provider_groups(&s.groups),
+        })).collect::<Vec<_>>(),
+        "consume": cfg.consume.iter().map(|c| serde_json::json!({
+            "name": c.name,
+            "local_bind": c.local_bind.to_string(),
+            "group": cfg.consumer_group(c.group.as_deref()),
+        })).collect::<Vec<_>>(),
+        // `local_bind` is what was *requested*; the port actually bound
+        // (which matters when it was 0) lives under
+        // `runtime.consumers.<name>.local_addr`.
+        "ssh_forward": cfg.ssh_forward.iter().map(|s| serde_json::json!({
+            "name": s.name,
+            "local_bind": s.local_bind.to_string(),
+            "user": s.user,
+            "keepalive_secs": s.keepalive_secs,
+            "group": cfg.consumer_group(s.group.as_deref()),
+        })).collect::<Vec<_>>(),
+        "runtime": snapshot,
+    })
+}
+
+fn print_document(out: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(out).unwrap_or_else(|_| "{}".into())
+    );
+}
+
+/// Print the probe document (`status --probe`, and the deprecated
+/// `run --status`) and return its exit code.
+pub fn print_status(
+    cfg: &ClientConfig,
+    node_id: &str,
+    config_path: &Path,
+    snapshot: &RuntimeSnapshot,
+    uptime_ms: u64,
+) -> ExitCode {
+    let out = status_document(
+        cfg,
+        node_id,
+        snapshot,
+        &StatusMeta {
+            config_path: &config_path.display().to_string(),
+            version: env!("CARGO_PKG_VERSION"),
+            generated_at_ms: now_ms(),
+            uptime_ms,
+            source: "probe",
+        },
+    );
+    print_document(&out);
+    exit_code(snapshot)
+}
+
+/// Print the document reconstructed from a state file and return its exit
+/// code. `fallback_config_path` is only used when the writer did not know its
+/// config path (an embedder calling [`crate::run`]).
+pub fn print_state_status(
+    cfg: &ClientConfig,
+    state: &ClientState,
+    fallback_config_path: &Path,
+) -> ExitCode {
+    let config_path = state
+        .config_path
+        .clone()
+        .unwrap_or_else(|| fallback_config_path.display().to_string());
+    let uptime_ms = now_ms()
+        .saturating_sub(state.started_at_ms)
+        .try_into()
+        .unwrap_or(0u64);
+    let out = status_document(
+        cfg,
+        &state.node_id,
+        &state.runtime,
+        &StatusMeta {
+            config_path: &config_path,
+            version: &state.version,
+            generated_at_ms: state.generated_at_ms,
+            uptime_ms,
+            source: "state_file",
+        },
+    );
+    print_document(&out);
+    exit_code(&state.runtime)
+}
+
+/// Print the human status block, or only the control summary line when
+/// `quiet`. `group` narrows the per-group lines to one joined group.
+///
+/// No colour and no terminal-width logic: the output is stable enough to paste
+/// into a bug report or grep.
+pub fn print_status_human(
+    cfg: &ClientConfig,
+    node_id: &str,
+    version: &str,
+    config_path: &Path,
+    snapshot: &RuntimeSnapshot,
+    group: Option<&str>,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    if let Some(want) = group
+        && !snapshot.groups.contains_key(want)
+    {
+        anyhow::bail!(
+            "group {:?} is not joined by this config (joined: {:?})",
+            want,
+            snapshot.groups.keys().collect::<Vec<_>>()
+        );
+    }
+
+    let summary = control_summary(cfg, snapshot);
+    if quiet {
+        println!("{summary}");
+        return Ok(());
+    }
+
+    println!("meshly-core {version}   node {}", short_node_id(node_id));
+    println!("config  {}", config_path.display());
+    println!("{summary}");
+    for g in snapshot.groups.values() {
+        if group.is_some_and(|want| want != g.name) {
+            continue;
+        }
+        println!(
+            "group   {}  {}  {} peers",
+            g.name,
+            g.control.state.as_str(),
+            g.peers.len()
+        );
+    }
+    let auth = if snapshot.auth.signed_in {
+        format!(
+            "signed in as {} (plan {})",
+            snapshot.auth.user_id.as_deref().unwrap_or("unknown"),
+            snapshot.auth.plan.as_deref().unwrap_or("free")
+        )
+    } else {
+        "not signed in".to_string()
+    };
+    println!("auth    {auth}");
+    Ok(())
+}
+
+/// One control summary line: state plus the configured/observed counts.
+fn control_summary(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> String {
+    let providers = cfg.expose.len() + cfg.static_services.len() + cfg.ssh.len();
+    // Peers are keyed by NodeID, so one node in two groups counts once.
+    let peers: std::collections::BTreeSet<&str> = snapshot
+        .groups
+        .values()
+        .flat_map(|g| g.peers.iter().map(|p| p.node_id.as_str()))
+        .collect();
+    format!(
+        "control {}   {} groups · {} consumers · {} providers · {} peers",
+        snapshot.control.state.as_str(),
+        snapshot.groups.len(),
+        snapshot.consumers.len(),
+        providers,
+        peers.len()
+    )
+}
+
+/// First eight characters of a NodeID, for the one-line header.
+fn short_node_id(node_id: &str) -> String {
+    if node_id.chars().count() <= 8 {
+        return node_id.to_string();
+    }
+    let head: String = node_id.chars().take(8).collect();
+    format!("{head}…")
+}
+
+/// Where a reader is told to look when there is no usable state file.
+const STATE_REMEDY: &str = "start `meshly-core-client run`, or pass `--probe`";
+
+/// Last written state of a running client engine.
+///
+/// Written beside the identity key by [`watch_state_file`] on every run,
+/// embedders included. It exists so `status` and `peers` can observe a live
+/// client without binding a second endpoint on the same NodeID (see
+/// `AGENTS.md`, "Server and clients share the default
+/// `<config_dir>/meshly/identity.key`").
+///
+/// Contains only the redacted [`RuntimeSnapshot`]: no `scope_key`, password or
+/// `data_key` is ever stored here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientState {
+    pub schema: u32,
+    pub pid: u32,
+    pub started_at_ms: i64,
+    pub node_id: String,
+    pub version: String,
+    /// The config file the engine was started with, when the caller knew it.
+    pub config_path: Option<String>,
+    pub generated_at_ms: i64,
+    pub runtime: RuntimeSnapshot,
+}
+
+/// State file path for one identity file: same directory, identity stem plus
+/// `-state.json` (`identity.key` becomes `identity-state.json`).
+///
+/// Different identity files in different directories never share a state
+/// file, so two clients on one host do not overwrite each other's status.
+pub fn state_file_path_for_identity(identity_file: &Path) -> Result<PathBuf> {
+    let parent = identity_file
+        .parent()
+        .with_context(|| format!("identity path has no parent: {}", identity_file.display()))?;
+    let stem = identity_file
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!(
+                "identity path has no file stem: {}",
+                identity_file.display()
+            )
+        })?;
+    Ok(parent.join(format!("{}-state.json", stem.to_string_lossy())))
+}
+
+/// State file path from a config's `identity_path`, or the default identity
+/// location when it is unset.
+///
+/// Read-only: this never generates a key and never adopts a legacy one.
+pub fn state_file_path(identity_path: Option<&Path>) -> Result<PathBuf> {
+    match identity_path {
+        Some(path) => state_file_path_for_identity(path),
+        None => state_file_path_for_identity(&meshly_core_common::default_key_file_path()?),
+    }
+}
+
+/// Write one state file atomically (`0600`, no half-written JSON).
+pub fn write_state(path: &Path, state: &ClientState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("serialize client state")?;
+    crate::write_file_atomic(path, &bytes)
+        .with_context(|| format!("write client state {}", path.display()))
+}
+
+/// Read the state file, refusing a missing, stale or dead-process one.
+///
+/// There is deliberately no silent fallback to a probe: booting a second
+/// endpoint on the same identity can evict the live client's control session
+/// (see `AGENTS.md` gotchas), so the operator is told to start `run` or to pass
+/// `--probe` explicitly.
+pub fn read_state(path: &Path) -> Result<ClientState> {
+    read_state_at(path, SystemTime::now(), STATE_MAX_AGE)
+}
+
+fn read_state_at(path: &Path, now: SystemTime, max_age: Duration) -> Result<ClientState> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("no client state file at {}; {STATE_REMEDY}", path.display())
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat client state {}", path.display()));
+        }
+    };
+
+    let written = meta
+        .modified()
+        .with_context(|| format!("read mtime of {}", path.display()))?;
+    let age = now.duration_since(written).unwrap_or_default();
+    if age > max_age {
+        bail!(
+            "client state file {} is stale (written {:.0}s ago, limit {}s); {STATE_REMEDY}",
+            path.display(),
+            age.as_secs_f64(),
+            max_age.as_secs()
+        );
+    }
+
+    let bytes =
+        std::fs::read(path).with_context(|| format!("read client state {}", path.display()))?;
+    let state: ClientState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse client state {}", path.display()))?;
+    if state.schema != STATE_SCHEMA {
+        bail!(
+            "client state file {} has schema {}, this client understands {}; {STATE_REMEDY}",
+            path.display(),
+            state.schema,
+            STATE_SCHEMA
+        );
+    }
+    if !pid_alive(state.pid) {
+        bail!(
+            "client state file {} names pid {} which is not running; {STATE_REMEDY}",
+            path.display(),
+            state.pid
+        );
+    }
+    Ok(state)
+}
+
+/// Whether `pid` is a live process.
+///
+/// Unix probes with `kill -0` (signal 0: permission/liveness check, no signal
+/// delivered). Other platforms rely on the mtime staleness check; no extra
+/// dependency is worth a Windows-only process API for an advisory file.
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        // If the probe itself cannot run, assume alive rather than declaring a
+        // healthy client dead.
+        .map(|status| status.success())
+        .unwrap_or(true)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Rewrite the state file immediately on a snapshot change and every
+/// [`STATE_WRITE_INTERVAL`], until `cancel` fires.
+///
+/// Every engine run writes one, embedded or CLI: there is no config key, because
+/// the file always sits beside the identity key. An embedder calling
+/// [`crate::run`] therefore leaves a `...-state.json` next to its identity too;
+/// that is how `status` observes a process without a second endpoint.
+pub(crate) async fn watch_state_file(
+    status: Arc<RuntimeStatus>,
+    path: PathBuf,
+    node_id: String,
+    config_path: Option<PathBuf>,
+    started_at_ms: i64,
+    cancel: CancellationToken,
+) {
+    let mut ticker = tokio::time::interval(STATE_WRITE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `interval`'s first tick is immediate; the loop writes before waiting.
+    ticker.tick().await;
+    loop {
+        let state = ClientState {
+            schema: STATE_SCHEMA,
+            pid: std::process::id(),
+            started_at_ms,
+            node_id: node_id.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            config_path: config_path.as_deref().map(|p| p.display().to_string()),
+            generated_at_ms: now_ms(),
+            runtime: status.snapshot().await,
+        };
+        if let Err(e) = write_state(&path, &state) {
+            tracing::warn!(error = %e, "could not write the client state file");
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {}
+            _ = status.changed() => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_state(pid: u32) -> ClientState {
+        ClientState {
+            schema: STATE_SCHEMA,
+            pid,
+            started_at_ms: now_ms() - 1_000,
+            node_id: "ab".repeat(32),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            config_path: Some("/tmp/client.toml".to_string()),
+            generated_at_ms: now_ms(),
+            runtime: RuntimeSnapshot {
+                control: ControlStatus {
+                    state: ControlState::Registered,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn state_file_sits_beside_the_identity() {
+        let dir = Path::new("meshly");
+        assert_eq!(
+            state_file_path_for_identity(&dir.join("identity.key")).unwrap(),
+            dir.join("identity-state.json")
+        );
+        // Different identity files must not share one state file.
+        assert_ne!(
+            state_file_path_for_identity(&dir.join("a.key")).unwrap(),
+            state_file_path_for_identity(&dir.join("b.key")).unwrap()
+        );
+    }
+
+    #[test]
+    fn write_state_is_atomic_private_and_readable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity-state.json");
+        write_state(&path, &sample_state(std::process::id())).expect("write state");
+
+        // Exactly one file: the temporary in the same directory was renamed.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read state dir")
+            .collect();
+        assert_eq!(entries.len(), 1, "a temporary file survived the write");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "state file must be 0600");
+        }
+
+        let back = read_state(&path).expect("read state");
+        assert_eq!(back.node_id, "ab".repeat(32));
+        assert_eq!(back.runtime.control.state, ControlState::Registered);
+    }
+
+    #[test]
+    fn stale_mtime_is_rejected_with_the_remedy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity-state.json");
+        write_state(&path, &sample_state(std::process::id())).expect("write state");
+
+        let written = std::fs::metadata(&path).unwrap().modified().expect("mtime");
+        let err = read_state_at(
+            &path,
+            written + STATE_MAX_AGE + Duration::from_secs(1),
+            STATE_MAX_AGE,
+        )
+        .expect_err("a stale state file must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("stale"), "{message}");
+        assert!(message.contains("--probe"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_pid_is_rejected() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived process");
+        let pid = child.id();
+        child.wait().expect("reap it");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity-state.json");
+        write_state(&path, &sample_state(pid)).expect("write state");
+
+        let err = read_state(&path).expect_err("a dead pid must be refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("not running"), "{message}");
+        assert!(message.contains("--probe"), "{message}");
+    }
+
+    #[test]
+    fn live_pid_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("identity-state.json");
+        write_state(&path, &sample_state(std::process::id())).expect("write state");
+        read_state(&path).expect("this test process is alive");
+    }
+
+    #[test]
+    fn state_contains_no_credentials() {
+        let runtime = RuntimeSnapshot {
+            control: ControlStatus {
+                state: ControlState::Registered,
+                ..Default::default()
+            },
+            groups: [(
+                "home".to_string(),
+                GroupStatus {
+                    name: "home".to_string(),
+                    kind: "derived".to_string(),
+                    scope_key_prefix: "g1:abcd1234".to_string(),
+                    control: ControlStatus {
+                        state: ControlState::Registered,
+                        last_error: Some("registration refused".to_string()),
+                        ..Default::default()
+                    },
+                    peers: vec![PeerStatus {
+                        node_id: "cd".repeat(32),
+                        label: "peer".to_string(),
+                        services: vec![PeerServiceStatus {
+                            name: "ssh".to_string(),
+                            kind: "ssh".to_string(),
+                            requires_service_secret: true,
+                        }],
+                    }],
+                },
+            )]
+            .into(),
+            consumers: [(
+                "svc".to_string(),
+                ConsumerStatus {
+                    state: ConsumerState::Failed,
+                    group: Some("home".to_string()),
+                    kind: Some("ssh".to_string()),
+                    mode: Some("relay".to_string()),
+                    last_error: Some("dial failed".to_string()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            publishers: [(
+                "web".to_string(),
+                PublisherStatus {
+                    state: PublisherState::Published,
+                    uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_string()),
+                    public_url: Some("https://web.example".to_string()),
+                    last_error: None,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let state = ClientState {
+            runtime,
+            ..sample_state(std::process::id())
+        };
+        let bytes = serde_json::to_vec(&state).expect("serialize state");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("parse state");
+
+        assert_no_credential_keys(&value);
+        // The redacted prefix is allowed; a full key name is not.
+        let raw = String::from_utf8(bytes).expect("utf-8");
+        assert!(!raw.contains("\"scope_key\""), "{raw}");
+        assert!(!raw.contains("\"data_key\""), "{raw}");
+        assert!(!raw.contains("\"password\""), "{raw}");
+    }
+
+    fn assert_no_credential_keys(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    assert_ne!(key, "scope_key", "state file leaked a scope key");
+                    assert_ne!(key, "data_key", "state file leaked a data key");
+                    assert_ne!(key, "password", "state file leaked a password");
+                    assert_no_credential_keys(nested);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_credential_keys(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn control_state_lowercase_matches_serialisation() {
+        for state in [
+            ControlState::Unregistered,
+            ControlState::Registering,
+            ControlState::Registered,
+            ControlState::Reconnecting,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::String(state.as_str().to_string())
+            );
+        }
+    }
 
     #[tokio::test]
     async fn snapshot_includes_preconfigured_consumers() {

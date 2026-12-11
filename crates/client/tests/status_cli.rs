@@ -1,0 +1,224 @@
+//! `status` subcommand wiring: JSON shape, exit codes, and the deprecated
+//! `run --status` forwarder.
+//!
+//! Everything here is offline: the "server" is a freshly generated NodeID that
+//! nothing answers on, and the other cases never boot the engine, so no test
+//! needs a live control plane.
+
+#![cfg(feature = "cli")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use meshly_core_client::status::{
+    ClientState, ControlState, ControlStatus, RuntimeSnapshot, state_file_path,
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_meshly-core-client");
+
+fn temp_home() -> tempfile::TempDir {
+    tempfile::tempdir().expect("tempdir")
+}
+
+fn cli(args: &[&str], home: &Path) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env("HOME", home)
+        // Keep `dirs` predictable on Linux too.
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        // A developer's real credential must not change these outcomes.
+        .env_remove("MESHLY_AUTH_TOKEN")
+        .output()
+        .expect("run meshly-core-client")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Generate a real NodeID with the `id` helper, so the config passes parsing
+/// and the engine fails to *reach* the server rather than to understand it.
+fn fresh_node_id(home: &Path) -> String {
+    let identity = home.join("server-identity.key");
+    let out = Command::new(BIN)
+        .args(["id", "--quiet", "--identity"])
+        .arg(&identity)
+        .output()
+        .expect("run meshly-core-client id");
+    assert!(out.status.success(), "{}", stderr(&out));
+    String::from_utf8(out.stdout)
+        .expect("stdout is utf-8")
+        .trim()
+        .to_string()
+}
+
+/// A valid, filled-in config pointed at a NodeID nothing is listening on.
+fn unreachable_config(home: &Path) -> PathBuf {
+    let config = home.join("client.toml");
+    let identity = home.join("client-identity.key");
+    // Windows paths need their backslashes escaped inside a TOML string.
+    let identity = identity.display().to_string().replace('\\', "\\\\");
+    let body = format!(
+        "server_node_id = \"{}\"\n\n\
+         [common]\n\
+         identity_path = \"{}\"\n\n\
+         [[join]]\n\
+         name = \"offline\"\n\
+         password = \"offline-test-password\"\n\n\
+         [[consume]]\n\
+         name = \"probe\"\n\
+         local_bind = \"127.0.0.1:0\"\n",
+        fresh_node_id(home),
+        identity,
+    );
+    std::fs::write(&config, body).expect("write client.toml");
+    config
+}
+
+#[test]
+fn unreachable_server_reports_degraded_json() {
+    let home = temp_home();
+    let config = unreachable_config(home.path());
+    let out = cli(
+        &[
+            "status",
+            "-c",
+            config.to_str().unwrap(),
+            "--probe",
+            "--json",
+            "--timeout-secs",
+            "2",
+        ],
+        home.path(),
+    );
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
+    assert_eq!(doc["healthy"], false, "{doc}");
+    assert!(doc["state"].is_string(), "state must be present: {doc}");
+    assert_eq!(doc["schema"], 1, "{doc}");
+    assert_eq!(doc["source"], "probe", "{doc}");
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"), "{doc}");
+    assert_eq!(doc["config_path"], config.display().to_string(), "{doc}");
+}
+
+#[test]
+fn state_file_answers_without_a_server() {
+    let home = temp_home();
+    let config = unreachable_config(home.path());
+    let identity = home.path().join("client-identity.key");
+    let state_path = state_file_path(Some(&identity)).expect("state file path");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_millis() as i64;
+    let state = ClientState {
+        schema: 1,
+        pid: std::process::id(),
+        started_at_ms: now - 4_000,
+        node_id: "ab".repeat(32),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        config_path: Some(config.display().to_string()),
+        generated_at_ms: now,
+        runtime: RuntimeSnapshot {
+            control: ControlStatus {
+                state: ControlState::Registered,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("serialize state"),
+    )
+    .expect("write state file");
+
+    let out = cli(
+        &["status", "-c", config.to_str().unwrap(), "--json"],
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
+    assert_eq!(doc["source"], "state_file", "{doc}");
+    assert_eq!(doc["healthy"], true, "{doc}");
+    assert_eq!(doc["state"], "registered", "{doc}");
+    assert_eq!(doc["config_path"], config.display().to_string(), "{doc}");
+    assert!(
+        doc["uptime_ms"].as_u64().expect("uptime_ms") >= 4_000,
+        "{doc}"
+    );
+}
+
+#[test]
+fn missing_state_file_is_an_error_not_a_silent_probe() {
+    let home = temp_home();
+    let config = unreachable_config(home.path());
+    let out = cli(
+        &["status", "-c", config.to_str().unwrap(), "--json"],
+        home.path(),
+    );
+
+    assert!(!out.status.success(), "stderr: {}", stderr(&out));
+    assert!(out.stdout.is_empty(), "no document on a hard error");
+    let err = stderr(&out);
+    assert!(err.contains("no client state file"), "{err}");
+    assert!(err.contains("--probe"), "{err}");
+}
+
+#[test]
+fn config_that_is_not_filled_in_exits_78() {
+    let home = temp_home();
+    let config = home.path().join("empty.toml");
+    // Valid TOML, but the validator reports "config defines no ...", which the
+    // supervisor contract maps to EX_CONFIG.
+    std::fs::write(&config, "").expect("write empty config");
+
+    let out = cli(
+        &["status", "-c", config.to_str().unwrap(), "--json"],
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(78), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn run_status_is_deprecated_but_still_reports() {
+    let home = temp_home();
+    let config = unreachable_config(home.path());
+    let out = cli(
+        &[
+            "run",
+            "-c",
+            config.to_str().unwrap(),
+            "--status",
+            "--status-timeout-secs",
+            "2",
+        ],
+        home.path(),
+    );
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("deprecated"),
+        "the old spelling must say so on stderr: {}",
+        stderr(&out)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("--status still prints the JSON document");
+    assert_eq!(doc["healthy"], false, "{doc}");
+}
+
+#[test]
+fn json_and_quiet_together_are_a_usage_error() {
+    let home = temp_home();
+    let out = cli(&["status", "--json", "--quiet"], home.path());
+    assert_eq!(out.status.code(), Some(64), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cannot be used with"),
+        "clap should explain the conflict: {}",
+        stderr(&out)
+    );
+}
