@@ -156,6 +156,11 @@ pub fn build(
             "listen": h.listen.to_string(),
             "base_domain": h.base_domain,
             "tls": h.tls_enabled(),
+            // Control-plane discovery: whether this server answers on the apex
+            // domain, and the URL a client would fetch. `false` means a client
+            // must be given an explicit `[server].node_id`.
+            "discovery": h.discovery,
+            "discovery_url": h.discovery_url(),
             // Origin authentication: mTLS first, `trusted_proxy_cidrs` is the
             // fallback. The label names the trust bundle, never its content.
             "require_client_cert": h.require_client_cert,

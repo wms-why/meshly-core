@@ -13,7 +13,9 @@
 #   5. install     user/dirs, binary (.new + mv), the CF CA, server.toml
 #   6. systemd     unit, daemon-reload, enable, restart, wait for the ingress
 #   7. caddy       install the snippet, import/reload or print the one line
-#   8. self-check  plain HTTP curl must reach meshly (404 for an unknown uuid)
+#   8. self-check  plain HTTP curl must reach meshly: 404 for an unknown uuid,
+#                  400 without a Host, and 200 on the apex discovery document
+#                  whose node_id equals this host's `id --quiet`
 #
 # Topology it installs (see deploy/README.md for the picture):
 #
@@ -1022,6 +1024,37 @@ ri_selfcheck() {
     *) die "a request WITHOUT a Host header got HTTP ${no_host:-none}, expected 400.
        meshly must reject anything it cannot resolve from the Host label." ;;
   esac
+
+  # Control-plane discovery on the apex Host: this is the exact request a client
+  # with no configuration makes (`[server] url` and nothing else). A 200 whose
+  # node_id is not this host's identity would hand every fresh client a pin it
+  # can never connect to, so both halves are asserted.
+  # `$'\n'` so the status code is the last line even though the JSON body is
+  # one line of its own.
+  local newline=$'\n'
+  disc="$($SUDO curl -sS --max-time 10 -w "${newline}%{http_code}" \
+    -H "Host: $BASE_DOMAIN" \
+    "http://$chost:$port/.well-known/meshly-control.json" 2>/dev/null)" ||
+    die "the discovery request to http://$chost:$port/.well-known/meshly-control.json failed.
+       - is the service up? journalctl -u meshly-core-server -n 50 --no-pager
+       - does $CONF have [http] with listen = $LISTEN?"
+  disc_code="${disc##*${newline}}"
+  disc_body="${disc%${newline}*}"
+  [ "$disc_code" = "200" ] || die "expected HTTP 200 for /.well-known/meshly-control.json on the
+       apex host $BASE_DOMAIN, got $disc_code.
+       Check that [http].discovery is not false in $CONF and that [http].base_domain is
+       $BASE_DOMAIN: the endpoint is served only on the bare base domain."
+  disc_node="$(printf '%s' "$disc_body" |
+    sed -n 's/.*"node_id"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n1)"
+  [ -n "$disc_node" ] || die "the discovery document carries no canonical node_id:
+       $disc_body"
+  want_node="$(as_meshly "$BIN" id --quiet -c "$CONF" 2>/dev/null)" ||
+    die "meshly-core-server id --quiet -c $CONF failed (as user meshly)"
+  [ "$disc_node" = "$want_node" ] || die "the discovery document advertises node_id
+       $disc_node, but this host's identity is $want_node.
+       Clients would pin $disc_node and then fail to connect: check that the service runs with
+       the identity in $CONF ([common].identity_path)."
+  ok "discovery: 200 on the apex, node_id matches this host's identity"
 
   out="$(as_meshly "$BIN" --status -c "$CONF" 2>/dev/null)" ||
     die "meshly-core-server --status -c $CONF failed (as user meshly)"

@@ -65,3 +65,11 @@ trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]
 # The scheme visitors actually use. TLS is terminated by Caddy/Cloudflare, so
 # this stays "https" even though this listener is plaintext.
 # public_scheme = "https"
+
+# Control-plane discovery. A client configured with nothing but
+# `[server] url = "https://${MESHLY_BASE_DOMAIN}"` fetches
+# `/.well-known/meshly-control.json` here to learn this server's NodeID, and
+# pins it on first use. This is the only resource served on the apex domain;
+# every other apex path is a 404, and the wildcard tunnels are unaffected.
+# Set it to false only if clients should be onboarded with an explicit NodeID.
+discovery = true

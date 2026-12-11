@@ -74,6 +74,32 @@ drop.
 - **Audit log**: source IP, first 8 uuid chars, service, status, request and
   response bytes, duration. Never the full uuid, never payload.
 
+### Discovery on the apex domain
+
+`Host` decides the route before the uuid is parsed:
+
+| `Host` | Route |
+| --- | --- |
+| `{base_domain}` (the apex) | `GET`/`HEAD /.well-known/meshly-control.json` → the discovery document; every other path → 404; every other method → 405 + `Allow: GET, HEAD` |
+| `{uuid}.{base_domain}` | the public tunnel, unchanged |
+| anything else, or no `Host` | 400, and `[http].discovery = false` makes the apex answer 404 instead |
+
+The document is built **once at startup** (`server/src/discovery.rs`) and held
+in memory with its `ETag`, so the request path touches no disk: either a
+generated single-entry v1 document for this server (`node_id`, `region`,
+`public_addrs`, `relay_url` from `[http]`), or — with
+`[http].discovery_payload_path` — an externally produced payload served **byte
+for byte**, because re-serialising it would invalidate an offline Ed25519
+signature over its canonical bytes. The server never holds that signing key.
+
+The 200 carries `Content-Type: application/json; charset=utf-8`,
+`Cache-Control: public, max-age=300` and `ETag: "<sha256-prefix>"`; a matching
+`If-None-Match` yields a 304 with the same validators and no body. Discovery
+requests pass the same per-IP token bucket as a visitor request, so the endpoint
+cannot be used to amplify traffic. A client that fetches it pins the advertised
+`node_id`: `PinMismatch` and `TofuMismatch` are refused, never retried with a
+fresh identity (see `docs/connection-architecture.md` §4).
+
 ### `AuthRelay` on the tunnel
 
 The ingress opens a bi-stream to the provider on `meshly-core/<service>`

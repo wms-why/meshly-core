@@ -93,7 +93,8 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame as BodyFrame, Incoming, SizeHint};
 use hyper::header::{
-    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, UPGRADE,
+    ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+    IF_NONE_MATCH, UPGRADE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Version};
@@ -111,11 +112,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
+use meshly_core_common::discovery::{WELL_KNOWN_CONTROL_PATH, etag_matches};
 use meshly_core_common::handshake::{HandshakeError, relay_open_handshake};
 use meshly_core_common::net::IpCidr;
 use meshly_core_common::tunnel::BiStream;
 use meshly_core_common::uuid::validate_public_uuid;
 
+use crate::discovery::DiscoveryPayload;
 use crate::registry::{PublishedEndpoint, ServerState};
 
 /// Boxed body error: `hyper::Error`, `io::Error` and everything else the
@@ -342,6 +345,11 @@ pub struct HttpIngress {
     require_client_cert: bool,
     /// Hard per-request wall-clock cap.
     max_request: Duration,
+    /// The discovery document served on the bare `base_domain`, if enabled.
+    ///
+    /// Built once at startup (see [`crate::discovery`]): the request path
+    /// clones a `Bytes` and an `ETag`, never touching disk.
+    discovery: Option<Arc<DiscoveryPayload>>,
 }
 
 /// Bind the ingress and serve until `cancel` fires.
@@ -350,16 +358,59 @@ pub struct HttpIngress {
 /// logged and forgotten, because one bad client must never take the listener
 /// down.
 ///
-/// `policy` is shared with the control/relay gating points; the ingress reads
-/// it per request so policy updates apply immediately.
+/// [`IngressOptions`] carries the validated `[http]` section, the per-endpoint
+/// limits, the policy engine shared with the control/relay gating points (read
+/// per request, so an update applies immediately) and this server's identity.
+/// The identity is passed explicitly rather than read off `state`: it is what
+/// the discovery document publishes, and the document must describe the process
+/// that is actually serving.
 pub async fn run(
     state: Arc<ServerState>,
     pool: Arc<ProviderConnPool>,
-    cfg: HttpConfig,
-    policies: Vec<PublishPolicyConfig>,
-    policy: Arc<PolicyEngine>,
+    options: IngressOptions,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let listen = options.http.listen;
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("bind public ingress {listen}"))?;
+    serve(listener, state, pool, options, cancel).await
+}
+
+/// Everything the ingress needs besides its listener, the shared registry and
+/// the connection pool.
+///
+/// One struct rather than five positional arguments: the pieces come from
+/// different places in startup (config, licence-gated policy, identity), and a
+/// swapped pair of `Arc`s would still compile.
+pub struct IngressOptions {
+    /// `[http]`, already validated.
+    pub http: HttpConfig,
+    /// `[[publish]]` per-endpoint limits.
+    pub policies: Vec<PublishPolicyConfig>,
+    /// The policy engine shared with the control and relay gating points.
+    pub policy: Arc<PolicyEngine>,
+    /// This server's identity: what the discovery document publishes.
+    pub node_id: EndpointId,
+}
+
+/// [`run`] on an already-bound listener: the caller owns the port.
+///
+/// Split so a test (or a supervisor that pre-binds) can learn the address from
+/// `local_addr()` and still get the production accept loop.
+pub async fn serve(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    pool: Arc<ProviderConnPool>,
+    options: IngressOptions,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let IngressOptions {
+        http: cfg,
+        policies,
+        policy,
+        node_id,
+    } = options;
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(cert), Some(key)) => {
             if cfg.require_client_cert {
@@ -396,6 +447,24 @@ pub async fn run(
     let base_domain = cfg.base_domain.to_ascii_lowercase();
     let limits = Arc::new(build_limits(&policies, policy));
     let trusted_proxies = cfg.trusted_proxies();
+    // One document, built once: `[http].discovery = false` means the apex
+    // answers 404 like any other non-tunnel host.
+    let discovery = if cfg.discovery {
+        Some(crate::discovery::payload_for(&cfg, &node_id)?)
+    } else {
+        None
+    };
+    if let Some(payload) = &discovery {
+        info!(
+            source = payload.source().label(),
+            etag = payload.etag(),
+            bytes = payload.body().len(),
+            well_known = WELL_KNOWN_CONTROL_PATH,
+            "public ingress: control-plane discovery enabled on the apex domain"
+        );
+    } else {
+        info!("public ingress: [http].discovery = false; the apex domain serves 404");
+    }
     if require_client_cert {
         info!(
             client_ca = cfg.client_ca_label(),
@@ -418,11 +487,9 @@ pub async fn run(
         trusted_proxies,
         require_client_cert,
         max_request: cfg.max_request(),
+        discovery,
     });
 
-    let listener = TcpListener::bind(cfg.listen)
-        .await
-        .with_context(|| format!("bind public ingress {}", cfg.listen))?;
     let local = listener.local_addr().unwrap_or(cfg.listen);
     info!(
         listen = %local,
@@ -592,6 +659,14 @@ impl HttpIngress {
             }
         };
 
+        // The bare base domain is the control plane's discovery endpoint, not a
+        // uuid route. Handled before [`Self::route`] so an apex request cannot
+        // be reported as an unknown uuid (400): the apex exists, and saying so
+        // is the point of the document.
+        if let Some(response) = self.apex_response(&req) {
+            return response;
+        }
+
         let route = match self.route(&req) {
             Ok(r) => r,
             Err(status) => {
@@ -655,6 +730,54 @@ impl HttpIngress {
             audit,
         };
         self.forward(req, &route, guard, idle, trusted_proxy).await
+    }
+
+    /// Handle a request addressed to the bare `base_domain`.
+    ///
+    /// `None` means "not the apex", and the uuid path continues untouched.
+    /// On the apex the only resource is the discovery document: every other
+    /// path is a 404 (the apex has no tunnel routes and must not look like a
+    /// bad host), and any method other than `GET`/`HEAD` on the document is a
+    /// 405 with `Allow`.
+    fn apex_response(&self, req: &Request<Incoming>) -> Option<Response<RespBody>> {
+        let host = single_host(req.headers()).ok()?;
+        if !is_apex_host(host, &self.base_domain) {
+            return None;
+        }
+        Some(self.serve_apex(req))
+    }
+
+    fn serve_apex(&self, req: &Request<Incoming>) -> Response<RespBody> {
+        // The same request shapes the uuid path refuses: a proxy-form request
+        // line, `CONNECT`, or an upgrade must not reach anything here either.
+        if req.method() == Method::CONNECT
+            || req.uri().scheme().is_some()
+            || req.uri().authority().is_some()
+            || req.headers().contains_key(UPGRADE)
+        {
+            return fixed_error(StatusCode::BAD_REQUEST);
+        }
+        // Path first: a wrong path stays 404 even with a wrong method, so the
+        // response does not advertise that a document lives here.
+        let Some(payload) = &self.discovery else {
+            return fixed_error(StatusCode::NOT_FOUND);
+        };
+        if req.uri().path() != WELL_KNOWN_CONTROL_PATH {
+            return fixed_error(StatusCode::NOT_FOUND);
+        }
+        let head_only = match *req.method() {
+            Method::GET => false,
+            Method::HEAD => true,
+            _ => return method_not_allowed(),
+        };
+        let if_none_match = req
+            .headers()
+            .get(IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok());
+        if etag_matches(if_none_match, payload.etag()) {
+            return not_modified(payload);
+        }
+        discovery_response(payload, head_only)
     }
 
     /// Parse the Host header and resolve it to a published endpoint.
@@ -1175,6 +1298,16 @@ fn uuid_from_host(host: &str, base_domain: &str) -> Option<String> {
     Some(label.to_string())
 }
 
+/// Whether `host` names the bare base domain rather than a uuid under it.
+///
+/// Same normalisation as [`uuid_from_host`]: port ignored, case folded, a
+/// trailing dot rejected (one name, one spelling). `mesh.example.com.` is not
+/// the apex here, it is an unknown host — which keeps DNS-canonicalisation
+/// quirks from silently changing which route a request takes.
+fn is_apex_host(host: &str, base_domain: &str) -> bool {
+    strip_port(host).is_some_and(|bare| bare.to_ascii_lowercase() == base_domain)
+}
+
 /// Strip a `:port` suffix. IPv6 literals are not valid public hosts (the
 /// public name is always `{uuid}.{domain}`), so bracketed forms are rejected.
 fn strip_port(host: &str) -> Option<&str> {
@@ -1333,6 +1466,7 @@ fn fixed_error(status: StatusCode) -> Response<RespBody> {
     let text = match status {
         StatusCode::BAD_REQUEST => "bad request\n",
         StatusCode::NOT_FOUND => "not found\n",
+        StatusCode::METHOD_NOT_ALLOWED => "method not allowed\n",
         StatusCode::NOT_IMPLEMENTED => "not implemented\n",
         StatusCode::PAYLOAD_TOO_LARGE => "payload too large\n",
         StatusCode::TOO_MANY_REQUESTS => "too many requests\n",
@@ -1342,6 +1476,66 @@ fn fixed_error(status: StatusCode) -> Response<RespBody> {
         _ => "error\n",
     };
     simple(status, text)
+}
+
+// ---------------------------------------------------------------------------
+// Control-plane discovery on the apex domain
+// ---------------------------------------------------------------------------
+
+/// How long a proxy or client may reuse the document without revalidating.
+///
+/// Matches `[http]`'s generated `ttl_secs`; a client that honours the header
+/// and one that honours the document agree on when to refresh.
+const DISCOVERY_CACHE_CONTROL: &str = "public, max-age=300";
+
+/// `405` with the methods the endpoint does accept.
+fn method_not_allowed() -> Response<RespBody> {
+    let mut resp = fixed_error(StatusCode::METHOD_NOT_ALLOWED);
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+    resp
+}
+
+/// `200 OK` with the document (or just its headers, for `HEAD`).
+///
+/// `Content-Length` is always the full document length, including for `HEAD`:
+/// a client uses it to size its read even when it never asks for the body.
+fn discovery_response(payload: &DiscoveryPayload, head_only: bool) -> Response<RespBody> {
+    let body = if head_only {
+        Bytes::new()
+    } else {
+        payload.body().clone()
+    };
+    let mut resp = Response::new(
+        Full::new(body)
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed(),
+    );
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    set_header(headers, "content-type", "application/json; charset=utf-8");
+    set_header(headers, "cache-control", DISCOVERY_CACHE_CONTROL);
+    set_header(headers, "etag", payload.etag());
+    set_header(
+        headers,
+        "content-length",
+        &payload.body().len().to_string(),
+    );
+    resp
+}
+
+/// `304 Not Modified`: the validators only, and no body at all.
+fn not_modified(payload: &DiscoveryPayload) -> Response<RespBody> {
+    let mut resp = Response::new(
+        Full::new(Bytes::new())
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed(),
+    );
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    let headers = resp.headers_mut();
+    set_header(headers, "cache-control", DISCOVERY_CACHE_CONTROL);
+    set_header(headers, "etag", payload.etag());
+    resp
 }
 
 fn simple(status: StatusCode, text: &'static str) -> Response<RespBody> {

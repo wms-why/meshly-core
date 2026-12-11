@@ -1,8 +1,8 @@
 //! meshly-core-server entry point.
 
 use meshly_core_server::{
-    admin, audit, cli, control, ctl, http, license, policy, pool, registry, relay, self_update,
-    status, store,
+    admin, audit, cli, control, ctl, http, identity, invite, license, policy, pool, registry, relay,
+    self_update, status, store,
 };
 
 use std::path::{Path, PathBuf};
@@ -93,6 +93,15 @@ async fn real_main() -> Result<ExitCode> {
     // document.
     if let Some(Command::Status(args)) = &cli.command {
         return run_status(args, &cli.config).await;
+    }
+    // `id` and `invite` print one pasteable line each: an identity or a code.
+    // A tracing subscriber on stdout would corrupt both, so they are dispatched
+    // here too (and `id` must work with no config at all).
+    if let Some(Command::Id(args)) = &cli.command {
+        return run_id_command(args, &cli.config);
+    }
+    if let Some(Command::Invite(args)) = &cli.command {
+        return run_invite_command(args, &cli.config);
     }
 
     // The old top-level flag keeps working for one release. It is the offline
@@ -308,12 +317,17 @@ async fn real_main() -> Result<ExitCode> {
         Some(hcfg) => {
             let state = state.clone();
             let pool = conn_pool.clone();
-            let policies = cfg.publish.clone();
+            let options = http::IngressOptions {
+                http: hcfg,
+                policies: cfg.publish.clone(),
+                policy,
+                node_id: server_endpoint_id,
+            };
             let cancel = tokio_util::sync::CancellationToken::new();
             Some((
                 cancel.clone(),
                 tokio::spawn(async move {
-                    if let Err(e) = http::run(state, pool, hcfg, policies, policy, cancel).await {
+                    if let Err(e) = http::run(state, pool, options, cancel).await {
                         tracing::error!(err = %e, "public HTTP ingress stopped with an error");
                     }
                 }),
@@ -498,6 +512,71 @@ async fn run_status_live(args: &cli::StatusArgs, config_path: &Path) -> Result<E
     } else {
         ExitCode::from(1)
     })
+}
+
+/// `meshly-core-server id`: this server's NodeID, plus its key path.
+///
+/// No config is required: on a fresh host this is how an operator learns both
+/// the identity and the location to paste into `[common].identity_path`.
+fn run_id_command(args: &cli::IdArgs, config_path: &Path) -> Result<ExitCode> {
+    let key_path = identity::resolve_path(args.identity.as_deref(), config_path)?;
+    let (secret_key, key_path) = identity::load(&key_path)?;
+    print!(
+        "{}",
+        identity::format(&secret_key.public(), &key_path, args.base32, args.quiet)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `meshly-core-server invite`: one pasteable code, built from this server.
+///
+/// The heavy lifting (choose fields, enforce the zero-knowledge password rule,
+/// encode, render) is in [`meshly_core_server::invite`]; this reads stdin when
+/// asked and prints.
+fn run_invite_command(args: &cli::InviteArgs, config_path: &Path) -> Result<ExitCode> {
+    let cfg = ServerConfig::load(config_path)
+        .with_context(|| format!("load config {}", config_path.display()))?;
+    // An invite names *this* control plane, so it must carry this server's key,
+    // resolved exactly the way `id` and startup resolve it.
+    let key_path = identity::resolve_path(None, config_path)?;
+    let (secret_key, _) = identity::load(&key_path)?;
+
+    let password = if args.password_stdin {
+        Some(read_password_stdin()?)
+    } else {
+        args.password.clone()
+    };
+    let request = invite::InviteRequest {
+        url: args.url.clone(),
+        no_url: args.no_url,
+        addrs: args.addrs.clone(),
+        relay: args.relay.clone(),
+        label: args.label.clone(),
+        group: args.group.clone(),
+        password,
+    };
+    let text = invite::compose(&cfg, &secret_key.public(), &request, args.format)?;
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// First line of stdin, without its terminator.
+///
+/// `--password-stdin` exists so a group password does not appear in `ps` or in
+/// shell history; refusing an empty line keeps an accidental empty password
+/// from producing an unusable invite code.
+fn read_password_stdin() -> Result<String> {
+    use std::io::BufRead as _;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("read the group password from stdin")?;
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    if line.is_empty() {
+        anyhow::bail!("--password-stdin read an empty line; the group password is required");
+    }
+    Ok(line)
 }
 
 /// `status --offline`: the resolved-config document, built the way startup

@@ -89,7 +89,7 @@ hex.workspace = true
 dirs.workspace = true
 # Unpadded RFC 4648 base32 for `id --base32` / `node_id_base32`; the same
 # encoding iroh's `PublicKey: FromStr` accepts.
-data-encoding = "2"
+data-encoding.workspace = true
 qrcode = { version = "0.14.1", default-features = false, features = ["image", "svg"], optional = true }
 rqrr = { version = "0.11.0", default-features = false, features = ["img"], optional = true }
 base64.workspace = true

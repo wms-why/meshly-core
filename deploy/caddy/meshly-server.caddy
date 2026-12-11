@@ -14,7 +14,15 @@
 # `trust_pool file` spelling of its trust anchor (the deploy script renders
 # the older `trusted_ca_cert_file` name for 2.5–2.8). Verified with Caddy
 # 2.11.9.
-*.${MESHLY_BASE_DOMAIN} {
+
+# Both names, one block. The apex (`meshly-server.mysoul.fun`) exists for
+# exactly one resource — `GET /.well-known/meshly-control.json`, the
+# control-plane discovery document a client reads when it is configured with
+# nothing but `[server] url = "https://<base_domain>"`. Every other apex path is
+# a 404 from meshly: the apex is not a tunnel host, and answering "unknown
+# uuid" there would leak the difference. The wildcard keeps the public tunnels
+# (`{uuid}.<base_domain>`) exactly as they were.
+${MESHLY_BASE_DOMAIN}, *.${MESHLY_BASE_DOMAIN} {
 	# --- hop 1: Cloudflare -> Caddy (Authenticated Origin Pulls) -----------
 	#
 	# The zone has `tls_client_auth` on, so Cloudflare presents a certificate
@@ -42,9 +50,11 @@
 		}
 	}
 	#
-	# Certificate for the wildcard name itself. Caddy's default is ACME with
+	# Certificate for the apex *and* the wildcard. Caddy's default is ACME with
 	# the HTTP challenge, which works for a single name but not for `*.`; a
-	# wildcard needs DNS-01 (a provider plugin) or an origin certificate.
+	# wildcard needs DNS-01 (a provider plugin) or an origin certificate whose
+	# SANs cover both names — `*.example.com` does not cover `example.com`, so a
+	# wildcard-only certificate fails the discovery request on the apex.
 	# With Cloudflare SSL mode "Full (strict)" use a Cloudflare Origin
 	# Certificate: save the PEM pair and put the paths right after `tls`:
 	#
@@ -64,9 +74,10 @@
 	# address plus `trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]` in
 	# server.toml — that is what makes `CF-Connecting-IP` believable.
 	reverse_proxy http://${MESHLY_HTTP_LISTEN} {
-		# meshly resolves the public uuid from the leftmost label of the Host
-		# header and answers 400 to anything else — it has no route by path or
-		# by upstream address, so this header is the entire routing input.
+		# meshly resolves the request from the Host header alone: the bare
+		# base domain is the discovery endpoint, `{uuid}.{base}` is a tunnel, and
+		# anything else is a 400. It has no route by path or by upstream address,
+		# so this header is the entire routing input.
 		# Caddy's HTTP transport rewrites Host to the upstream address on its
 		# own (observed on 2.11.9: the backend saw `Host: 127.0.0.1:8443` and
 		# every request became a 400), so pass the visitor's Host through

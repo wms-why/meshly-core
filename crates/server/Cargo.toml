@@ -44,6 +44,11 @@ rustls-pemfile.workspace = true
 tempfile = "3"
 # Admin request signature verification.
 ed25519-dalek.workspace = true
+# `meshly-core-server id --base32`.
+data-encoding.workspace = true
+# `meshly-core-server invite --format qr | svg` (no `image` feature: the server
+# renders to a terminal or an SVG document, never to a raster file).
+qrcode.workspace = true
 
 [dev-dependencies]
 meshly-core-test-support.workspace = true

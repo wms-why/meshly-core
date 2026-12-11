@@ -167,7 +167,7 @@ pub async fn run_with_auth(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, None).await
+    run_inner(config, auth, cancel, events, None, None, None).await
 }
 
 /// [`run_with_auth`] that also records where the config came from.
@@ -184,7 +184,7 @@ pub async fn run_with_auth_and_config_path(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, config_path).await
+    run_inner(config, auth, cancel, events, None, config_path, None).await
 }
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
@@ -209,6 +209,33 @@ pub async fn run_with_address_lookup(
         events,
         Some(lookup),
         None,
+        None,
+    )
+    .await
+}
+
+/// Test-only variant of [`run`] that also pins the discovery cache file.
+///
+/// The production resolver writes `server-cache.json` under the platform
+/// config directory; a test that exercised discovery against that path would
+/// read and overwrite a real user's TOFU pins. Everything else is the
+/// production path — this only says *where* the cache lives.
+#[doc(hidden)]
+pub async fn run_with_discovery_options(
+    config: ClientConfig,
+    discovery: crate::discovery::DiscoveryOptions,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+) -> Result<()> {
+    run_inner(
+        config,
+        crate::auth::AuthCredential::None,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        Some(discovery),
     )
     .await
 }
@@ -665,6 +692,9 @@ async fn run_inner(
     events: mpsc::Sender<ClientEvent>,
     address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
     config_path: Option<PathBuf>,
+    // Embedders and cross-crate tests may point the resolver at a specific
+    // cache file / trust roots; `None` uses the platform defaults.
+    discovery_options: Option<crate::discovery::DiscoveryOptions>,
 ) -> Result<()> {
     let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
@@ -678,9 +708,11 @@ async fn run_inner(
     // One resolution, at startup: discovery only runs for a target that has a
     // URL. A self-hosted `[server].node_id` resolves without touching the
     // network at all (see `crate::discovery`).
-    let control_plane = crate::discovery::resolve(&target)
-        .await
-        .context("resolve the control plane")?;
+    let control_plane = match discovery_options {
+        Some(options) => crate::discovery::resolve_with(&target, &options).await,
+        None => crate::discovery::resolve(&target).await,
+    }
+    .context("resolve the control plane")?;
     let server_node_id = control_plane.endpoint_id()?;
     let server_addr = control_plane.endpoint_addr()?;
     info!(

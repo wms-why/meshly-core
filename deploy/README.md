@@ -139,15 +139,29 @@ On the host (`root@192.243.115.247`):
 3. SSH key access as root, or a passwordless-sudo user
    (`ssh root@host true` must succeed without a prompt; the script is
    non-interactive on purpose).
-4. In the Cloudflare zone: `*.meshly-server.mysoul.fun` proxied (orange
-   cloud) to this host, and Authenticated Origin Pulls on — this is what makes
-   Cloudflare present the origin-pull certificate. Nothing else is configured
-   on the Cloudflare side (no IP list).
-5. Decide how Caddy gets a certificate for `*.meshly-server.mysoul.fun`:
-   - SSL mode **Full (strict)** → install a Cloudflare Origin Certificate on
-     the host and add its paths to the `tls` block (`deploy/caddy/meshly-server.caddy`
-     shows the exact two lines);
+4. In the Cloudflare zone, **both** names proxied (orange cloud) to this host:
+   - `meshly-server.mysoul.fun` (the apex) — serves the control-plane
+     discovery document at `/.well-known/meshly-control.json`, and 404 for
+     every other path;
+   - `*.meshly-server.mysoul.fun` — the public tunnels, unchanged
+     (`{uuid}.meshly-server.mysoul.fun`).
+
+   Authenticated Origin Pulls stays on for both: it is what makes Cloudflare
+   present the origin-pull certificate. Nothing else is configured on the
+   Cloudflare side (no IP list).
+5. Decide how Caddy gets a certificate that covers **the apex and the
+   wildcard** (`meshly-server.mysoul.fun` *and* `*.meshly-server.mysoul.fun`):
+   - SSL mode **Full (strict)** → install a Cloudflare Origin Certificate whose
+     SANs include both names on the host, and add its paths to the `tls` block
+     (`deploy/caddy/meshly-server.caddy` shows the exact two lines). A
+     wildcard-only certificate fails the apex: Cloudflare validates the origin
+     certificate against the name the visitor asked for, and `*.example.com`
+     does not match `example.com`;
    - SSL mode **Full** → nothing to do, Caddy's internal CA is accepted.
+
+   Caddy's site block lists both names (`${MESHLY_BASE_DOMAIN},
+   *.${MESHLY_BASE_DOMAIN}`), so one block serves the document and the
+   tunnels; the routing decision is meshly's, from the `Host` header.
 
 The deploy script then creates, on the host only:
 
@@ -211,9 +225,18 @@ and requires **404**. A 404 means the request reached meshly over the plaintext
 loopback hop and only the uuid was unknown; a connection error means the bind
 address, the port or `[http]` do not line up. It then repeats the request with
 **no `Host` header** and requires **400**, which proves the Host label is still
-the only routing input, and finally asserts that `meshly-core-server --status`
-reports `"tls": false` and a `trusted_proxy_cidrs` list containing
-`127.0.0.1/32`.
+the only routing input. It then fetches the control-plane document on the apex:
+
+```sh
+curl -sS -H 'Host: <base_domain>' \
+     http://127.0.0.1:8443/.well-known/meshly-control.json
+```
+
+and requires **200** with a `node_id` equal to `meshly-core-server id --quiet`
+on that host — the same request a client with no configuration makes, so a
+mismatch would hand every fresh client an identity it can never connect to.
+Finally it asserts that `meshly-core-server --status` reports `"tls": false`
+and a `trusted_proxy_cidrs` list containing `127.0.0.1/32`.
 
 The main Caddyfile must `import /etc/caddy/meshly-server.caddy` once. If it does
 not, the script installs the snippet but does not touch the Caddyfile (unless

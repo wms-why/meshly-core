@@ -6,6 +6,7 @@
 //! `ctl`'s target flags and actions live in [`crate::ctl_args`] and are
 //! re-exported here, so this file stays a flat list of top-level verbs.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
@@ -83,6 +84,22 @@ pub enum Command {
         #[command(subcommand)]
         action: LicenseAction,
     },
+
+    /// Print this server's NodeID (and identity key path).
+    ///
+    /// Works before `server.toml` exists: with no config the default identity
+    /// location is used, and a missing key is generated. `--quiet` prints the
+    /// bare NodeID — the value a self-hosted client puts in
+    /// `[server].node_id`.
+    Id(IdArgs),
+
+    /// Print an invite code (`meshly2.…`) a client can import.
+    ///
+    /// Without `--group` the code says "connect to this control plane";
+    /// with `--group` it also carries a `[[join]]` credential. A group code
+    /// needs the group's plaintext password, which only a static `[[group]]`
+    /// or `--password-stdin` can provide — never a runtime scope key.
+    Invite(InviteArgs),
 
     /// Talk to a running server's admin control plane.
     Ctl(CtlArgs),
@@ -162,4 +179,84 @@ pub enum LicenseAction {
         #[arg(long, alias = "license-path")]
         path: Option<PathBuf>,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct IdArgs {
+    /// Identity key file; overrides `[common].identity_path` and the default
+    /// `<config_dir>/meshly/identity.key`.
+    #[arg(long)]
+    pub identity: Option<PathBuf>,
+
+    /// Print unpadded base32 instead of canonical lowercase hex.
+    #[arg(long)]
+    pub base32: bool,
+
+    /// Print only the NodeID, with no key path or labels.
+    #[arg(long)]
+    pub quiet: bool,
+}
+
+/// `meshly-core-server invite`: build a `meshly2.` code from this server.
+#[derive(Args)]
+pub struct InviteArgs {
+    /// Control-plane Discovery URL to embed, e.g. `https://mesh.example.com`.
+    ///
+    /// Defaults to `https://<[http].base_domain>` when this server publishes a
+    /// discovery document.
+    #[arg(long, conflicts_with = "no_url")]
+    pub url: Option<String>,
+
+    /// Never embed a URL: an identity-only code for a server reachable by
+    /// NodeID and optional `--addr` hints.
+    #[arg(long)]
+    pub no_url: bool,
+
+    /// Direct `ip:port` hint a client may dial first; repeatable.
+    ///
+    /// Defaults to `[http].public_addrs`.
+    #[arg(long = "addr", value_name = "IP:PORT")]
+    pub addrs: Vec<SocketAddr>,
+
+    /// Custom iroh relay URL; defaults to `[http].relay_url`.
+    #[arg(long)]
+    pub relay: Option<String>,
+
+    /// Human-readable name shown by the importing client.
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Emit a `kind = "group"` code for this `[[group]]`.
+    #[arg(long)]
+    pub group: Option<String>,
+
+    /// Group password. Ends up in `ps` output, so prefer `--password-stdin`.
+    #[arg(long, conflicts_with = "password_stdin", requires = "group")]
+    pub password: Option<String>,
+
+    /// Read the group password from the first line of stdin.
+    #[arg(long, requires = "group")]
+    pub password_stdin: bool,
+
+    /// Output shape: the bare code, a `meshly import` command, or a QR code.
+    #[arg(long, value_enum, default_value = "uri")]
+    pub format: crate::invite::InviteFormat,
+}
+
+/// Redacting `Debug`: `--password` is a bearer credential and an arg struct
+/// that lands in a log must not print it.
+impl std::fmt::Debug for InviteArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteArgs")
+            .field("url", &self.url)
+            .field("no_url", &self.no_url)
+            .field("addrs", &self.addrs)
+            .field("relay", &self.relay)
+            .field("label", &self.label)
+            .field("group", &self.group)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_stdin", &self.password_stdin)
+            .field("format", &self.format)
+            .finish()
+    }
 }
