@@ -6,8 +6,11 @@
 //!
 //! Storage location:
 //! - Linux:   `$XDG_CONFIG_HOME/meshly/identity.key` (default `~/.config/meshly/identity.key`)
-// - macOS:   `$HOME/Library/Application Support/meshly-core/identity.key`
-// - Windows: `%APPDATA%/meshly-core/identity.key`
+//! - macOS:   `$HOME/Library/Application Support/meshly/identity.key`
+//! - Windows: `%APPDATA%\meshly\identity.key`
+//!
+//! `config_dir` comes from the `dirs` crate: on Windows that is the known
+//! Roaming AppData folder (not the `APPDATA` environment variable).
 //!
 //! Installs from before 0.1.4 kept it in `<config_dir>/meshly-core/`; see
 //! [`adopt_legacy_file`] for how an existing key is carried over instead of
