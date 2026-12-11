@@ -791,7 +791,8 @@ $status_out
     printf '\n    ---------------------------------------------------------------\n'
     printf '    First install: identity key created at %s\n' "$IDENTITY"
     printf '    NodeID: %s\n' "$node"
-    printf '    Write it down — clients put it in server_node_id.\n'
+    printf '    Write it down; clients pin it as [server].node_id.\n'
+    printf '    An invite code for one client: meshly-core-server invite --no-url\n'
     printf '    ---------------------------------------------------------------\n\n'
   elif [ -n "$node" ]; then
     note "NodeID: $node"

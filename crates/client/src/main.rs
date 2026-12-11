@@ -16,12 +16,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use meshly_core_client::cli::{
-    AuthAction, AuthArgs, ChannelChoice, Cli, Command, ConfigAction, ConfigArgs, IdArgs, LoginArgs,
-    LogoutArgs, PairAction, PairArgs, PairDecodeArgs, PairFormat, PairShowArgs, PeersArgs, RunArgs,
+    AuthAction, AuthArgs, ChannelChoice, Cli, Command, ConfigAction, ConfigArgs, IdArgs,
+    ImportArgs, LoginArgs, LogoutArgs, PairAction, PairArgs, PairDecodeArgs, PairFormat,
+    PairShowArgs, PeersArgs, RunArgs, ServerAction, ServerArgs, ServerResetArgs, ServerSetArgs,
+    ServerStatusArgs, ServerTrustArgs,
     StatusArgs,
 };
+use meshly_core_client::profile::Profile;
 use meshly_core_client::{
-    ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, decode, decode_image,
+    ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, control_plane, decode,
+    decode_image, import,
 };
 use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_NOT_READY};
 use tokio::sync::mpsc;
@@ -96,6 +100,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Command::Pair(args) => {
             run_pair(args)?;
+        }
+        Command::Import(args) => {
+            run_import(args)?;
+        }
+        Command::Server(args) => {
+            run_server(args).await?;
         }
         Command::Peers(args) => {
             run_peers(args).await?;
@@ -423,6 +433,101 @@ fn run_config(args: ConfigArgs) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `meshly-core-client import <code|file|->`.
+///
+/// The codec, the merge rules, the confirmations and the redaction all live in
+/// the library ([`meshly_core_client::import`]); this only maps flags.
+fn run_import(args: ImportArgs) -> Result<()> {
+    let mut profile = Profile::open(args.config.as_deref())?;
+    let outcome = import::run(
+        &mut profile,
+        &import::ImportOptions {
+            source: args.source,
+            bind: args.bind,
+            dry_run: args.dry_run,
+            yes: args.yes,
+            switch_server: args.switch_server,
+        },
+    )?;
+    print!("{}", outcome.render());
+    Ok(())
+}
+
+/// `meshly-core-client server {set,reset,status,trust}`.
+///
+/// One family for one decision: which control plane this client dials, and
+/// whether a changed identity is acceptable. `trust` is the only verb that
+/// touches the network.
+async fn run_server(args: ServerArgs) -> Result<()> {
+    match args.action {
+        ServerAction::Set(args) => run_server_set(args),
+        ServerAction::Reset(args) => run_server_reset(args),
+        ServerAction::Status(args) => run_server_status(args),
+        ServerAction::Trust(args) => run_server_trust(args).await,
+    }
+}
+
+fn run_server_set(args: ServerSetArgs) -> Result<()> {
+    let mut profile = Profile::open(args.config.as_deref())?;
+    let changes = control_plane::set(
+        &mut profile,
+        &control_plane::SetOptions {
+            target: args.target,
+            pin: args.pin,
+            region: args.region,
+            addrs: args.addr,
+            relay: args.relay,
+        },
+    )?;
+    println!("wrote {}", profile.path().display());
+    for line in changes {
+        println!("  {line}");
+    }
+    println!("next: run `{} run` to connect", command_name());
+    Ok(())
+}
+
+fn run_server_reset(args: ServerResetArgs) -> Result<()> {
+    let mut profile = Profile::open(args.config.as_deref())?;
+    let changes = control_plane::reset(&mut profile)?;
+    for line in changes {
+        println!("{line}");
+    }
+    println!("config: {}", profile.path().display());
+    Ok(())
+}
+
+fn run_server_status(args: ServerStatusArgs) -> Result<()> {
+    let profile = Profile::open(args.config.as_deref())?;
+    let status = control_plane::status(
+        &profile,
+        &control_plane::StatusOptions {
+            cache_path: args.cache,
+        },
+    )?;
+    if args.json {
+        // stdout is the data channel: `status --json` must parse on its own.
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        print!("{}", status.render());
+    }
+    Ok(())
+}
+
+async fn run_server_trust(args: ServerTrustArgs) -> Result<()> {
+    let profile = Profile::open(args.config.as_deref())?;
+    let report = control_plane::trust(
+        &profile,
+        &control_plane::TrustOptions {
+            cache_path: args.cache,
+            yes: args.yes,
+        },
+    )
+    .await?;
+    print!("{}", report.render());
+    Ok(())
 }
 
 async fn run_client(cli: RunArgs) -> Result<ExitCode> {

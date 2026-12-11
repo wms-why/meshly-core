@@ -37,40 +37,44 @@ Binaries land in `target/release/`:
 
 ## Quick start
 
-1. **Print the server's NodeID** (run on the host where `meshly-core-server` will run):
-
-   ```bash
-   ./target/release/meshly-core-client id
-   # -> meshly-core node id: <64 hex chars>
-   ```
-
-2. **Start the server**:
+1. **Start the server**:
 
    ```bash
    ./target/release/meshly-core-server -c ./examples/server.toml
    ```
 
-3. **Start a client** on a host that has the actual service to expose:
+2. **Get one invite code** on the server host. A code carries the control
+   plane, and optionally a group or a single service:
 
    ```bash
-   # Edit client-A.toml: paste the server's NodeID into server_node_id,
-   # and confirm [common].identity_path points to a file distinct from
-   # the server's. Default in the example is "./keys/provider.key".
-   ./target/release/meshly-core-client -c ./examples/client-A.toml
+   ./target/release/meshly-core-server invite --group homelab --password-stdin
+   # -> meshly2.…          (read the password from the first line of stdin)
    ```
 
-4. **Start a consumer client** that wants to reach the exposed service:
+   `--format cmd` prints the whole `meshly import …` command, `--format qr`
+   prints a scannable code. With no `--group`, the code names the control
+   plane alone.
+
+3. **Import it** on the client, then run:
 
    ```bash
-   # Edit client-B.toml similarly.
-   ./target/release/meshly-core-client -c ./examples/client-B.toml
+   ./target/release/meshly-core-client import meshly2.…
+   ./target/release/meshly-core-client run
    ```
 
-5. **Verify**:
+   `import` prints what it wrote, with every password and secret shown as
+   `<hidden>`. `--dry-run` shows the same report, validates the config the same
+   way, and asks nothing — a preview replaces nothing.
+
+4. **Verify** the consumer side, once a service is imported:
 
    ```bash
-   curl http://127.0.0.1:19090/    # Should hit host-A's local 18081
+   curl http://127.0.0.1:19090/    # the proxy's local_bind, not the backend
    ```
+
+Nothing above needs `-c`: see *Config lookup* below. The official control
+plane is the default, so a client with no `[server]` block just works; see
+*Connecting to a server* for the self-hosted cases.
 
 ### Config lookup
 
@@ -83,9 +87,76 @@ Binaries land in `target/release/`:
 
 `meshly-core-client config init` writes a fully commented template to the
 second location (never overwriting an existing file), and `config path` prints
-the file that would be used. A file that is still the untouched template makes
+the file that would be used. `import` and `server set` create the file if it is
+missing, and merge into it if it exists. A file that is still the untouched template makes
 `run` exit **78** (`EX_CONFIG`) instead of starting a client that does nothing;
 the packaged autostart launcher retries on exactly that code.
+
+## Connecting to a server
+
+A client has exactly one control plane, named by the `[server]` table. Three
+shapes cover every deployment:
+
+| Deployment | Config | Identity comes from |
+| --- | --- | --- |
+| official (default) | no `[server]` table at all | the built-in default URL |
+| self-hosted with a domain | `[server] url = "https://mesh.mycorp.com"` | `https://mesh.mycorp.com/.well-known/meshly-control.json` |
+| self-hosted, no domain | `[server] node_id = "<64 hex>"` (+ optional `addrs` / `relay_url`) | the pinned NodeID; no HTTP at all |
+
+The first fetch of a self-hosted document is **trust-on-first-use**: the
+fingerprint is stored in `server-cache.json` (`<config_dir>/meshly/`), and any
+later document that names a different NodeID is refused rather than followed.
+Offline, the cached document is used until it expires. `[server].addrs` and
+`[server].relay_url` are dial hints for a server whose relay/DNS view has not
+converged yet; `[server].region` selects an entry when one document offers
+several.
+
+Two commands keep this honest, and both are safe to run at any time:
+
+```bash
+meshly-core-client server status            # mode, URL, pin, cache entry, live source
+meshly-core-client server status --json     # the same, for a script
+meshly-core-client server trust             # accept a *changed* fingerprint
+```
+
+`server trust` fetches the document, prints the old and the new 64-hex
+fingerprint, and — only after a `y` (`--yes` when stdin is not a terminal) —
+writes the new pin, recorded as `tofu`: a human comparison is not a signature.
+It is the one command that can move a pin; the engine itself never does. A `[server].node_id` (or `--pin`) still outranks the cache:
+change it with `server set <url> --pin <id>`.
+
+```bash
+meshly-core-client server set https://mesh.mycorp.com     # discovery
+meshly-core-client server set https://mesh.mycorp.com --pin <64 hex>
+meshly-core-client server set <64 hex> --addr 203.0.113.7:11204
+meshly-core-client server reset                          # back to the official default
+```
+
+`server set` replaces the whole `[server]` block, so pass `--region` / `--addr`
+/ `--relay` again if you want to keep them. It also clears the legacy top-level
+`server_node_id`, which is the same pin spelled the old way and must not appear
+alongside `[server].node_id`.
+
+### Importing an invite code
+
+```bash
+meshly-core-client import meshly2.…                  # the code itself
+meshly-core-client import ./invite.txt               # a file holding one
+meshly-core-client import ./qr.png                   # a screenshot of the QR
+echo 'meshly2.…' | meshly-core-client import -       # stdin
+```
+
+What gets written depends on the code: a `scheme = "server"` code writes
+`[server]`; a `"group"` code adds `[[join]]`; a `"service"` code adds `[[join]]`
+(unless the server still hands out a legacy group token) and one `[[consume]]`
+entry whose `local_bind` is `--bind`, else the code's suggestion, else
+`127.0.0.1:0`.
+
+A code that names a **different self-hosted** control plane is refused, and
+both sides are printed; `--switch-server` applies it anyway and keeps the
+services already configured. Replacing an existing group password or service
+secret asks first (`--yes` to skip), because that silently breaks every peer
+using it. `meshly1.` codes from `pair show` still import.
 
 ## SSH forwarding
 
@@ -340,9 +411,10 @@ These are tracked from the v1 end-to-end smoke test on Windows
 
 5. **TOML field ordering matters with `[common]` subtables.** Keys
    placed after `[common.logging]` belong to that subtable. Keep
-   top-level fields (`server_node_id`, `group_token`, `[[expose]]`,
-   `[[consume]]`) before any `[common.*]` block, or use explicit
-   `[common]` blocks to reset context.
+   top-level fields (`group_token`, `[[expose]]`, `[[consume]]`) before any
+   `[common.*]` block, or use explicit `[common]` blocks to reset context.
+   `import` and `server set` write the file in a valid order themselves, so a
+   config they produced is never affected.
 
 ## v1 scope
 

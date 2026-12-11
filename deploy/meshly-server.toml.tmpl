@@ -11,8 +11,9 @@
 # placeholder here — rendering fails loudly on an undefined name rather than
 # writing a broken config.
 [common]
-# The identity key is what clients put in `server_node_id`. Every client must
-# use a *different* identity_path or they collide on NodeID.
+# The identity key is the NodeID clients pin as `[server].node_id` (or
+# `--pin`, or the invite code `meshly-core-server invite` prints). Every client
+# must use a *different* identity_path or they collide on NodeID.
 identity_path = "${MESHLY_STATE_DIR}/server.key"
 
 [common.logging]

@@ -307,16 +307,24 @@ pub fn decode(text: &str) -> Result<PairingPayload, PairError> {
 /// Decode a pairing payload out of a PNG or JPEG image.
 #[cfg(feature = "pair-image")]
 pub fn decode_image(bytes: &[u8]) -> Result<PairingPayload, PairError> {
+    let text = decode_image_text(bytes)?;
+    PairingPayload::decode(&text)
+}
+
+/// Read the *text* out of the first QR code in a PNG or JPEG image.
+///
+/// The codec is not the pairing format any more: one QR can carry a
+/// `meshly2.` invite for a server, a group or a service, so the caller decides
+/// what the string means. [`decode_image`] is the pairing-shaped wrapper.
+#[cfg(feature = "pair-image")]
+pub fn decode_image_text(bytes: &[u8]) -> Result<String, PairError> {
     let img = image::load_from_memory(bytes)?;
     let luma = img.to_luma8();
     let mut prepared = rqrr::PreparedImage::prepare(luma);
     let grids = prepared.detect_grids();
     for grid in &grids {
         if let Ok((_meta, content)) = grid.decode() {
-            let text: &str = content.as_str();
-            if let Ok(payload) = PairingPayload::decode(text) {
-                return Ok(payload);
-            }
+            return Ok(content.as_str().to_string());
         }
     }
     Err(PairError::NoQr)

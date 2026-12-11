@@ -17,6 +17,12 @@
 # Which control-plane server to use. Omit everything to connect to the official
 # control plane (the default: nothing else is needed to start).
 #
+# Two commands write this block for you, so you rarely edit it by hand:
+#   meshly-core-client import meshly2.…        # an invite from the server admin
+#   meshly-core-client server set <url|node-id>
+# and `meshly-core-client server status` reports what the client will dial, and
+# why.
+#
 # Self-hosted with a domain: the client fetches
 # https://<host>/.well-known/meshly-control.json and pins what it finds.
 #   [server]

@@ -39,6 +39,11 @@ path = "tests/config_cli.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "server_cli"
+path = "tests/server_cli.rs"
+required-features = ["cli"]
+
+[[test]]
 name = "update"
 path = "tests/update.rs"
 required-features = ["cli"]
@@ -63,6 +68,10 @@ cli = [
     "dep:tracing-subscriber",
     "dep:reqwest",
     "dep:rustls",
+    # `import` / `server` rewrite `client.toml`, which means serialising TOML.
+    # An embedder that only runs the engine never writes a profile, so the
+    # serializer stays behind the feature.
+    "dep:toml",
     "meshly-core-common/update",
     "pair-image",
     "discovery",
@@ -96,6 +105,8 @@ base64.workspace = true
 # Atomic `auth.json` persistence.
 tempfile = "3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }
+# `client.toml` serialisation for `import` / `server` (the `cli` feature).
+toml = { workspace = true, optional = true }
 # Login handoff + entitlement minting (HTTPS web endpoints).
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

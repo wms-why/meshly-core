@@ -15,6 +15,10 @@ pub mod auth;
 /// `Cli::try_parse_from` is testable without running an engine.
 #[cfg(feature = "cli")]
 pub mod cli;
+/// `meshly server {set,reset,status,trust}`: which control plane to dial, and
+/// whether a changed discovery fingerprint is accepted.
+#[cfg(feature = "cli")]
+pub mod control_plane;
 /// Config discovery (`client.toml` lookup order) and the `config init` template.
 pub mod config;
 /// Consumer engine internals, needed by the cross-crate end-to-end suites.
@@ -31,11 +35,17 @@ pub mod discovery;
 /// Provider handlers, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod expose;
+/// `meshly import`: apply an invite code to `client.toml`.
+#[cfg(feature = "cli")]
+pub mod import;
 pub mod pair;
 /// Provider helpers (the shared per-connection stream loop), needed by the
 /// cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod provider;
+/// Reading and writing `client.toml` without dropping what it already holds.
+#[cfg(feature = "cli")]
+pub mod profile;
 /// SSH provider handler, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod ssh;

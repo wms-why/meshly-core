@@ -35,6 +35,49 @@ back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
 `common::config`, which also re-exports every public section type so
 `meshly_core_common::config::<Type>` stays the one import path.
 
+## Control plane
+
+A client resolves exactly one control plane, from `[server]` in `client.toml`
+(`common::config::ClientConfig::resolved_server_target`, which also accepts the
+legacy top-level `server_node_id`). Three shapes and nothing else:
+
+| `[server]` | mode | identity |
+| --- | --- | --- |
+| absent | `official` | `defaults::default_server_url()`, fetched over discovery |
+| `url` (+ optional `pin`) | `self_hosted` | `GET {url}/.well-known/meshly-control.json` |
+| `node_id` only | `self_hosted` | the pin itself; `resolve` never opens a socket |
+
+`crates/client/src/discovery.rs` turns that target into a
+`ResolvedControlPlane` and says how: `source` is `live` (a document fetched and
+accepted now), `cached` (the fetch failed transiently, so the stored document is
+used until it expires) or `static` (no URL, nothing to fetch). `trust` is one of
+`pinned_by_config`, `verified_signature`, `tofu_first_use` or `tofu_matched` —
+and `tofu_mismatch` is an error, never a warning: a document that names a
+different NodeID than the one pinned in `server-cache.json` is refused. That
+fail-closed rule is why `meshly server trust` exists as a separate, explicit
+verb, and why it prints both fingerprints rather than asking a yes/no question
+about an identity the operator cannot see.
+
+Two failure modes are deliberately *not* symmetric. A transport failure (DNS,
+connect, timeout, 5xx) falls back to the cache. A 2xx response whose body is not
+a v1 document is a hard error — a captive portal or a proxy error page must
+never become the trust anchor.
+
+The bootstrap chain has a single source too: `defaults::default_server_url()` /
+`default_web_url()`, overridable with `MESHLY_DEFAULT_SERVER_URL` /
+`MESHLY_DEFAULT_WEB_URL` at runtime and with `option_env!` at build time. No
+other crate spells the production domain out — a test vector in
+`common::auth` pins the literal `https://meshly.link` on purpose, so an
+accidental default change breaks that test rather than the deployed binaries.
+
+`crates/client/src/profile.rs` is the only writer of `client.toml`.
+`import` and `server` mutate it through that type, which (a) starts from
+`ClientConfig::default()` when the file is missing or still the template, (b)
+validates a server-only file with `validate_server_target` instead of the full
+`validate()` — the "no section configured yet" state an invite legitimately
+leaves behind — and (c) writes with the scalars before the tables, because
+`toml` cannot emit a bare key after a table header.
+
 ## Binaries
 
 - `meshly-core-server` — control-plane registry + data-plane relay fallback.
@@ -47,6 +90,21 @@ back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
   `[[static]]` entry.
 - `meshly-core-client pair` — emit a pairing QR (legacy group token +
   per-service secret) for one published service, or read one back.
+- `meshly-core-client import <code|file|->` — apply an invite code to
+  `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
+  stdin. One code can carry the control plane, a group and a service, so this
+  is the whole setup for a self-hosted deployment that has no domain to type.
+  Nothing secret is printed; `--dry-run` renders the report, runs the same
+  merge-then-validate step, writes nothing and asks nothing, so it is safe to
+  pipe.
+- `meshly-core-client server {set,reset,status,trust}` — the control plane this
+  client dials. `set` writes `[server]` from a URL (identity by discovery) or a
+  NodeID (no HTTP), `reset` returns to the official default, `status` reports
+  mode, effective URL, config pin, cache entry and the live resolution source,
+  and `trust` accepts a *changed* discovery fingerprint after printing the old
+  and the new one, recording it as `tofu` — a human comparison verifies nothing,
+  so inheriting an earlier `signature` kind would be a lie. See
+  [Control plane](#control-plane).
 - `meshly-core-client peers -c <toml> [--group NAME]` — print each joined
   group's discovered peers and services from the running client's state file;
   `--probe` boots the engine briefly instead. Never prints passwords,

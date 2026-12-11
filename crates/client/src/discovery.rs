@@ -524,6 +524,26 @@ mod http {
 #[cfg(feature = "discovery")]
 use http::{FetchError, Fetched, fetch};
 
+/// Fetch the control-plane document at `base`, with no trust decision.
+///
+/// [`resolve`] refuses a document whose NodeID is not the one already pinned —
+/// which is exactly the situation `meshly server trust` has to *show* an
+/// operator before they accept it. So this shares the transport (redirect
+/// policy, timeout, `ETag`, schema validation) but returns the document instead
+/// of a verdict. A 2xx body that is not a v1 document is still a hard error, so
+/// `trust` can never pin something the engine would refuse to load.
+#[cfg(feature = "discovery")]
+pub async fn fetch_document(base: &str) -> Result<(DiscoveryDocument, Option<String>)> {
+    match fetch(base, None).await {
+        Ok(Fetched::Document { document, etag }) => Ok((document, etag)),
+        // The request carries no `If-None-Match`, so 304 is a broken server.
+        Ok(Fetched::NotModified) => Err(anyhow::anyhow!(
+            "{base} answered 304 Not Modified to an unconditional request"
+        )),
+        Err(err) => Err(anyhow::Error::new(err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
