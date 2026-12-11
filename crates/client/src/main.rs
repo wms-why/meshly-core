@@ -14,258 +14,38 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::Parser;
+use meshly_core_client::cli::{
+    AuthAction, AuthArgs, ChannelChoice, Cli, Command, ConfigAction, ConfigArgs, IdArgs, LoginArgs,
+    LogoutArgs, PairAction, PairArgs, PairDecodeArgs, PairFormat, PairShowArgs, PeersArgs, RunArgs,
+    StatusArgs,
+};
 use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, decode, decode_image,
 };
-use meshly_core_common::config::{ConfigError, EXIT_CONFIG_NOT_READY, ClientConfig};
+use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_NOT_READY};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "meshly-core-client",
-    about = "meshly-core client: expose local + consume remote services",
-    version
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Subcommand, Debug)]
-enum Command {
-    /// Print the local Iroh NodeID (loads or generates the identity key).
-    Id(IdArgs),
-    /// Run the client (default if no subcommand is given).
-    Run(RunArgs),
-    /// Print a fresh v4 uuid for a public endpoint (`uuid` in
-    /// `[[expose]]` / `[[static]]`). Writes nothing to disk.
-    Uuid,
-    /// Produce or read a pairing QR code for one exposed service.
-    Pair(PairArgs),
-    /// Print the peers and services discovered in each joined group.
-    ///
-    /// Runs the engine briefly (like `--status`), so it needs the same
-    /// reachable control plane. Passwords and `data_key`s are never printed.
-    Peers(PeersArgs),
-    /// Sign in to the managed control plane (browser handoff by default).
-    Login(LoginArgs),
-    /// Remove the stored credential (`auth.json`).
-    Logout(LogoutArgs),
-    /// Inspect the stored sign-in state.
-    Auth(AuthArgs),
-    /// Config file helper: write or locate this host's `client.toml`.
-    Config(ConfigArgs),
-    /// Update this binary from the published `meshly-core` release.
-    ///
-    /// Replaces the running executable in place and keeps the previous one as
-    /// `<binary>.bak`. Nothing is restarted: restart the client yourself (or let
-    /// its supervisor do it) to pick up the new version.
-    #[command(alias = "upgrade")]
-    Update(self_update::UpdateArgs),
-}
-
-#[derive(clap::Args, Debug)]
-struct PairArgs {
-    #[command(subcommand)]
-    action: PairAction,
-}
-
-#[derive(Subcommand, Debug)]
-enum PairAction {
-    /// Emit a pairing QR for one `[[expose]]` / `[[static]]` / `[[ssh]]` service.
-    ///
-    /// The pairing payload carries the group token and the per-service shared
-    /// secret in clear, so treat the output like a password: anyone who
-    /// photographs the QR owns the service until the secret is rotated.
-    Show(PairShowArgs),
-    /// Read a pairing payload from stdin or from an image file.
-    Decode(PairDecodeArgs),
-}
-
-#[derive(clap::Args, Debug)]
-struct PairShowArgs {
-    /// Path to the client TOML config holding the service. Defaults to
-    /// `client.toml` next to the binary, then `<config_dir>/meshly/client.toml`.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// Service name to pair. Defaults to the only published service.
-    #[arg(short, long)]
-    service: Option<String>,
-    /// Suggested `local_bind` to embed for the consumer. Must be loopback.
-    #[arg(long)]
-    bind: Option<String>,
-    /// Human-readable label embedded in the payload.
-    #[arg(long)]
-    label: Option<String>,
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = PairFormat::Svg)]
-    format: PairFormat,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum PairFormat {
-    /// Standalone SVG document.
-    Svg,
-    /// Half-block Unicode, for terminals.
-    Ansi,
-    /// PNG raster, for callers that need pixels rather than markup.
-    Png,
-    /// The bare payload string, no QR.
-    ///
-    /// This prints the group token and the per-service shared secret to
-    /// stdout in clear, where they land in shell history and scrollback. Use it
-    /// for scripting; use `svg` for anything a person will see.
-    Payload,
-}
-
-#[derive(clap::Args, Debug)]
-struct PairDecodeArgs {
-    /// PNG or JPEG image to decode. Omit to read the payload from stdin.
-    #[arg(short, long)]
-    image: Option<PathBuf>,
-}
-
-#[derive(clap::Args, Debug)]
-struct PeersArgs {
-    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
-    /// then `<config_dir>/meshly/client.toml`.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-
-    /// Only show this group (default: every joined group).
-    #[arg(long)]
-    group: Option<String>,
-
-    /// How long to wait for group discovery before printing what we have.
-    #[arg(long, default_value_t = 10)]
-    timeout_secs: u64,
-
-    /// Print the raw `RuntimeSnapshot` instead of just the peer list.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(clap::Args, Debug)]
-struct RunArgs {
-    /// Path to TOML config file. Defaults to `client.toml` next to the binary,
-    /// then `<config_dir>/meshly/client.toml`.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-
-    /// Print client status as JSON and exit.
-    ///
-    /// The client is started normally (endpoint bound, registration
-    /// spawned) and we wait up to `--status-timeout` seconds for the
-    /// control plane to reach a settled state (Registered or
-    /// Reconnecting) before printing and exiting. Exits 0 on
-    /// Registered, 1 otherwise.
-    #[arg(long)]
-    status: bool,
-
-    /// How long `--status` waits for the first control-plane state
-    /// change before giving up and printing whatever we have.
-    #[arg(long, default_value_t = 10)]
-    status_timeout_secs: u64,
-}
-
-#[derive(clap::Args, Debug)]
-struct LoginArgs {
-    /// Use this token instead of the browser handoff.
-    #[arg(long)]
-    token: Option<String>,
-    /// Web control plane base URL.
-    #[arg(long, default_value = meshly_core_client::auth::DEFAULT_WEB_URL)]
-    web_url: String,
-    /// Identity key file; defaults to `<config_dir>/meshly/identity.key`.
-    #[arg(long)]
-    identity: Option<PathBuf>,
-    /// Credential destination; defaults to `<config_dir>/meshly/auth.json`.
-    #[arg(long)]
-    auth_file: Option<PathBuf>,
-    /// Print the URL but do not try to open a browser.
-    #[arg(long)]
-    no_browser: bool,
-    /// Browser handoff timeout.
-    #[arg(long, default_value_t = 300)]
-    timeout_secs: u64,
-}
-
-#[derive(clap::Args, Debug)]
-struct LogoutArgs {
-    #[arg(long)]
-    auth_file: Option<PathBuf>,
-}
-
-#[derive(clap::Args, Debug)]
-struct AuthArgs {
-    #[command(subcommand)]
-    action: AuthAction,
-}
-
-#[derive(clap::Args, Debug)]
-struct ConfigArgs {
-    #[command(subcommand)]
-    action: ConfigAction,
-}
-
-#[derive(Subcommand, Debug)]
-enum ConfigAction {
-    /// Write the commented-out config template to the default location.
-    ///
-    /// Idempotent: an existing file is left alone unless `--force` is given,
-    /// so an installer can call this on every upgrade.
-    Init(ConfigInitArgs),
-    /// Print the config file `run` would use.
-    Path,
-}
-
-#[derive(clap::Args, Debug)]
-struct ConfigInitArgs {
-    /// Destination file; defaults to `<config_dir>/meshly/client.toml`.
-    #[arg(short, long)]
-    path: Option<PathBuf>,
-    /// Overwrite an existing file.
-    #[arg(long)]
-    force: bool,
-}
-#[derive(Subcommand, Debug)]
-enum AuthAction {
-    /// Print sign-in state (never the raw token).
-    Status(AuthStatusArgs),
-}
-
-#[derive(clap::Args, Debug)]
-struct AuthStatusArgs {
-    #[arg(long)]
-    identity: Option<PathBuf>,
-    #[arg(long)]
-    auth_file: Option<PathBuf>,
-    /// Machine-readable JSON.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(clap::Args, Debug)]
-struct IdArgs {
-    /// Path to identity key file. If omitted, uses `<config_dir>/meshly/identity.key`.
-    #[arg(short, long)]
-    identity: Option<PathBuf>,
-
-    /// Print NodeID in base32 instead of hex.
-    #[arg(long)]
-    base32: bool,
-
-    /// Print only the NodeID without labels (useful for piping).
-    #[arg(long)]
-    quiet: bool,
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
-    match dispatch(Cli::parse()).await {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // clap prints help/version to stdout, usage errors to stderr.
+            let _ = e.print();
+            return match e.kind() {
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    ExitCode::SUCCESS
+                }
+                // `EX_USAGE` from sysexits.h: a supervisor can tell a bad
+                // invocation apart from a runtime failure.
+                _ => ExitCode::from(64),
+            };
+        }
+    };
+    match dispatch(cli).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{}: error: {e:#}", command_name());
@@ -320,6 +100,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Peers(args) => {
             run_peers(args).await?;
         }
+        Command::Status(args) => {
+            return run_status(args).await;
+        }
         Command::Uuid => {
             println!("{}", meshly_core_common::new_public_uuid());
         }
@@ -333,7 +116,18 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             run_auth_status(args).await?;
         }
         Command::Update(args) => {
-            return self_update::run_update(args).await;
+            return self_update::run_update(self_update::UpdateArgs {
+                check: args.check,
+                version: args.version,
+                channel: match args.channel {
+                    ChannelChoice::Stable => self_update::ChannelChoice::Stable,
+                    ChannelChoice::Prerelease => self_update::ChannelChoice::Prerelease,
+                },
+                dry_run: args.dry_run,
+                yes: args.yes,
+                force: args.force,
+            })
+            .await;
         }
     }
 
@@ -526,8 +320,59 @@ impl std::fmt::Display for LoadError {
 
 /// Resolve the config path (see `meshly_core_client::config`) and load it.
 fn load_client_config(explicit: Option<&std::path::Path>) -> Result<ClientConfig, LoadError> {
+    load_client_config_with_path(explicit).map(|(cfg, _)| cfg)
+}
+
+/// [`load_client_config`] plus the resolved file, which `status` reports.
+fn load_client_config_with_path(
+    explicit: Option<&std::path::Path>,
+) -> Result<(ClientConfig, PathBuf), LoadError> {
     let path = meshly_core_client::config::resolve(explicit).map_err(LoadError::Missing)?;
-    ClientConfig::load(&path).map_err(LoadError::Config)
+    let cfg = ClientConfig::load(&path).map_err(LoadError::Config)?;
+    Ok((cfg, path))
+}
+
+/// Print the "configure me" advice and return the exit code a supervisor
+/// retries on.
+fn config_not_ready(e: &LoadError) -> ExitCode {
+    eprintln!("{}: {e}", command_name());
+    eprintln!(
+        "{}: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
+         an autostart supervisor retries, interactive use: `{} config init`",
+        command_name(),
+        command_name()
+    );
+    ExitCode::from(EXIT_CONFIG_NOT_READY)
+}
+
+/// Install the tracing subscriber for the config's log level.
+///
+/// Diagnostics go to stderr so stdout stays a data channel: `status --json`
+/// (and the deprecated `run --status`) must be parseable on their own.
+fn init_tracing(cfg: &ClientConfig) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(&cfg.common.logging.level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// Managed auth: env token wins, else the saved file.
+///
+/// Missing auth is never fatal: direct P2P mesh keeps working; only managed
+/// relay/publish are gated.
+fn resolve_auth() -> Result<meshly_core_client::AuthCredential> {
+    let token = std::env::var(meshly_core_client::auth::AUTH_TOKEN_ENV);
+    if let Ok(token) = token
+        && !token.trim().is_empty()
+    {
+        return Ok(meshly_core_client::AuthCredential::Bearer(token));
+    }
+    Ok(meshly_core_client::AuthCredential::File(
+        meshly_core_client::default_auth_path()?,
+    ))
 }
 
 /// [`load_client_config`] for the commands that need a *filled in* config
@@ -573,40 +418,20 @@ fn run_config(args: ConfigArgs) -> Result<()> {
 }
 
 async fn run_client(cli: RunArgs) -> Result<ExitCode> {
-    let cfg = match load_client_config(cli.config.as_deref()) {
-        Ok(cfg) => cfg,
-        Err(e) if e.is_not_ready() => {
-            eprintln!("{}: {e}", command_name());
-            eprintln!(
-                "{}: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
-                 an autostart supervisor retries, interactive use: `{} config init`",
-                command_name(),
-                command_name()
-            );
-            return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
-        }
+    let (cfg, config_path) = match load_client_config_with_path(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) if e.is_not_ready() => return Ok(config_not_ready(&e)),
         Err(e) => return Err(anyhow!("{e}")),
     };
 
-    let log_level = cfg.common.logging.level.clone();
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&log_level));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    init_tracing(&cfg);
 
     // Print the NodeID before the engine binds. The engine reads the same
     // identity file again when it starts; this call is what persists a freshly
     // generated key, so both reads see the same identity.
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
 
-    // Managed auth: env token wins, else the saved file. Missing auth is
-    // never fatal: direct P2P mesh keeps working; only managed relay/publish
-    // are gated.
-    let auth = match std::env::var(meshly_core_client::auth::AUTH_TOKEN_ENV) {
-        Ok(token) if !token.trim().is_empty() => meshly_core_client::AuthCredential::Bearer(token),
-        _ => meshly_core_client::AuthCredential::File(meshly_core_client::default_auth_path()?),
-    };
+    let auth = resolve_auth()?;
     if auth.resolve().is_none() {
         eprintln!(
             "not signed in: direct P2P mesh works; managed relay and public HTTP publish \
@@ -617,8 +442,9 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = meshly_core_client::CancellationToken::new();
-    let mut engine = tokio::spawn(meshly_core_client::run_with_auth(
+    let mut engine = tokio::spawn(meshly_core_client::run_with_auth_and_config_path(
         cfg.clone(),
+        Some(config_path.clone()),
         auth,
         cancel.clone(),
         tx,
@@ -628,7 +454,17 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     eprintln!("{}: ctrl-c to stop", command_name());
 
     if cli.status {
-        let outcome = status_query(&cfg, &node_id, &mut rx, cli.status_timeout_secs).await;
+        eprintln!("--status is deprecated; use `meshly-core-client status --json`");
+        let started = Instant::now();
+        let outcome = status_query(
+            &cfg,
+            &node_id,
+            &config_path,
+            &mut rx,
+            cli.status_timeout_secs,
+            started,
+        )
+        .await;
         cancel.cancel();
         let stopped = join_engine(engine.await);
         // A startup failure explains why no status ever arrived; report it
@@ -638,7 +474,7 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
                 "engine stopped before a status was available ({status_err:#})"
             )));
         }
-        return outcome.map(|()| ExitCode::SUCCESS);
+        return outcome;
     }
 
     tokio::select! {
@@ -845,26 +681,27 @@ fn join_engine(joined: std::result::Result<Result<()>, tokio::task::JoinError>) 
     }
 }
 
-/// Wait for the first settled control-plane state, dump the runtime
-/// snapshot, and return Ok(()) only when the state is `Registered`.
-/// Used by `--status`.
+/// Wait for the first settled control-plane state, print the JSON status
+/// document, and map the state to an exit code.
+///
+/// Shared by `status --json` and the deprecated `run --status`.
 async fn status_query(
     cfg: &ClientConfig,
     node_id: &str,
+    config_path: &Path,
     events: &mut mpsc::Receiver<ClientEvent>,
     timeout_secs: u64,
-) -> Result<()> {
+    started: Instant,
+) -> Result<ExitCode> {
     let snapshot = collect_snapshot(events, timeout_secs).await?;
-    print_status(cfg, node_id, &snapshot);
-    if matches!(snapshot.control.state, ControlState::Registered) {
-        Ok(())
-    } else {
-        Err(anyhow!(
-            "control plane did not reach Registered within {}s (state={:?})",
-            timeout_secs,
-            snapshot.control.state
-        ))
-    }
+    let uptime_ms = started.elapsed().as_millis() as u64;
+    Ok(meshly_core_client::status::print_status(
+        cfg,
+        node_id,
+        config_path,
+        &snapshot,
+        uptime_ms,
+    ))
 }
 
 /// Wait for the first settled control-plane snapshot, or the timeout.
@@ -899,14 +736,62 @@ async fn collect_snapshot(
     snapshot.ok_or_else(|| anyhow!("engine produced no status before shutdown"))
 }
 
-/// `meshly-core-client peers`: list same-group peers and their services.
-async fn run_peers(args: PeersArgs) -> Result<()> {
-    let cfg = load_client_config_hinted(args.config.as_deref())?;
+/// `meshly-core-client status`: read the running client's state file (or boot
+/// a probe with `--probe`), render the status document, and pick the exit code.
+///
+/// Degradation is never an `Err` here: the document is a valid observation, so
+/// it is printed and the code returned directly.
+async fn run_status(args: StatusArgs) -> Result<ExitCode> {
+    let (cfg, config_path) = match load_client_config_with_path(args.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) if e.is_not_ready() => return Ok(config_not_ready(&e)),
+        Err(e) => return Err(anyhow!("{e}")),
+    };
+
+    // Default: observe the live client through its state file. Booting a
+    // second endpoint on the same identity can evict the live session (R-1),
+    // so that is opt-in through `--probe`.
+    if !args.probe {
+        let state_path =
+            meshly_core_client::status::state_file_path(cfg.common.identity_path.as_deref())?;
+        let state = meshly_core_client::status::read_state(&state_path)?;
+        if args.json {
+            return Ok(meshly_core_client::status::print_state_status(
+                &cfg,
+                &state,
+                &config_path,
+            ));
+        }
+        let state_config_path = state
+            .config_path
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(config_path.as_path());
+        meshly_core_client::status::print_status_human(
+            &cfg,
+            &state.node_id,
+            &state.version,
+            state_config_path,
+            &state.runtime,
+            args.group.as_deref(),
+            args.quiet,
+        )?;
+        return Ok(meshly_core_client::status::exit_code(&state.runtime));
+    }
+
+    init_tracing(&cfg);
     let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
-    let server_node_id = cfg.server_node_id.clone();
+
+    let started = Instant::now();
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = meshly_core_client::CancellationToken::new();
-    let engine = tokio::spawn(meshly_core_client::run(cfg, cancel.clone(), tx));
+    let engine = tokio::spawn(meshly_core_client::run_with_auth_and_config_path(
+        cfg.clone(),
+        Some(config_path.clone()),
+        resolve_auth()?,
+        cancel.clone(),
+        tx,
+    ));
     let snapshot = collect_snapshot(&mut rx, args.timeout_secs).await;
     cancel.cancel();
     let stopped = join_engine(engine.await);
@@ -918,6 +803,61 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
             )));
         }
         (Err(err), Ok(())) => return Err(err),
+    };
+
+    let uptime_ms = started.elapsed().as_millis() as u64;
+    if args.json {
+        return Ok(meshly_core_client::status::print_status(
+            &cfg,
+            &node_id,
+            &config_path,
+            &snapshot,
+            uptime_ms,
+        ));
+    }
+    meshly_core_client::status::print_status_human(
+        &cfg,
+        &node_id,
+        env!("CARGO_PKG_VERSION"),
+        &config_path,
+        &snapshot,
+        args.group.as_deref(),
+        args.quiet,
+    )?;
+    Ok(meshly_core_client::status::exit_code(&snapshot))
+}
+
+/// `meshly-core-client peers`: list same-group peers and their services.
+///
+/// Reads the running client's state file by default; `--probe` boots an engine
+/// instead (and can disturb the live client, see R-1).
+async fn run_peers(args: PeersArgs) -> Result<()> {
+    let cfg = load_client_config_hinted(args.config.as_deref())?;
+    let server_node_id = cfg.server_node_id.clone();
+
+    let (node_id, snapshot) = if args.probe {
+        let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = meshly_core_client::CancellationToken::new();
+        let engine = tokio::spawn(meshly_core_client::run(cfg, cancel.clone(), tx));
+        let snapshot = collect_snapshot(&mut rx, args.timeout_secs).await;
+        cancel.cancel();
+        let stopped = join_engine(engine.await);
+        let snapshot = match (snapshot, stopped) {
+            (Ok(snapshot), _) => snapshot,
+            (Err(err), Err(engine_err)) => {
+                return Err(anyhow!("{engine_err:#}").context(format!(
+                    "engine stopped before a status was available ({err:#})"
+                )));
+            }
+            (Err(err), Ok(())) => return Err(err),
+        };
+        (node_id, snapshot)
+    } else {
+        let state_path =
+            meshly_core_client::status::state_file_path(cfg.common.identity_path.as_deref())?;
+        let state = meshly_core_client::status::read_state(&state_path)?;
+        (state.node_id, state.runtime)
     };
 
     let groups: Vec<_> = snapshot
@@ -956,58 +896,4 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
         serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
     );
     Ok(())
-}
-
-fn print_status(cfg: &ClientConfig, node_id: &str, snapshot: &RuntimeSnapshot) {
-    let out = serde_json::json!({
-        "node_id": node_id,
-        "server_node_id": cfg.server_node_id,
-        // Group names only: passwords and derived keys never appear here.
-        // Derived from `group_credentials()` so a legacy token config reports
-        // its single `default` group instead of an empty list.
-        "groups": cfg.group_credentials().iter().map(|c| serde_json::json!({
-            "name": c.name(),
-            "kind": if c.is_legacy() { "legacy" } else { "derived" },
-        })).collect::<Vec<_>>(),
-        "expose": cfg.expose.iter().map(|e| serde_json::json!({
-            "name": e.name,
-            "local_addr": e.local_addr.to_string(),
-            "groups": cfg.provider_groups(&e.groups),
-            "uuid": e.uuid,
-        })).collect::<Vec<_>>(),
-        "static": cfg.static_services.iter().map(|s| serde_json::json!({
-            "name": s.name,
-            "root_dir": s.root_dir.display().to_string(),
-            "allow_directory_listing": s.allow_directory_listing,
-            "groups": cfg.provider_groups(&s.groups),
-            "uuid": s.uuid,
-        })).collect::<Vec<_>>(),
-        "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
-            "name": s.name,
-            "local_addr": s.local_addr.to_string(),
-            "user": s.user,
-            "keepalive_secs": s.keepalive_secs,
-            "groups": cfg.provider_groups(&s.groups),
-        })).collect::<Vec<_>>(),
-        "consume": cfg.consume.iter().map(|c| serde_json::json!({
-            "name": c.name,
-            "local_bind": c.local_bind.to_string(),
-            "group": cfg.consumer_group(c.group.as_deref()),
-        })).collect::<Vec<_>>(),
-        // `local_bind` is what was *requested*; the port actually bound
-        // (which matters when it was 0) lives under
-        // `runtime.consumers.<name>.local_addr`.
-        "ssh_forward": cfg.ssh_forward.iter().map(|s| serde_json::json!({
-            "name": s.name,
-            "local_bind": s.local_bind.to_string(),
-            "user": s.user,
-            "keepalive_secs": s.keepalive_secs,
-            "group": cfg.consumer_group(s.group.as_deref()),
-        })).collect::<Vec<_>>(),
-        "runtime": snapshot,
-    });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
-    );
 }

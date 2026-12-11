@@ -6,7 +6,6 @@
 //! re-read on every control reconnect, so running `login` while the engine is
 //! already connected hot-recovers without a restart.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "cli")]
 use std::time::Duration;
@@ -145,24 +144,9 @@ pub fn default_auth_path() -> Result<PathBuf> {
 
 /// Atomically write `auth.json` with `0600` permissions.
 pub fn save_auth_file(path: &Path, auth: &StoredAuth) -> Result<()> {
-    let dir = path
-        .parent()
-        .context("auth file path has no parent directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("create auth dir {}", dir.display()))?;
     let bytes = serde_json::to_vec_pretty(auth).context("serialize auth file")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| format!("create temp file in {}", dir.display()))?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
-    tmp.persist(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("persist auth file {}", path.display()))?;
-    Ok(())
+    crate::write_file_atomic(path, &bytes)
+        .with_context(|| format!("save auth file {}", path.display()))
 }
 
 /// Load `auth.json`, or `None` when it does not exist.

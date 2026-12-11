@@ -11,6 +11,10 @@
 //! codes.
 
 pub mod auth;
+/// Command-line surface shared with the `meshly-core-client` binary, so
+/// `Cli::try_parse_from` is testable without running an engine.
+#[cfg(feature = "cli")]
+pub mod cli;
 /// Config discovery (`client.toml` lookup order) and the `config init` template.
 pub mod config;
 /// Consumer engine internals, needed by the cross-crate end-to-end suites.
@@ -58,7 +62,7 @@ pub use tokio_util::sync::CancellationToken;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
@@ -123,6 +127,11 @@ pub enum ClientPhase {
 ///   `block_on`, no process exit, and no global tracing subscriber.
 /// - Takes the config **by value**; nothing is loaded from disk here beyond
 ///   the identity key named by `config.common.identity_path`.
+/// - Writes a state file beside the identity key (`identity-state.json` for
+///   `identity.key`) every few seconds while it runs, so `status` and `peers`
+///   can observe this process without binding a second endpoint on the same
+///   NodeID. There is no config key to turn it off; see
+///   [`status::ClientState`] and [`status::read_state`].
 /// - Returns promptly once `cancel` fires (or is already cancelled), after
 ///   aborting and joining every task it spawned and closing the endpoint.
 ///   Nothing it started is still running when the future resolves.
@@ -154,7 +163,24 @@ pub async fn run_with_auth(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None).await
+    run_inner(config, auth, cancel, events, None, None).await
+}
+
+/// [`run_with_auth`] that also records where the config came from.
+///
+/// The path is written into the status state file beside the identity key, so
+/// `meshly-core-client status` can name the file the running process used. The
+/// binary calls this; embedders that load their own TOML may pass `None`
+/// ([`run`] / [`run_with_auth`] do), and the state file then carries no config
+/// path but is still written.
+pub async fn run_with_auth_and_config_path(
+    config: ClientConfig,
+    config_path: Option<PathBuf>,
+    auth: crate::auth::AuthCredential,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+) -> Result<()> {
+    run_inner(config, auth, cancel, events, None, config_path).await
 }
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
@@ -177,6 +203,7 @@ pub async fn run_with_address_lookup(
         cancel,
         events,
         Some(lookup),
+        None,
     )
     .await
 }
@@ -630,10 +657,15 @@ async fn run_inner(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
     address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
+    config_path: Option<PathBuf>,
 ) -> Result<()> {
+    let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
 
-    let (secret_key, node_id) = load_identity_for_client(config.common.identity_path.as_deref())?;
+    let (secret_key, node_id, identity_file) =
+        load_identity_for_client(config.common.identity_path.as_deref())?;
+    // Beside the identity key, so `status` finds it from the config alone.
+    let state_path = crate::status::state_file_path_for_identity(&identity_file).ok();
 
     let server_node_id: EndpointId = config
         .server_node_id
@@ -695,6 +727,19 @@ async fn run_inner(
         events.clone(),
         cancel.clone(),
     ));
+
+    // The state file is how `status`/`peers` observe this process without
+    // booting a second endpoint on the same identity (see AGENTS.md gotchas).
+    if let Some(state_path) = state_path {
+        tasks.spawn(crate::status::watch_state_file(
+            groups.status.clone(),
+            state_path,
+            node_id.clone(),
+            config_path,
+            started_at_ms,
+            cancel.clone(),
+        ));
+    }
 
     cancel.cancelled().await;
     emit(&events, ClientEvent::Phase(ClientPhase::Stopping));
@@ -766,13 +811,14 @@ fn node_label_for_this_host() -> Option<String> {
 /// The tuple is `(secret_key, node_id)` where `node_id` is iroh's canonical
 /// string form for the public key (`PublicKey::to_string()`).
 pub fn load_identity(identity_path: Option<&Path>) -> Result<(iroh::SecretKey, String)> {
-    load_identity_for_client(identity_path)
+    let (key, node_id, _) = load_identity_for_client(identity_path)?;
+    Ok((key, node_id))
 }
 
 /// Identity bootstrap helper for the client (same pattern as the server).
 fn load_identity_for_client(
     identity_path: Option<&std::path::Path>,
-) -> anyhow::Result<(iroh::SecretKey, String)> {
+) -> anyhow::Result<(iroh::SecretKey, String, PathBuf)> {
     let (key, paths) = match identity_path {
         Some(p) => meshly_core_common::load_or_generate_at(p)?,
         None => meshly_core_common::load_or_generate()?,
@@ -780,7 +826,7 @@ fn load_identity_for_client(
     let node_id = meshly_core_common::canonical_node_id(&key.public());
     tracing::info!(node_id = %node_id, identity = %paths.key_file.display(),
         "client identity ready");
-    Ok((key, node_id))
+    Ok((key, node_id, paths.key_file))
 }
 
 /// This host's NodeID in iroh's canonical string form, which at iroh 1.x is
@@ -838,6 +884,33 @@ pub fn node_id_to_base32(node_id: &iroh::PublicKey) -> String {
 /// the same `identity_path`.
 pub fn node_id_base32(identity_path: Option<&Path>) -> Result<String> {
     Ok(node_id_to_base32(&load_identity(identity_path)?.0.public()))
+}
+
+/// Write `bytes` to `path` atomically.
+///
+/// Temp file in the same directory, `sync_all`, `0600` on Unix, then a rename
+/// over the target. Shared by `auth.json` and the client state file so there is
+/// one recipe for "a small private JSON file that must never be half-written".
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let dir = path
+        .parent()
+        .with_context(|| format!("path has no parent directory: {}", path.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temp file in {}", dir.display()))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persist {}", path.display()))?;
+    Ok(())
 }
 
 /// Push an event without ever blocking the engine.
