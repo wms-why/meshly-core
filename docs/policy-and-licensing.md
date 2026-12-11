@@ -114,7 +114,7 @@ A licence is a **detached minisign pair**:
   about a bad licence stops the server: it runs Free standalone and reports the
   reason. `days_remaining()` is the single rounding rule — **rounded up**, so
   any positive remainder reports at least `1` day, and both the log and
-  `--status` call it.
+  `status --offline` call it.
 - **Ceiling.** The four core capabilities (`mesh`, `relay`, `publish`, `admin`)
   are never locked; `admin-remote`, `metrics`, `audit-export` require an active
   licence, and `admin-remote` additionally requires `managed` mode.
@@ -142,24 +142,30 @@ A licence is a **detached minisign pair**:
 
 ### CLI
 
-Flags are unchanged; `license` is an optional subcommand:
+Licence flags are unchanged; `license` is an optional subcommand, and the
+status document comes from `status --offline`:
 
 ```text
 meshly-core-server license install <license.json> [--signature|--sig <file>] [--path|--license-path <dst>]
 meshly-core-server license status [--path|--license-path <file>]
-meshly-core-server --status          # JSON gains "license": LicenseSnapshot
+meshly-core-server status --offline   # JSON gains "license": LicenseSnapshot
 ```
 
-Both subcommands print **pure JSON** on stdout (no tracing subscriber is
-installed, so `| jq` works) and exit `0` for `none`/`valid`/`expiring_soon`,
-`1` for `expired`/`invalid`. Neither requires `server.toml`: a missing default
-`server.toml` means "no config", and only an explicitly passed `-c` must load.
+Both `license` subcommands print **pure JSON** on stdout (no tracing
+subscriber is installed, so `| jq` works) and exit `0` for
+`none`/`valid`/`expiring_soon`, `1` for `expired`/`invalid`. Neither requires
+`server.toml`: a missing default `server.toml` means "no config", and only an
+explicitly passed `-c` must load.
 They are read-only with respect to identity — `identity.key` is used for node
 binding only if it already exists, never generated. Precedence for the licence
 file is `--path` > `[license].path` > `<config_dir>/meshly-core/license.json`.
-`--status` and `license status` report the snapshot: `state`, effective
-`mode`/`plan`, `days_remaining`, `warning`, licensed `capabilities`,
-`node_bound`, and `error` for `Invalid`.
+`status --offline` and `license status` report the snapshot: `state`,
+effective `mode`/`plan`, `days_remaining`, `warning`, licensed `capabilities`,
+`node_bound`, and `error` for `Invalid`. The live form, plain
+`meshly-core-server status`, additionally carries the top-level `rev` and
+`mode`; a remote live read (`--url`) on a non-Managed licence answers `403
+not_licensed`, which `status` reports as degraded with exit `1` — see the
+exit-code table in [`architecture.md`](architecture.md#exit-codes).
 
 ## Admin control plane
 

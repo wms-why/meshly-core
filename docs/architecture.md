@@ -47,9 +47,53 @@ back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
   `[[static]]` entry.
 - `meshly-core-client pair` — emit a pairing QR (legacy group token +
   per-service secret) for one published service, or read one back.
-- `meshly-core-client peers -c <toml> [--group NAME]` — run the engine briefly
-  and print each joined group's discovered peers and services. Never prints
-  passwords, `data_key`s, or full scope keys.
+- `meshly-core-client peers -c <toml> [--group NAME]` — print each joined
+  group's discovered peers and services from the running client's state file;
+  `--probe` boots the engine briefly instead. Never prints passwords,
+  `data_key`s, or full scope keys.
+- `meshly-core-client status [-c <toml>] [--json] [--probe]` — print one
+  status document: identity, config path, aggregate and per-group control
+  state, and overall health. By default it reads the state file a running
+  `meshly-core-client run` writes beside its identity key — `identity.key`
+  becomes `identity-state.json` in the same directory, written atomically
+  every five seconds and on every state change — so observing a client does
+  not bind a second endpoint. A missing file, one older than fifteen seconds,
+  or one naming a pid that is not running is an error that names the remedy
+  (start `run`, or pass `--probe`). `--probe` is the explicit opt-in to booting
+  the engine: it binds a second endpoint on the same identity and can displace
+  a live client's control session; see the Gotchas note in
+  [`AGENTS.md`](../AGENTS.md) about two processes sharing one `identity.key`.
+  `source` is `state_file` for the default and `probe` for the opt-in. `--json` adds `schema`, `version`, `healthy`,
+  `state`, `generated_at_ms`, `uptime_ms`, `config_path` and `source` at the
+  top level; `--quiet` prints the first summary line only.
+- `meshly-core-server status [-c <toml>] [--offline]` — print the server's
+  status document: resolved identity and config, licence snapshot, session
+  counts, and the live fields `source`, `healthy`, `generated_at_ms`,
+  `started_at_ms`, `uptime_secs`, `pid`, `rev` and `mode`. The default reads
+  the running server over the local admin socket — Unix socket or loopback
+  TCP, no request signature — and exits `3` when nothing answers. `--offline`
+  reports the resolved config alone: `session_count: 0`, `pid: null`,
+  `uptime_secs: 0`, `source: "offline"`, no `rev`/`mode`.
+
+### Exit codes
+
+Both `status` commands share this table; other documents link here instead of
+restating it.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | healthy: the client is `registered`; the server is live under a licence that is neither expired nor invalid |
+| `1` | degraded: the client is not `registered` (`registering`/`reconnecting`/`unregistered`), the licence is expired or invalid, or a remote admin read answered `403 not_licensed` |
+| `2` | an update is available (`--check` / `--check-update`); `status` never returns it |
+| `3` | unreachable: missing socket, connection refused or timed out, non-2xx transport |
+| `64` | usage error (clap), or `status --url` without `--signing-key`/`--server-id`: refused before connecting, because the remote admin binding only accepts signed requests |
+| `78` | config not ready (`EXIT_CONFIG_NOT_READY`, `common::config`) |
+
+Degradation is printed, not raised: a degraded run writes its document to
+stdout and returns `1`, where returning an `Err` would print `error:` and read
+like a crash. `meshly-core-client run --status` and the server's top-level
+`--status` keep working as deprecated aliases of `status --json` and
+`status --offline`, with one line on stderr; both go away at the next minor.
 
 ## Library targets and the embedding API
 
@@ -86,14 +130,27 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   lifecycle; `ClientEvent::Status` carries a full `RuntimeSnapshot` and is
   emitted once per actual change (`RuntimeStatus::changed()`), never on a
   timer.
-- Re-exported for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
+- Public for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
   `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus` /
   `PublisherState` / `PublisherStatus`,
-  `pair::{decode, decode_image, PairingPayload, PairError}` (`decode_image`
-  and the QR renderers live behind `pair-image`), and `node_id` /
-  `node_id_hex` / `node_id_base32` / `node_id_to_base32` / `load_identity`
-  (identical output to `meshly-core-client id` and `id --base32`, and it
-  persists a generated key).
+  `status::{ClientState, state_file_path, state_file_path_for_identity,
+  read_state}`, `pair::{decode, decode_image, PairingPayload, PairError}`
+  (`decode_image` and the QR renderers live behind `pair-image`), and
+  `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
+  `load_identity` (identical output to `meshly-core-client id` and
+  `id --base32`, and it persists a generated key).
+- **Every engine run writes a state file.** `run`, `run_with_auth` and
+  `run_with_auth_and_config_path` write `identity-state.json` beside the
+  configured identity key (`identity.key` becomes `identity-state.json` in the
+  same directory), atomically and `0600`, every five seconds and on every
+  state change. There is no config switch: the path derives from the identity
+  key alone, embedders included, so a GUI process leaves one too and `status`
+  can observe it without booting a second endpoint. Read it with
+  `status::read_state`; `status::state_file_path` resolves the path from
+  `[common].identity_path` (or the default identity), and
+  `status::state_file_path_for_identity` from an explicit key.
+  `run_with_auth_and_config_path` exists only to record which TOML the process
+  used; a `None` path still writes the file.
 - **`RuntimeSnapshot` grows.** It gained `publishers` and then `groups`
   (per-group control state + discovered peers). `control` is an aggregate for
   embedders that predate multi-group support: `Registered` only when every
@@ -102,7 +159,18 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   `RuntimeSnapshot: Default` exists so callers can write `..Default::default()`
   — use it rather than pinning every field. (`meshly-desktop` constructed a
   literal at the time of writing; it pins a `rev`, so it must adopt
-  `..Default::default()` when it bumps.)
+  `..Default::default()` when it bumps.) The `status` document adds
+  `healthy`, `uptime_ms` and the other keys listed under "Binaries" at the
+  **document** level only: the CLI derives them from the snapshot, the struct
+  itself is unchanged, so an embedder that builds it with
+  `..Default::default()` needs no change.
+- **`meshly_core_server::status::build` / `admin_snapshot` gained a
+  `RuntimeInfo` parameter** (`RuntimeInfo { pid, started_at_ms, source }`).
+  The library cannot see the process id or start time on its own and the server
+  document now reports `pid`, `started_at_ms`, `uptime_secs` and `source`, so
+  both call sites pass one in; `--offline` fills `pid: null`, `uptime_secs: 0`
+  and `source: "offline"`. This is a source-level break for a library caller —
+  a minor bump — while the document change stays additive.
 
 ### Cargo features
 
