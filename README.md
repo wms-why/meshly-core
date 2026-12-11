@@ -123,13 +123,15 @@ INFO consumer service ready service=office requested=127.0.0.1:0 local=127.0.0.1
 INFO connect with: ssh -p 51871 root@127.0.0.1 service=office
 ```
 
-The resolved address is also in `--status`, under
+The resolved address is also in the `status` document, under
 `runtime.consumers.<name>.local_addr` — which matters because an
 ephemeral bind names no port in the config:
 
 ```bash
-meshly-core-client run -c client.toml --status
+meshly-core-client status -c client.toml
 ```
+
+Add `--json` when a script needs to read the document; the schema only grows.
 
 Notes:
 

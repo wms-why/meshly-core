@@ -166,10 +166,20 @@ Request body is the bundle (also the on-disk `policy.json` shape):
 
 ### `GET /admin/v1/snapshot`
 
-The `--status` document plus:
+`meshly-core-server status` prints this document. The fields above `rev` are
+part of both forms; `rev`, `mode` and the capability/audit counters exist only
+on the live one.
 
 ```json
 {
+  "schema": 1,
+  "version": "0.1.5",
+  "source": "live",
+  "healthy": true,
+  "generated_at_ms": 1767225600000,
+  "started_at_ms": 1767221000000,
+  "uptime_secs": 4600,
+  "pid": 41233,
   "rev": 7,
   "mode": "managed",
   "supported_capabilities": ["meshly.core.mesh", "..."],
@@ -177,6 +187,19 @@ The `--status` document plus:
   "audit_retained": 42
 }
 ```
+
+- `schema` and `version` identify the document shape, and `source` is `live`
+  for this endpoint. The offline document (`status --offline`) reports
+  `source: "offline"`, `pid: null` and `uptime_secs: 0`.
+- **The local binding is not signature-checked.** The
+  `X-Meshly-Timestamp` / `X-Meshly-Nonce` / `X-Meshly-Signature` requirement in
+  §2 applies only to the remote public-HTTPS binding; a Unix-socket or
+  loopback-TCP request is accepted with no headers. `meshly-core-server status`
+  reads this endpoint through exactly that local path, so it needs no signing
+  key; only `status --url <remote>` requires `--signing-key` and `--server-id`.
+- `rev` is the applied policy revision; `mode` is the effective licence mode;
+  `supported_capabilities` is the capability vocabulary this build supports
+  (`Capability::ALL`), not the effective set.
 
 ### `GET /admin/v1/audit?since=<seq>`
 
