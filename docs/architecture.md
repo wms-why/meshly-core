@@ -44,7 +44,7 @@ legacy top-level `server_node_id`). Three shapes and nothing else:
 | `[server]` | mode | identity |
 | --- | --- | --- |
 | absent | `official` | `defaults::default_server_url()`, fetched over discovery |
-| `url` (+ optional `pin`) | `self_hosted` | `GET {url}/.well-known/meshly-control.json` |
+| `url` (+ optional `node_id`) | `self_hosted` | `GET {url}/.well-known/meshly-control.json`, and with `node_id` too the fetched identity must equal it |
 | `node_id` only | `self_hosted` | the pin itself; `resolve` never opens a socket |
 
 `crates/client/src/discovery.rs` turns that target into a

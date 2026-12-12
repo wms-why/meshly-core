@@ -51,9 +51,16 @@ Binaries land in `target/release/`:
    # -> meshly2.…          (read the password from the first line of stdin)
    ```
 
-   `--format cmd` prints the whole `meshly import …` command, `--format qr`
-   prints a scannable code. With no `--group`, the code names the control
-   plane alone.
+   `--format cmd` prints the whole `meshly import …` command, `--format qr` an
+   ANSI code for the terminal, `--format svg` a standalone document; the default
+   `--format uri` prints the bare `meshly2.…` string. With no `--group`, the code
+   names the control plane alone.
+   A `group` code carries a **plaintext password**, which the server can only
+   take from a static `[[group]] password` or from `--password-stdin` — never
+   from a `scope_key` it learned at runtime. The password must be the one the
+   server derives that group's scope from (`[[group]] password`, or any password
+   when `[groups] allow_adhoc = true`), or the importing client gets
+   `unknown group`.
 
 3. **Import it** on the client, then run:
 
@@ -146,8 +153,8 @@ meshly-core-client import ./qr.png                   # a screenshot of the QR
 echo 'meshly2.…' | meshly-core-client import -       # stdin
 ```
 
-What gets written depends on the code: a `scheme = "server"` code writes
-`[server]`; a `"group"` code adds `[[join]]`; a `"service"` code adds `[[join]]`
+What gets written depends on the code's `kind`: `"server"` writes `[server]`;
+`"group"` adds `[[join]]`; `"service"` adds `[[join]]`
 (unless the server still hands out a legacy group token) and one `[[consume]]`
 entry whose `local_bind` is `--bind`, else the code's suggestion, else
 `127.0.0.1:0`.
