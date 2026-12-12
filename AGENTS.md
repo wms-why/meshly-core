@@ -32,6 +32,33 @@ feature matrix and `cargo clippy --all-targets` on Linux, plus `cargo check
 --all-targets` on Windows and macOS — keep the cross-target jobs, because a
 `#[cfg(windows)]` path is invisible on Linux.
 
+## Version lines
+
+`meshly-core` versions two different things, and they move independently.
+
+- The **library line** is `[workspace.package].version` (`0.1.x`). The crates
+  an embedder links against — `meshly-core-common` and the internal test
+  crates — inherit it. It moves when the embeddable API moves.
+- The **release line** is the version of the two published binaries,
+  `meshly-core-client` and `meshly-core-server` (`1.1.x`). They declare it
+  explicitly in their own `Cargo.toml`, because it is what a release tag
+  names, what `--version` prints, and what the self-update engine compares
+  against.
+
+Rules:
+
+- **A release tag names the release line, never the library line.** The
+  `release.yml` `tag-check` job reads the version of `crates/client` and
+  `crates/server`; they must be the same number, since one tag publishes
+  both binaries.
+- **Never derive one line from the other.** A library change does not force a
+  release, and a release does not look like a library break.
+- `crates/e2e/tests/version_policy.rs` enforces all of this; `common`'s
+  updater clients take the caller's release version for their User-Agent,
+  because `env!("CARGO_PKG_VERSION")` inside `common` is the *library* line.
+- `meshly-desktop` is a **separate product release** with its own `0.1.0`
+  line — never rewrite it to the core binary release line.
+
 ## Architectural rules
 
 **R1 — no `#[path]` source includes.** Module layout comes from the file tree;

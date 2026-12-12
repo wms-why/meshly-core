@@ -15,25 +15,39 @@ env:
 jobs:
   # `meshly update` compares the running binary's version against the release
   # tag, and `releases/latest` is a redirect to `/releases/download/<tag>/…`.
-  # Both silently misbehave if the tag and `[workspace.package].version`
-  # disagree (v0.1.0 artifacts published under v0.2.0, "update available"
-  # forever, …), so refuse to publish at all.
+  # Both silently misbehave if the tag and the built version disagree (v1.1.5
+  # artifacts published under v1.2.0, "update available" forever, …), so refuse
+  # to publish at all.
+  #
+  # The version compared here is the **release line** — the version declared by
+  # the two binary crates, NOT `[workspace.package].version` (the library line,
+  # which moves on its own schedule). Both binary crates must declare the same
+  # release version: they are published from one tag, so a tag can only mean
+  # one thing.
   tag-check:
-    name: tag matches workspace version
+    name: tag matches the release line
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compare tag with Cargo.toml
+      - name: Compare tag with the release-line version
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          # The release line, read from the two binary crates. It is one
+          # number because one tag publishes both binaries.
+          client_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/client/Cargo.toml | head -1)"
+          server_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/server/Cargo.toml | head -1)"
+          if [ "${client_version}" != "${server_version}" ]; then
+            echo "::error::the release line is not one version: meshly-core-client is ${client_version}, meshly-core-server is ${server_version}"
+            exit 1
+          fi
+          version="${client_version}"
           echo "tag:     ${GITHUB_REF_NAME} (${tag})"
           echo "version: ${version}"
           if [ "${tag}" != "${version}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match [workspace.package].version ${version} in Cargo.toml; bump the version (including any -rc/-beta suffix) before tagging"
+            echo "::error::tag ${GITHUB_REF_NAME} does not match the release-line version ${version} declared by crates/client and crates/server; bump the version (including any -rc/-beta suffix) before tagging"
             exit 1
           fi
 
@@ -275,6 +289,10 @@ jobs:
         with:
           files: dist/*
           draft: false
-          prerelease: ${{ endsWith(github.ref_name, '-rc') || endsWith(github.ref_name, '-beta') }}
+          # A prerelease tag is `v<version>-rc.1` / `v<version>-beta.2`, so
+          # match the marker anywhere in the tag rather than only at its end —
+          # otherwise `-rc.1` would be published as a stable release and
+          # `releases/latest` would point at it.
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}
           generate_release_notes: true
           fail_on_unmatched_files: true

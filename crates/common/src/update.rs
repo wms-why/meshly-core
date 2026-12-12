@@ -8,6 +8,23 @@
 //!
 //! # The release contract
 //!
+//! `meshly-core` carries **two** version lines, and the update engine only
+//! ever deals with the **release line**:
+//!
+//! - The **release line** is the version of the two published binaries —
+//!   `meshly-core-client` and `meshly-core-server`. It is what a `v*` tag
+//!   names, what `--version` prints, and what this engine compares the
+//!   running binary against. Both binary crates declare it explicitly, so
+//!   `env!("CARGO_PKG_VERSION")` inside them *is* the release line.
+//! - The **library line** is the version of the crates an embedder links
+//!   against (`meshly-core-common` and friends). It moves on its own
+//!   schedule and is deliberately *not* what a release tag names.
+//!
+//! So the User-Agent below carries the caller's release line, and the
+//! comparison in [`check`] is release-line to release-line. See
+//! `docs/self-update.md` for the rules and the release gate that enforces
+//! them.
+//!
 //! `.github/workflows/release.yml` publishes, for every `v*` tag:
 //!
 //! ```text
@@ -548,32 +565,40 @@ fn ensure_crypto_provider() -> Result<()> {
 ///
 /// GitHub serves release assets through a redirect to `objects.githubusercontent.com`,
 /// so following is mandatory here.
-pub fn http_client() -> Result<reqwest::Client> {
+///
+/// `release_version` is the **release line** of the binary that is asking for
+/// the update (the calling crate's `env!("CARGO_PKG_VERSION")`), not this
+/// crate's own library-line version: the User-Agent tells a release server
+/// which build is knocking.
+pub fn http_client(release_version: &str) -> Result<reqwest::Client> {
     ensure_crypto_provider()?;
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECT_HOPS))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
-        .user_agent(user_agent())
+        .user_agent(user_agent(release_version))
         .build()
         .context("build HTTP client")
 }
 
 /// HTTP client that does **not** follow redirects — used for tag discovery,
 /// where the `Location` header *is* the answer.
-pub fn discovery_client() -> Result<reqwest::Client> {
+///
+/// `release_version` is the release line of the calling binary — see
+/// [`http_client`].
+pub fn discovery_client(release_version: &str) -> Result<reqwest::Client> {
     ensure_crypto_provider()?;
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
-        .user_agent(user_agent())
+        .user_agent(user_agent(release_version))
         .build()
         .context("build HTTP client")
 }
 
-fn user_agent() -> String {
-    format!("meshly-core-updater/{}", env!("CARGO_PKG_VERSION"))
+fn user_agent(release_version: &str) -> String {
+    format!("meshly-core-updater/{release_version}")
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -737,12 +762,18 @@ fn resolve_base_url_local(opts: &UpdateOptions) -> Option<(String, Option<String
 }
 
 /// Where to download from, and which tag if it is already pinned.
-async fn resolve_base_url(opts: &UpdateOptions) -> Result<(String, Option<String>)> {
+///
+/// `release_version` is the release line of the calling binary; it only
+/// reaches the User-Agent of the discovery client.
+async fn resolve_base_url(
+    opts: &UpdateOptions,
+    release_version: &str,
+) -> Result<(String, Option<String>)> {
     if let Some(resolved) = resolve_base_url_local(opts) {
         return Ok(resolved);
     }
     debug_assert_eq!(opts.channel, Channel::Prerelease);
-    let client = discovery_client()?;
+    let client = discovery_client(release_version)?;
     let tag = resolve_prerelease_tag(&client).await?;
     Ok((base_with_tag(DEFAULT_BASE_URL_VERSION, &tag), Some(tag)))
 }
@@ -770,26 +801,28 @@ async fn fetch_text(client: &reqwest::Client, url: &str, what: &str) -> Result<S
 /// Resolve the target release and download only its manifest.
 ///
 /// `current_version` is the calling crate's `env!("CARGO_PKG_VERSION")`: the
-/// engine cannot know which binary is asking. Unparsable tags are errors rather
-/// than guesses, because the wrong answer here means either a pointless
-/// reinstall or a missed security update.
+/// engine cannot know which binary is asking. For the client and the server
+/// that is the **release line** — the version a release tag names — so it is
+/// also the baseline the target release is compared against. Unparsable tags
+/// are errors rather than guesses, because the wrong answer here means either a
+/// pointless reinstall or a missed security update.
 pub async fn check(
     opts: &UpdateOptions,
     binary: Binary,
     current_version: &str,
 ) -> Result<UpdatePlan> {
     let asset = current_asset(binary)?;
-    let (base_url, pinned) = resolve_base_url(opts).await?;
+    let (base_url, pinned) = resolve_base_url(opts, current_version).await?;
 
     let tag = match pinned {
         Some(tag) => tag,
         None => {
-            let client = discovery_client()?;
+            let client = discovery_client(current_version)?;
             resolve_latest_tag(&client, &base_url).await?
         }
     };
 
-    let client = http_client()?;
+    let client = http_client(current_version)?;
     let manifest = fetch_text(
         &client,
         &format!("{base_url}/{CHECKSUMS_FILE}"),
@@ -1132,7 +1165,9 @@ pub async fn download_and_install(
     target_path: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<InstallReport> {
-    let client = http_client()?;
+    // `plan.current` is the release line of the running binary — the version
+    // the User-Agent advertises.
+    let client = http_client(&plan.current)?;
     let url = plan.asset_url();
 
     // Stage in the system temp dir: `--dry-run` then needs no write access to

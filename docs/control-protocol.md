@@ -173,7 +173,7 @@ on the live one.
 ```json
 {
   "schema": 1,
-  "version": "0.1.5",
+  "version": "1.1.5",
   "source": "live",
   "healthy": true,
   "generated_at_ms": 1767225600000,
@@ -189,8 +189,10 @@ on the live one.
 ```
 
 - `schema` and `version` identify the document shape, and `source` is `live`
-  for this endpoint. The offline document (`status --offline`) reports
-  `source: "offline"`, `pid: null` and `uptime_secs: 0`.
+  for this endpoint. `version` is the **release line** — the version of the
+  `meshly-core-server` binary that produced the document. The offline document
+  (`status --offline`) reports `source: "offline"`, `pid: null` and
+  `uptime_secs: 0`.
 - **The local binding is not signature-checked.** The
   `X-Meshly-Timestamp` / `X-Meshly-Nonce` / `X-Meshly-Signature` requirement in
   §2 applies only to the remote public-HTTPS binding; a Unix-socket or

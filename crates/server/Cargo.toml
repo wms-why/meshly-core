@@ -1,5 +1,8 @@
 [package]
 name = "meshly-core-server"
+# The **release line** — the version of the published binary, named by the
+# release tag and compared by the self-update engine. It is deliberately not
+# the workspace (library) version: see the comment in the root Cargo.toml.
 version = "1.1.5"
 edition.workspace = true
 rust-version.workspace = true

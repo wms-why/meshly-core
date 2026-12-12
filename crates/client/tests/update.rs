@@ -655,7 +655,7 @@ async fn prerelease_discovery_reads_the_releases_api() {
     // SAFETY: serialised by ENV_LOCK.
     unsafe { std::env::set_var(update::API_BASE_URL_ENV, format!("http://{addr}")) };
 
-    let client = update::discovery_client().expect("client");
+    let client = update::discovery_client(env!("CARGO_PKG_VERSION")).expect("client");
     // Newest first: the API's own ordering decides, and `-rc.1` beats `-beta.2`.
     assert_eq!(
         update::resolve_prerelease_tag(&client).await.unwrap(),
