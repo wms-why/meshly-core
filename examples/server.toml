@@ -94,6 +94,30 @@ listen      = "127.0.0.1:8088"
 # Empty (default) trusts no proxy header at all.
 # trusted_proxy_cidrs = ["173.245.48.0/20", "2400:cb00::/32"]
 # max_request_secs = 300
+#
+# --- Control-plane discovery (served on the apex of `base_domain`) ---------
+# `GET`/`HEAD https://{base_domain}/.well-known/meshly-control.json` returns
+# the document a client resolves its control plane from; every other apex path
+# is 404 and every other method 405. On by default — `discovery = false` serves
+# nothing there. This is the only discovery source in the system: the web app
+# never answers it.
+#
+#   discovery = false
+#
+# How this server names itself inside that document (a document may later list
+# several servers; `default_server_id` points at this one):
+#   server_id   = "primary"          # default
+#   server_name = "Homelab"          # default: base_domain
+#   region      = "eu"               # what a client's `[server].region` matches
+#
+# Dial hints the document and `meshly-core-server invite` may carry:
+#   public_addrs = ["203.0.113.7:11204"]
+#   relay_url    = "https://relay.example.com"
+#
+# Serve an externally produced document (offline-signed, or listing several
+# servers) byte for byte instead of the generated one. The server never signs
+# anything and never holds a signing key:
+#   discovery_payload_path = "/etc/meshly/discovery.json"
 
 
 # ---------------------------------------------------------------------------
@@ -171,11 +195,13 @@ listen      = "127.0.0.1:8088"
 # but requires a valid web entitlement token for `relay` and public `publish`:
 # an unauthenticated `Hello` is never rejected, it just cannot use the managed
 # paths. `public_key` is the 64-hex Ed25519 key from
-# `meshly.link/.well-known/meshly-key.json`. Tokens are verified offline; the
-# server never calls the web control plane.
+# `<web origin>/.well-known/meshly-key.json`. Tokens are verified offline; the
+# server never calls the web control plane. The accepted issuer defaults to
+# `common::defaults::DEFAULT_WEB_URL` (the same constant the web app mints
+# `iss` from), so set it only when the two deliberately differ.
 #
 # [auth]
 # mode            = "required"          # "off" (default) | "required"
 # public_key      = "64-hex-ed25519-token-signing-key"
-# issuer          = "https://meshly.link"  # default
+# issuer          = "https://meshly.mysoul.fun"  # default
 # clock_skew_secs = 300                    # default

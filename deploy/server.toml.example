@@ -78,6 +78,22 @@ bytes_per_sec = 102400      # 100 KiB/s default when enabled
 [http]
 base_domain = "meshly-server.mysoul.fun"
 listen      = "0.0.0.0:443"
+#
+# Control-plane discovery: `GET`/`HEAD https://{base_domain}/.well-known/meshly-control.json`
+# is what a client resolves its identity from — either one that names this
+# host in `[server] url`, or (for the official plane) one with no `[server]`
+# table at all. On by default; `discovery = false` serves nothing on the apex.
+# The web app never serves it — this host is the only discovery source.
+#
+#   discovery = false
+#   server_id   = "primary"        # how this server names itself in the document
+#   server_name = "Homelab"        # default: base_domain
+#   region      = "eu"             # matched by a client's `[server].region`
+#   public_addrs = ["203.0.113.7:11204"]   # dial hints for the document / invites
+#   relay_url    = "https://relay.example.com"
+#   discovery_payload_path = "/etc/meshly/discovery.json"  # serve an external
+#                                  # (e.g. offline-signed) document byte for byte;
+#                                  # the server never signs and holds no key
 # tls_cert  = "/etc/meshly/origin.crt"
 # tls_key   = "/etc/meshly/origin.key"
 #
@@ -253,11 +269,13 @@ listen      = "0.0.0.0:443"
 # but requires a valid web entitlement token for `relay` and public `publish`:
 # an unauthenticated `Hello` is never rejected, it just cannot use the managed
 # paths. `public_key` is the 64-hex Ed25519 key from
-# `meshly.link/.well-known/meshly-key.json`. Tokens are verified offline; the
-# server never calls the web control plane.
+# `<web origin>/.well-known/meshly-key.json`. Tokens are verified offline; the
+# server never calls the web control plane. The accepted issuer defaults to
+# `common::defaults::DEFAULT_WEB_URL` (the same constant the web app mints
+# `iss` from), so set it only when the two deliberately differ.
 #
 # [auth]
 # mode            = "required"          # "off" (default) | "required"
 # public_key      = "64-hex-ed25519-token-signing-key"
-# issuer          = "https://meshly.link"  # default
+# issuer          = "https://meshly.mysoul.fun"  # default
 # clock_skew_secs = 300                    # default

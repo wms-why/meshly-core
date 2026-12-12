@@ -6,9 +6,17 @@ public HTTP ingress. A git submodule of the meshly umbrella; history lives in
 `wms-why/meshly-core`. **This file holds only rules and traps** — architecture,
 protocol and feature reference live in `docs/` (index at the bottom).
 
-Production domain: **`https://meshly.link`** (canonical public Worker). The
-desktop app defaults to it via `VITE_MESHLY_WEB_URL`; don't point docs or
-examples elsewhere unless describing a self-hosted install.
+Two default origins, and `crates/common/src/defaults.rs` is the only place
+either is written: `DEFAULT_SERVER_URL` (the **control plane**,
+`https://meshly-server.mysoul.fun`) and `DEFAULT_WEB_URL` (the **web app**,
+`https://meshly.mysoul.fun`). They are deliberately different hosts — the mesh
+must keep working when the web app is down. Both are provisional, both are
+overridable with `MESHLY_DEFAULT_SERVER_URL` / `MESHLY_DEFAULT_WEB_URL` at run
+time and at build time, and no other crate, example or doc spells a production
+domain. The mirrors move in the same change: `meshly-web`'s
+`src/lib/site-config.ts` and `meshly-net`'s `defaults::FALLBACK_WEB_URL`.
+(`common::auth` keeps one pinned `https://meshly.link` test vector on purpose,
+so an accidental default change breaks a test instead of a deployment.)
 
 ## Commands
 
@@ -71,6 +79,22 @@ session. See [`docs/policy-and-licensing.md`](docs/policy-and-licensing.md).
 never "trust anything". Never empty a key constant to make an unsigned artifact
 installable, and never let a missing key mean "allow".
 
+**Discovery belongs to the server, and trust fails closed.** Only
+`meshly-core-server` serves `GET /.well-known/meshly-control.json` — never the
+web app, which clients already trust to deliver code. A client resolves its one
+control plane through `common::discovery`'s state machine: a `[server].node_id`
+pin outranks a verified signature, which outranks the TOFU pin in
+`server-cache.json`. A *changed* identity is `TofuMismatch` — an error, never a
+warning — and only `meshly server trust` (or the desktop's
+`Command::TrustServer`) may move a pin, after showing both fingerprints. No
+official NodeID is ever compiled into a binary.
+
+**One invite codec.** `common::invite` (`meshly2.`, still decoding `meshly1.`)
+is the only place an invite is encoded or decoded: `meshly-core-server invite`,
+`meshly import`, `meshly pair show` and the desktop app all call it. A `group`
+invite carries a plaintext password — the server never derives one from a
+`scope_key` it only learned at runtime.
+
 ## Gotchas
 
 - **One config file, one type.** `server.toml` is `ServerConfig`, `client.toml`
@@ -99,15 +123,23 @@ installable, and never let a missing key mean "allow".
   falls back to relay, likely upstream; (b) use `heartbeat.timeout_secs >= 600`.
 - **Pool only `multi-stream` providers.** Relay and public HTTP share the pool;
   legacy ones get a connection per stream — one bad bi-stream must not close it.
+- **A `[[join]]` client needs a group the server knows.** The server derives the
+  same `scope_key` from `[[group]] password`; with no matching row the `Hello`
+  is `unknown group` unless `[groups] allow_adhoc = true` (which mints derived
+  `g1:` scopes only, never a legacy `group_token`). An example or quickstart
+  that pairs `[[join]]` with neither is a broken quickstart.
+- **`meshly-core-client id` prints *this host's* NodeID, not the server's.** The
+  server's is `meshly-core-server id` (`--quiet` for the bare value). Never
+  point an operator at the client binary for a `server_node_id`.
 
 ## Reference index
 
 | Document | Read it for |
 | --- | --- |
-| [`docs/architecture.md`](docs/architecture.md) | crate layout, embedding API, direct/relay/HTTP paths, service tables, node groups, iroh 1.0 notes |
+| [`docs/architecture.md`](docs/architecture.md) | crate layout, embedding API, direct/relay/HTTP paths, service tables, node groups, iroh 1.0 notes; **"Control plane"** covers `[server]` resolution, TOFU, invites and the `import` / `server` verbs |
 | [`docs/control-protocol.md`](docs/control-protocol.md) | frame tags, ALPNs, data-plane auth (`AuthHello` HMAC, `AuthRelay`), and the admin HTTPS contract |
 | [`docs/policy-and-licensing.md`](docs/policy-and-licensing.md) | capability catalog, gating points, denial codes, offline licence, admin plane, entitlement auth |
-| [`docs/public-http.md`](docs/public-http.md) | public HTTP ingress, limits, proxy trust, Caddy + Cloudflare AOP topology (`deploy/README.md`) |
+| [`docs/public-http.md`](docs/public-http.md) | public HTTP ingress, limits, proxy trust, the apex discovery document, Caddy + Cloudflare AOP topology (`deploy/README.md`) |
 | [`docs/self-update.md`](docs/self-update.md) | release artifacts, channels, minisign verification, CLI flags |
 | [`deploy/README.md`](deploy/README.md) | deployment topology and the templates `scripts/deploy-server.sh` installs |
 

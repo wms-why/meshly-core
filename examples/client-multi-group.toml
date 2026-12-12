@@ -5,12 +5,18 @@
 # keeps ONE Iroh identity/NodeID and opens ONE control session per group, so a
 # problem in one group never disturbs the other.
 #
-# Replace `server_node_id` with the value printed by `meshly-core-client id` on
+# Replace `server_node_id` with the value printed by `meshly-core-server id` on
 # the server host. Use a distinct `identity_path` per process.
 
 # The value below is a syntactically valid placeholder: replace it with the
-# NodeID printed by `meshly-core-client id` on the server host.
+# NodeID printed by `meshly-core-server id` on the server host.
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+# Modern spelling (preferred): drop the key above and use a `[server]` table instead —
+#   [server]
+#   url     = "https://meshly-server.example.com"   # identity by discovery
+#   node_id = "<64 hex>"                            # or identity only, no HTTP
+# `meshly-core-client import <code>` and `meshly-core-client server set <url|node-id>`
+# write that block for you (README.md, "Connecting to a server").
 
 [common]
 identity_path = "./keys/multi-group.key"
