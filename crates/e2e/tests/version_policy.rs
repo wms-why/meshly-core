@@ -8,16 +8,18 @@
 //!   internal test crates inherit it, and a change to it is a change to the
 //!   embeddable API.
 //! - The **release line** — the version of the two published binaries,
-//!   `meshly-core-client` and `meshly-core-server`, currently `1.1.5`. Release
+//!   `meshly-core-client` and `meshly-core-server`, currently `0.1.6`. Release
 //!   tags name it, `--version` prints it, and the self-update engine compares
 //!   against it.
 //!
 //! The two lines are deliberately *not* the same number and do not move
 //! together: a library change must not force a release, and a release must
-//! not look like a library break. What must hold is that the release line is
-//! *one* version — the two binaries ship from one tag, so a tag can only mean
-//! one thing — and that the release gate validates the tag against that
-//! version rather than against the library line.
+//! not look like a library break. Both nevertheless stay under the `0.1`
+//! prefix — the product is pre-1.0, and the umbrella's `docs/development.md`
+//! pins that prefix for every component. What must hold is that the release
+//! line is *one* version — the two binaries ship from one tag, so a tag can
+//! only mean one thing — and that the release gate validates the tag against
+//! that version rather than against the library line.
 //!
 //! This suite is the cross-crate half of that policy: it reads the manifests
 //! (the only place Cargo takes a version from) and the release workflow.
@@ -126,6 +128,19 @@ fn the_two_lines_are_independent() {
          a library change must not force a release, and a release must not \
          look like a library break"
     );
+}
+
+#[test]
+fn the_version_lines_stay_under_the_0_1_prefix() {
+    let library = workspace_version();
+    let release = effective_version("crates/client/Cargo.toml").expect("client version");
+    for (label, version) in [("library line", &library), ("release line", &release)] {
+        assert!(
+            version.starts_with("0.1."),
+            "the {label} is {version}, but the product is pre-1.0 and every component \
+             versions under the `0.1` prefix (docs/development.md §1): bump `z`, not `x.y`"
+        );
+    }
 }
 
 #[test]

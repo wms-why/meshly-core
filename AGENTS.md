@@ -36,14 +36,15 @@ feature matrix and `cargo clippy --all-targets` on Linux, plus `cargo check
 
 `meshly-core` versions two different things, and they move independently.
 
-- The **library line** is `[workspace.package].version` (`0.1.x`). The crates
-  an embedder links against — `meshly-core-common` and the internal test
-  crates — inherit it. It moves when the embeddable API moves.
+- The **library line** is `[workspace.package].version` (`0.1.x`, currently
+  `0.1.0`). The crates an embedder links against — `meshly-core-common` and
+  the internal test crates — inherit it. It moves when the embeddable API
+  moves.
 - The **release line** is the version of the two published binaries,
-  `meshly-core-client` and `meshly-core-server` (`1.1.x`). They declare it
-  explicitly in their own `Cargo.toml`, because it is what a release tag
-  names, what `--version` prints, and what the self-update engine compares
-  against.
+  `meshly-core-client` and `meshly-core-server` (also `0.1.x`, currently
+  `0.1.6`). They declare it explicitly in their own `Cargo.toml`, because it
+  is what a release tag names, what `--version` prints, and what the
+  self-update engine compares against.
 
 Rules:
 
@@ -53,10 +54,14 @@ Rules:
   both binaries.
 - **Never derive one line from the other.** A library change does not force a
   release, and a release does not look like a library break.
+- **Both lines stay under `0.1`.** The product is pre-1.0; a version bump moves
+  `z` inside `0.1.x`, never `x.y`. `version_policy.rs` fails a line that
+  leaves the prefix, and the same rule holds for `meshly-desktop` and
+  `meshly-web` (umbrella `docs/development.md` §1).
 - `crates/e2e/tests/version_policy.rs` enforces all of this; `common`'s
   updater clients take the caller's release version for their User-Agent,
   because `env!("CARGO_PKG_VERSION")` inside `common` is the *library* line.
-- `meshly-desktop` is a **separate product release** with its own `0.1.0`
+- `meshly-desktop` is a **separate product release** with its own `0.1.x`
   line — never rewrite it to the core binary release line.
 
 ## Architectural rules

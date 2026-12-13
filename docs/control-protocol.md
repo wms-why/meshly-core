@@ -173,7 +173,7 @@ on the live one.
 ```json
 {
   "schema": 1,
-  "version": "1.1.5",
+  "version": "0.1.6",
   "source": "live",
   "healthy": true,
   "generated_at_ms": 1767225600000,

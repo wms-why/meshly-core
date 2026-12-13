@@ -15,8 +15,8 @@ env:
 jobs:
   # `meshly update` compares the running binary's version against the release
   # tag, and `releases/latest` is a redirect to `/releases/download/<tag>/…`.
-  # Both silently misbehave if the tag and the built version disagree (v1.1.5
-  # artifacts published under v1.2.0, "update available" forever, …), so refuse
+  # Both silently misbehave if the tag and the built version disagree (v0.1.5
+  # artifacts published under v0.1.6, "update available" forever, …), so refuse
   # to publish at all.
   #
   # The version compared here is the **release line** — the version declared by

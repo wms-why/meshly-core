@@ -17,9 +17,11 @@ members = [
 # crates — `crates/client` and `crates/server` declare it explicitly,
 # because a release tag names it and `meshly update` compares against it.
 # The two lines are independent: a library change does not force a release,
-# and a release does not look like a library break. `crates/e2e/tests/
-# version_policy.rs` enforces this, and `.github/workflows/release.yml`
-# validates every tag against the release line.
+# and a release does not look like a library break — but both stay under the
+# `0.1` prefix, because the product is pre-1.0 and every component versions
+# there (`docs/development.md` §1 in the umbrella checkout).
+# `crates/e2e/tests/version_policy.rs` enforces the split and the prefix, and
+# `.github/workflows/release.yml` validates every tag against the release line.
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"

@@ -12,7 +12,7 @@ with one of them.
 
 - The **release line** is the version of the two published binaries,
   `meshly-core-client` and `meshly-core-server`. It is what a release tag
-  names (`v1.1.5`), what `--version` prints, and what this engine compares the
+  names (`v0.1.6`), what `--version` prints, and what this engine compares the
   running binary against. Both binary crates declare it explicitly in their
   `Cargo.toml`, so `env!("CARGO_PKG_VERSION")` inside them *is* the release
   line.
@@ -39,7 +39,7 @@ binaries" rule.
   `crates/server` — which must be the same number, since one tag publishes
   both binaries — and refuses the release if the tag is anything else.
   `releases/latest` + semver comparison both assume the tag and the built
-  version are the same string; a prerelease tag (`v1.1.6-rc.1`) means the
+  version are the same string; a prerelease tag (`v0.1.6-rc.1`) means the
   version in those two manifests must carry the same suffix. The **library**
   line (`[workspace.package].version`) is deliberately *not* consulted: it is
   not what a tag names.
@@ -93,13 +93,13 @@ binaries" rule.
 
 `meshly-core-server` has **no subcommands** and therefore no subcommand-scoped
 `--version`. Its `--version` takes an *optional* `TAG`: bare it prints the
-version (as before), `--update --version v1.1.6` selects a release. That is why
+version (as before), `--update --version v0.1.6` selects a release. That is why
 `disable_version_flag = true` is set on its `Cli`.
 
 ```text
 meshly-core-client update            # install the latest stable release (alias: upgrade)
 meshly-core-client update --channel prerelease
-meshly-core-client update --version v1.1.6   # pin a tag instead of tracking latest
+meshly-core-client update --version v0.1.6   # pin a tag instead of tracking latest
 meshly-core-client update --check            # report only, install nothing
 meshly-core-client update --dry-run --yes    # download + verify, change nothing
 meshly-core-server --check-update            # JSON: current/latest/updateAvailable

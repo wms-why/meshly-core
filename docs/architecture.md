@@ -273,17 +273,19 @@ So an embedder depends on the crates like this:
 
 ```toml
 # GUI embedder that renders or scans pairing QR images (the desktop app).
-meshly-core-client = { version = "1.1", default-features = false, features = ["pair-image"] }
+meshly-core-client = { version = "0.1", default-features = false, features = ["pair-image"] }
 meshly-core-common = { version = "0.1", default-features = false }
 
 # Headless embedder: text pairing only.
-meshly-core-client = { version = "1.1", default-features = false }
+meshly-core-client = { version = "0.1", default-features = false }
 ```
 
 `meshly-core-client` carries the **release line** and `meshly-core-common` the
-**library line**, so the two requirements differ — see
-[`self-update.md`](self-update.md#two-version-lines). The desktop app pins
-`meshly-core` by git revision instead, so it does not depend on either number.
+**library line**. Both sit under `0.1`, so a requirement written as `0.1`
+currently admits either — read which line a crate carries rather than the
+number — see [`self-update.md`](self-update.md#two-version-lines). The desktop
+app pins `meshly-core` by git revision instead, so it does not depend on either
+number.
 
 `cargo tree -p meshly-core-client --no-default-features` therefore shows no
 `clap`, `tracing-subscriber`, `semver`, `tar`, `minisign-verify`, `qrcode`,

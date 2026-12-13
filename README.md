@@ -256,11 +256,11 @@ Before installing, both ask what they resolved and then verify:
 
 ```bash
 meshly-core-client update --check
-# current v1.1.5, latest v1.1.6
+# current v0.1.5, latest v0.1.6
 echo $?                            # 2 = update available, 0 = up to date, 1 = error
 
 meshly-core-server --check-update
-# {"current":"1.1.5","latest":"v1.1.6","updateAvailable":true}
+# {"current":"0.1.5","latest":"v0.1.6","updateAvailable":true}
 ```
 
 `--check` never downloads an archive and never writes anything, which makes it
@@ -269,7 +269,7 @@ safe in cron, health checks, and `if` statements.
 ### Choosing a release
 
 ```bash
-meshly-core-client update --version v1.1.6     # pin a tag (also: downgrade)
+meshly-core-client update --version v0.1.6     # pin a tag (also: downgrade)
 meshly-core-client update --channel prerelease # newest -rc / -beta
 meshly-core-client update --dry-run            # download + verify, write nothing
 meshly-core-client update --force              # reinstall the same version
