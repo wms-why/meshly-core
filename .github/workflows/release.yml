@@ -122,7 +122,7 @@ jobs:
 
       - name: Build (native)
         if: matrix.use_cross == 'false'
-        run: cargo build --target ${{ matrix.target }} ${{ matrix.cargo_args }}
+        run: cargo build --locked --target ${{ matrix.target }} ${{ matrix.cargo_args }}
 
       - name: Build (cross)
         if: matrix.use_cross == 'true'
@@ -130,7 +130,7 @@ jobs:
         with:
           command: build
           target: ${{ matrix.target }}
-          args: ${{ matrix.cargo_args }}
+          args: --locked ${{ matrix.cargo_args }}
 
       - name: Package client (tar.gz)
         if: runner.os != 'Windows'
@@ -193,19 +193,25 @@ jobs:
           set -euo pipefail
           cd artifacts
           ls -l
+          # The archives the matrix above produces, named one by one: a target that silently
+          # built nothing fails here instead of shipping a release without that platform.
+          expected=(
+            meshly-core-client-linux-x86_64.tar.gz
+            meshly-core-client-linux-aarch64.tar.gz
+            meshly-core-client-macos-x86_64.tar.gz
+            meshly-core-client-macos-aarch64.tar.gz
+            meshly-core-client-windows-x86_64.zip
+            meshly-core-server-linux-x86_64.tar.gz
+            meshly-core-server-linux-aarch64.tar.gz
+          )
+          for archive in "${expected[@]}"; do
+            test -f "${archive}" || { echo "::error::missing ${archive}"; exit 1; }
+          done
           # sha256sum format: "<64-hex>  <filename>". This is a contract: the
           # web installer (meshly-web/src/features/install/install-script.ts)
           # and `meshly update` both parse it, and minisign signs these exact
           # bytes. Do not reformat this file.
-          sha256sum \
-            meshly-core-client-linux-x86_64.tar.gz \
-            meshly-core-client-linux-aarch64.tar.gz \
-            meshly-core-client-macos-x86_64.tar.gz \
-            meshly-core-client-macos-aarch64.tar.gz \
-            meshly-core-client-windows-x86_64.zip \
-            meshly-core-server-linux-x86_64.tar.gz \
-            meshly-core-server-linux-aarch64.tar.gz \
-            > checksums.txt
+          sha256sum "${expected[@]}" > checksums.txt
           cat checksums.txt
 
       # Signs the manifest, not the archives: one signature authenticates every
@@ -260,6 +266,15 @@ jobs:
     needs: [build, checksums]
     runs-on: ubuntu-latest
     steps:
+      # `workflow_dispatch` runs on a branch ref, and the release this job publishes is named by
+      # the tag. Without a tag there is nothing to name it after, and `github.ref_name` would be a
+      # branch — so refuse instead of publishing a release attached to `main`.
+      - name: Require a v* tag
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::error::this workflow publishes the release named by the tag; run it against a v* tag (Actions → Run workflow → pick the tag, or re-run the tag's own run), not a branch"
+          exit 1
+
       - name: Download all archives
         uses: actions/download-artifact@v4
         with:
@@ -287,6 +302,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           files: dist/*
           draft: false
           # A prerelease tag is `v<version>-rc.1` / `v<version>-beta.2`, so
