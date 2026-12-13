@@ -56,6 +56,8 @@ fn run_binary(cwd: &Path, args: &[&str]) -> std::process::Output {
     ProcessCommand::new(env!("CARGO_BIN_EXE_meshly-core-server"))
         .current_dir(cwd)
         .env("HOME", cwd)
+        // Keep `dirs` predictable on Linux too (see discovery_cli.rs).
+        .env("XDG_CONFIG_HOME", cwd.join(".config"))
         .env_remove("MESHLY_LICENSE_PUBKEY")
         .args(args)
         .output()

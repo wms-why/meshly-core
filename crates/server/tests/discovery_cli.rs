@@ -18,6 +18,10 @@ fn binary(args: &[&str], cwd: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_meshly-core-server"))
         .current_dir(cwd)
         .env("HOME", cwd)
+        // Keep `dirs` predictable on Linux too: a runner that exports
+        // XDG_CONFIG_HOME would otherwise put the identity outside the
+        // isolated HOME, which is the whole point of the override.
+        .env("XDG_CONFIG_HOME", cwd.join(".config"))
         .env_remove("MESHLY_LICENSE_PUBKEY")
         .args(args)
         .output()
@@ -226,6 +230,8 @@ fn invite_password_can_come_from_stdin() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_meshly-core-server"))
         .current_dir(dir.path())
         .env("HOME", dir.path())
+        // Keep `dirs` predictable on Linux too (see discovery_cli.rs).
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .args([
             "invite",
             "--group",
