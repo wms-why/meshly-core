@@ -4,7 +4,7 @@ name = "meshly-core-server"
 # release tag and compared by the self-update engine. It is deliberately not
 # the workspace (library) version, though both sit under `0.1`:
 # see the comment in the root Cargo.toml.
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
