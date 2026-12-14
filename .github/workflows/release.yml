@@ -29,7 +29,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compare tag with the release-line version
         run: |
@@ -108,7 +108,7 @@ jobs:
             client_archive: meshly-core-client-windows-x86_64.zip
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -160,7 +160,7 @@ jobs:
           Get-Item "${{ matrix.client_archive }}" | Format-List Name, Length
 
       - name: Upload client artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.client_archive }}
           path: ${{ matrix.client_archive }}
@@ -169,7 +169,7 @@ jobs:
 
       - name: Upload server artifact
         if: matrix.server_archive != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.server_archive }}
           path: ${{ matrix.server_archive }}
@@ -182,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: "meshly-core-*"
@@ -245,7 +245,7 @@ jobs:
           cat checksums.txt.minisig
 
       - name: Upload checksums.txt
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: checksums.txt
           path: artifacts/checksums.txt
@@ -254,7 +254,7 @@ jobs:
 
       - name: Upload checksums.txt.minisig
         if: hashFiles('artifacts/checksums.txt.minisig') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: checksums.txt.minisig
           path: artifacts/checksums.txt.minisig
@@ -276,14 +276,14 @@ jobs:
           exit 1
 
       - name: Download all archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "meshly-core-*"
           merge-multiple: true
 
       - name: Download checksums.txt
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: checksums.txt
           path: dist
@@ -291,7 +291,7 @@ jobs:
       # Optional: absent when the signing secret is not configured.
       - name: Download checksums.txt.minisig
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: checksums.txt.minisig
           path: dist
@@ -300,7 +300,7 @@ jobs:
         run: ls -l dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
