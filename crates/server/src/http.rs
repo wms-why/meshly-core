@@ -948,10 +948,9 @@ impl HttpIngress {
             .state
             .lookup_public(&uuid)
             .ok_or(StatusCode::NOT_FOUND)?;
-        // Scope or provider-node revocation applies to already-published
+        // Revoked legacy tokens or provider nodes apply to already-published
         // endpoints too, not only to new sessions/relays.
-        if self.state.is_scope_revoked(&endpoint.scope_key)
-            || self.state.is_token_revoked(&endpoint.scope_key)
+        if self.state.is_token_revoked(&endpoint.scope_key)
             || self.state.is_node_revoked(endpoint.provider_id)
         {
             return Err(StatusCode::FORBIDDEN);

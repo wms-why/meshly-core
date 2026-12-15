@@ -126,9 +126,9 @@ pub const CONTROL_ERR_REGISTER_FAILED: u16 = 3;
 pub const CONTROL_ERR_PUBLISH_FAILED: u16 = 4;
 /// `Unpublish` failed.
 pub const CONTROL_ERR_UNPUBLISH_FAILED: u16 = 5;
-/// The group's credentials were rotated or revoked. The server refuses the
-/// `scope_key` even when ad-hoc creation is enabled, so a stale client can
-/// never silently fall into an orphaned group keyed by an old password.
+/// The presented credentials (a node or token) were revoked. The server
+/// refuses the `Hello`/relay while the revocation is active. The constant name
+/// is kept for wire compatibility.
 pub const CONTROL_ERR_SCOPE_REVOKED: u16 = 9;
 /// An ad-hoc group could not be created: `[groups].allow_adhoc` is off, or
 /// `[groups].max_adhoc_groups` was reached, or the presented key is not a

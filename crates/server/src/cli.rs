@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-pub use crate::ctl_args::{CtlAction, CtlArgs, GroupAction, PolicyAction, RevokeKindArg};
+pub use crate::ctl_args::{CtlAction, CtlArgs, PolicyAction, RevokeKindArg};
 
 /// The automatic `--version` flag is disabled because `--version <TAG>` is also
 /// how `--update` selects a release; the manual flag below does both jobs.

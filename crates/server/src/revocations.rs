@@ -2,9 +2,10 @@
 //!
 //! Revocations are not declarative: `policy.json` describes the current bundle
 //! (which the web control plane may replace wholesale), while this file keeps
-//! every scope/node/token revocation ever applied until it expires. A later
+//! every node/token revocation ever applied until it expires. A later
 //! bundle that omits a previously revoked `jti` must never un-revoke it after
-//! a restart.
+//! a restart. Every entry must expire (a missing `expires_at` defaults to
+//! `now + 30 days`), so the table stays bounded and sweepable.
 //!
 //! Writes go through the same atomic `0600` + parent-dir fsync helper as
 //! `policy.json`, and the merged table is capped. A corrupt file fails closed:
@@ -28,6 +29,19 @@ pub const REVOCATIONS_FILE: &str = "revocations.json";
 pub const MAX_REVOCATION_ENTRIES: usize = 100_000;
 /// Warn once a live table grows past this percentage of the cap.
 const CAP_WARN_PERCENT: usize = 80;
+/// Lifetime of a revocation entry that did not carry an explicit `expires_at`.
+pub const DEFAULT_REVOCATION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+fn default_expires_at() -> i64 {
+    now_secs().saturating_add(DEFAULT_REVOCATION_TTL_SECS)
+}
+
+fn deserialize_expires_at<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_else(default_expires_at))
+}
 
 /// One durable revocation record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,16 +51,20 @@ pub struct StoredRevocation {
     pub target: String,
     #[serde(default)]
     pub reason: String,
-    /// UTC Unix seconds, or `None` for until explicitly lifted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
+    /// UTC Unix seconds. Always finite; omitted values default to 30 days
+    /// from load/parse time so a stored entry can never live forever.
+    #[serde(
+        default = "default_expires_at",
+        deserialize_with = "deserialize_expires_at"
+    )]
+    pub expires_at: i64,
     /// UTC Unix seconds when the revocation was recorded.
     pub revoked_at: i64,
 }
 
 impl StoredRevocation {
     fn active(&self, now: i64) -> bool {
-        self.expires_at.is_none_or(|exp| now < exp)
+        now < self.expires_at
     }
 }
 
@@ -99,7 +117,22 @@ impl RevocationStore {
                 return Err(e).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        let repr: RevocationRepr = serde_json::from_slice(&bytes)
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse {}", self.path.display()))?;
+        let raw_entries = value
+            .as_array()
+            .or_else(|| value.get("entries").and_then(|v| v.as_array()));
+        if let Some(entries) = raw_entries {
+            for entry in entries {
+                if entry.get("kind").and_then(|k| k.as_str()) == Some("scope") {
+                    bail!(
+                        "revocations file {} contains a `scope` entry, but group scope revocation was removed; delete the file before restarting",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+        let repr: RevocationRepr = serde_json::from_value(value)
             .with_context(|| format!("parse {}", self.path.display()))?;
         let entries = match repr {
             RevocationRepr::Wrapped(file) => file.entries,
@@ -124,9 +157,9 @@ impl RevocationStore {
     /// Add `additions` to the durable table, sweeping expired entries before
     /// writing. Existing entries are never removed by an omission in the new
     /// slice. A duplicate target widens `expires_at` to the later deadline
-    /// (never shortens it; `None` wins) while keeping the original `reason`
-    /// and `revoked_at`. If the merged table would exceed the cap, **nothing
-    /// is written** and an error is returned.
+    /// (never shortens it) while keeping the original `reason` and
+    /// `revoked_at`. If the merged table would exceed the cap, **nothing is
+    /// written** and an error is returned.
     ///
     /// A table that grows past 80 % of the cap logs a `warn!` with the live
     /// count and cap (never targets); a refused write logs an `error!`.
@@ -195,7 +228,6 @@ impl RevocationStore {
                 entry.reason.as_str()
             };
             match entry.kind {
-                RevocationKind::Scope => state.revoke_scope(&entry.target, reason),
                 RevocationKind::Token => {
                     state.revoke_token(&entry.target, reason, entry.expires_at)
                 }
@@ -221,8 +253,7 @@ impl RevocationStore {
 /// Expired existing rows are swept first and expired additions are ignored:
 /// an expired instruction never extends or recreates a revocation. If a live
 /// row already matches `(kind, target)`, the original `reason` and
-/// `revoked_at` are kept and `expires_at` becomes the later of the two
-/// (`None`, "until explicitly lifted", wins over any timestamp), so a
+/// `revoked_at` are kept and `expires_at` becomes the later of the two, so a
 /// re-revocation can widen a revocation but never shorten it. Because the
 /// expired row was swept, a *new* still-active instruction for a target whose
 /// old row already expired is recorded as a fresh entry (new `reason` and
@@ -249,10 +280,7 @@ fn merge_additions(
         let key = (addition.kind, addition.target.clone());
         if let Some(&idx) = index.get(&key) {
             let existing = &mut merged[idx];
-            existing.expires_at = match (existing.expires_at, addition.expires_at) {
-                (None, _) | (_, None) => None,
-                (Some(a), Some(b)) => Some(a.max(b)),
-            };
+            existing.expires_at = existing.expires_at.max(addition.expires_at);
         } else {
             index.insert(key, merged.len());
             merged.push(addition.clone());
@@ -271,21 +299,6 @@ fn merge_additions(
 /// expired `revoked_jtis` are skipped (nothing left to reject).
 pub fn entries_from_bundle(bundle: &AdminPolicyBundle, now: i64) -> Result<Vec<StoredRevocation>> {
     let mut out = Vec::new();
-    if let Some(scopes) = &bundle.revoked_scopes {
-        for entry in scopes {
-            out.push(StoredRevocation {
-                kind: RevocationKind::Scope,
-                target: entry.scope_key.clone(),
-                reason: if entry.reason.is_empty() {
-                    "revoked by policy bundle".into()
-                } else {
-                    entry.reason.clone()
-                },
-                expires_at: None,
-                revoked_at: now,
-            });
-        }
-    }
     for entry in &bundle.revoked_jtis {
         if entry.expires_at <= now.max(0) as u64 {
             continue;
@@ -301,7 +314,7 @@ pub fn entries_from_bundle(bundle: &AdminPolicyBundle, now: i64) -> Result<Vec<S
             kind: RevocationKind::Token,
             target: entry.jti.clone(),
             reason: "revoked by policy bundle".into(),
-            expires_at: Some(expires_at),
+            expires_at,
             revoked_at: now,
         });
     }
@@ -326,7 +339,7 @@ pub fn persist_bundle(store: &RevocationStore, bundle: &AdminPolicyBundle) -> Re
 mod tests {
     use super::*;
 
-    fn entry(kind: RevocationKind, target: &str, expires_at: Option<i64>) -> StoredRevocation {
+    fn entry(kind: RevocationKind, target: &str, expires_at: i64) -> StoredRevocation {
         StoredRevocation {
             kind,
             target: target.into(),
@@ -343,9 +356,8 @@ mod tests {
         assert!(store.load(1500).unwrap().is_empty());
 
         let entries = vec![
-            entry(RevocationKind::Scope, "g1:scope", None),
-            entry(RevocationKind::Token, "jti-1", Some(2000)),
-            entry(RevocationKind::Node, &"ab".repeat(32), None),
+            entry(RevocationKind::Token, "jti-1", 2000),
+            entry(RevocationKind::Node, &"ab".repeat(32), 3000),
         ];
         store.append(&entries, 1000).unwrap();
 
@@ -353,7 +365,7 @@ mod tests {
         assert_eq!(loaded, entries);
         let raw = std::fs::read_to_string(store.path()).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
 
         #[cfg(unix)]
         {
@@ -376,13 +388,13 @@ mod tests {
 
     #[test]
     fn merge_keeps_existing_entries_and_caps_the_table() {
-        let existing = vec![entry(RevocationKind::Token, "old", Some(5000))];
+        let existing = vec![entry(RevocationKind::Token, "old", 5000)];
         let additions = vec![
-            entry(RevocationKind::Token, "new", Some(5000)),
+            entry(RevocationKind::Token, "new", 5000),
             // Duplicate target does not grow the table.
-            entry(RevocationKind::Token, "old", Some(9999)),
+            entry(RevocationKind::Token, "old", 9999),
             // Expired addition is dropped.
-            entry(RevocationKind::Token, "dead", Some(100)),
+            entry(RevocationKind::Token, "dead", 100),
         ];
         let merged = merge_additions(existing.clone(), &additions, 1000, 10).unwrap();
         assert_eq!(merged.len(), 2);
@@ -390,13 +402,13 @@ mod tests {
         assert_eq!(merged[0].target, "old");
         assert_eq!(merged[0].reason, existing[0].reason);
         assert_eq!(merged[0].revoked_at, existing[0].revoked_at);
-        assert_eq!(merged[0].expires_at, Some(9999));
+        assert_eq!(merged[0].expires_at, 9999);
         assert_eq!(merged[1].target, "new");
 
         let too_many = vec![
-            entry(RevocationKind::Token, "a", None),
-            entry(RevocationKind::Token, "b", None),
-            entry(RevocationKind::Token, "c", None),
+            entry(RevocationKind::Token, "a", 5000),
+            entry(RevocationKind::Token, "b", 5000),
+            entry(RevocationKind::Token, "c", 5000),
         ];
         let err = merge_additions(Vec::new(), &too_many, 1000, 2).unwrap_err();
         assert!(format!("{err:#}").contains("maximum"), "{err:#}");
@@ -407,7 +419,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RevocationStore::new(dir.path());
         let entries: Vec<StoredRevocation> = (0..=MAX_REVOCATION_ENTRIES)
-            .map(|i| entry(RevocationKind::Token, &format!("jti-{i}"), None))
+            .map(|i| entry(RevocationKind::Token, &format!("jti-{i}"), 5000))
             .collect();
         let err = store.append(&entries, 1000).unwrap_err();
         assert!(format!("{err:#}").contains("maximum"), "{err:#}");
@@ -425,6 +437,53 @@ mod tests {
     }
 
     #[test]
+    fn legacy_scope_entry_fails_closed_naming_the_removed_concept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RevocationStore::new(dir.path());
+        let raw = serde_json::json!({
+            "entries": [{
+                "kind": "scope",
+                "target": "g1:abcdef",
+                "reason": "old",
+                "expires_at": null,
+                "revoked_at": 1000
+            }]
+        });
+        std::fs::write(store.path(), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let err = store.load(1000).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("scope"), "{text}");
+        assert!(text.contains("removed"), "{text}");
+        assert!(text.contains("delete the file"), "{text}");
+    }
+
+    #[test]
+    fn missing_stored_expires_at_defaults_to_thirty_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RevocationStore::new(dir.path());
+        let before = now_secs();
+        let raw = serde_json::json!({
+            "entries": [{
+                "kind": "node",
+                "target": "ab".repeat(32),
+                "reason": "no expiry",
+                "revoked_at": before
+            }]
+        });
+        std::fs::write(store.path(), serde_json::to_vec(&raw).unwrap()).unwrap();
+        let loaded = store.load(before).unwrap();
+        let after = now_secs();
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded[0].expires_at >= before.saturating_add(DEFAULT_REVOCATION_TTL_SECS)
+                && loaded[0].expires_at <= after.saturating_add(DEFAULT_REVOCATION_TTL_SECS),
+            "expires_at {} must default to now + {}",
+            loaded[0].expires_at,
+            DEFAULT_REVOCATION_TTL_SECS
+        );
+    }
+
+    #[test]
     fn expired_entries_are_swept_on_load_and_write() {
         let dir = tempfile::tempdir().unwrap();
         let store = RevocationStore::new(dir.path());
@@ -432,8 +491,8 @@ mod tests {
             store.path(),
             serde_json::to_vec(&RevocationFile {
                 entries: vec![
-                    entry(RevocationKind::Token, "jti-expired", Some(1500)),
-                    entry(RevocationKind::Token, "jti-live", Some(5000)),
+                    entry(RevocationKind::Token, "jti-expired", 1500),
+                    entry(RevocationKind::Token, "jti-live", 5000),
                 ],
             })
             .unwrap(),
@@ -447,12 +506,12 @@ mod tests {
 
         // A write at now=2000 sweeps it from disk as well.
         store
-            .append(&[entry(RevocationKind::Scope, "g1:new", None)], 2000)
+            .append(&[entry(RevocationKind::Token, "jti-new", 5000)], 2000)
             .unwrap();
         let raw = std::fs::read_to_string(store.path()).unwrap();
         assert!(!raw.contains("jti-expired"));
         assert!(raw.contains("jti-live"));
-        assert!(raw.contains("g1:new"));
+        assert!(raw.contains("jti-new"));
     }
 
     #[test]
@@ -462,11 +521,6 @@ mod tests {
         let bundle = AdminPolicyBundle {
             policy,
             publish_allowlist: None,
-            groups: None,
-            revoked_scopes: Some(vec![meshly_core_common::admin::ScopeRevocationSpec {
-                scope_key: "g1:abc".into(),
-                reason: String::new(),
-            }]),
             revoked_jtis: vec![
                 meshly_core_common::admin::RevokedJtiEntry {
                     jti: "expired".into(),
@@ -477,17 +531,17 @@ mod tests {
                     expires_at: 2000,
                 },
             ],
-            groups_declarative: false,
         };
         let entries = entries_from_bundle(&bundle, 1000).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].kind, RevocationKind::Scope);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, RevocationKind::Token);
+        assert_eq!(entries[0].target, "live");
+        assert_eq!(entries[0].expires_at, 2000);
         assert_eq!(entries[0].reason, "revoked by policy bundle");
-        assert_eq!(entries[1].target, "live");
     }
 
     #[test]
-    fn re_revocation_widens_deadline_but_never_shortens_or_drops_never_expires() {
+    fn re_revocation_widens_deadline_but_never_shortens() {
         let dir = tempfile::tempdir().unwrap();
         let store = RevocationStore::new(dir.path());
 
@@ -495,7 +549,7 @@ mod tests {
             kind: RevocationKind::Token,
             target: "jti-1".into(),
             reason: "first".into(),
-            expires_at: Some(2000),
+            expires_at: 2000,
             revoked_at: 1000,
         };
         store.append(&[first], 1000).unwrap();
@@ -504,13 +558,13 @@ mod tests {
             kind: RevocationKind::Token,
             target: "jti-1".into(),
             reason: "second".into(),
-            expires_at: Some(3000),
+            expires_at: 3000,
             revoked_at: 1200,
         };
         store.append(&[later], 1000).unwrap();
         let loaded = store.load(1000).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].expires_at, Some(3000));
+        assert_eq!(loaded[0].expires_at, 3000);
         assert_eq!(loaded[0].reason, "first");
         assert_eq!(loaded[0].revoked_at, 1000);
 
@@ -518,54 +572,15 @@ mod tests {
             kind: RevocationKind::Token,
             target: "jti-1".into(),
             reason: "third".into(),
-            expires_at: Some(1500),
+            expires_at: 1500,
             revoked_at: 1300,
         };
         store.append(&[shorter], 1000).unwrap();
         let loaded = store.load(1000).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].expires_at, Some(3000));
+        assert_eq!(loaded[0].expires_at, 3000);
         assert_eq!(loaded[0].reason, "first");
         assert_eq!(loaded[0].revoked_at, 1000);
-
-        // `None` (until explicitly lifted) wins over any timestamp, and an
-        // existing `None` is never narrowed to a timestamp.
-        let never = entry(RevocationKind::Scope, "g1:never", None);
-        store.append(&[never], 1000).unwrap();
-        let timestamped = StoredRevocation {
-            kind: RevocationKind::Scope,
-            target: "g1:never".into(),
-            reason: "later".into(),
-            expires_at: Some(99_999),
-            revoked_at: 1400,
-        };
-        store.append(&[timestamped], 1000).unwrap();
-        let loaded = store.load(1000).unwrap();
-        let never_row = loaded.iter().find(|e| e.target == "g1:never").unwrap();
-        assert_eq!(never_row.expires_at, None);
-        assert_eq!(never_row.reason, "test");
-        assert_eq!(never_row.revoked_at, 1000);
-
-        // A timestamped row re-revoked with `None` becomes permanent.
-        store
-            .append(
-                &[entry(RevocationKind::Token, "jti-forever", Some(5000))],
-                1000,
-            )
-            .unwrap();
-        let permanent = StoredRevocation {
-            kind: RevocationKind::Token,
-            target: "jti-forever".into(),
-            reason: "permanent".into(),
-            expires_at: None,
-            revoked_at: 1500,
-        };
-        store.append(&[permanent], 1000).unwrap();
-        let loaded = store.load(1000).unwrap();
-        let row = loaded.iter().find(|e| e.target == "jti-forever").unwrap();
-        assert_eq!(row.expires_at, None);
-        assert_eq!(row.reason, "test");
-        assert_eq!(row.revoked_at, 1000);
     }
 
     #[test]
@@ -573,14 +588,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RevocationStore::new(dir.path());
         store
-            .append(&[entry(RevocationKind::Token, "jti-old", Some(1500))], 1000)
+            .append(&[entry(RevocationKind::Token, "jti-old", 1500)], 1000)
             .unwrap();
 
         let fresh = StoredRevocation {
             kind: RevocationKind::Token,
             target: "jti-old".into(),
             reason: "fresh".into(),
-            expires_at: Some(3000),
+            expires_at: 3000,
             revoked_at: 2000,
         };
         // The old row expired at 1500; at now=2000 the new active instruction
@@ -590,7 +605,7 @@ mod tests {
         assert_eq!(loaded, vec![fresh]);
 
         // An expired instruction is ignored even when the target is live.
-        let expired = entry(RevocationKind::Token, "jti-old", Some(2500));
+        let expired = entry(RevocationKind::Token, "jti-old", 2500);
         store.append(&[expired], 3000).unwrap();
         let loaded = store.load(3000).unwrap();
         assert!(loaded.is_empty());
@@ -656,7 +671,7 @@ mod tests {
 
         // Exactly 80 % (8 of a 10-entry cap) does not warn.
         let at_eighty: Vec<StoredRevocation> = (0..8)
-            .map(|i| entry(RevocationKind::Token, &format!("secret-target-{i}"), None))
+            .map(|i| entry(RevocationKind::Token, &format!("secret-target-{i}"), 5000))
             .collect();
         store.append_with_cap(&at_eighty, 1000, 10).unwrap();
         assert!(
@@ -668,7 +683,7 @@ mod tests {
         // The 9th entry takes the table past 80 %.
         store
             .append_with_cap(
-                &[entry(RevocationKind::Token, "secret-target-8", None)],
+                &[entry(RevocationKind::Token, "secret-target-8", 5000)],
                 1000,
                 10,
             )
@@ -688,8 +703,8 @@ mod tests {
         let err = store
             .append_with_cap(
                 &[
-                    entry(RevocationKind::Token, "secret-target-9", None),
-                    entry(RevocationKind::Token, "secret-target-10", None),
+                    entry(RevocationKind::Token, "secret-target-9", 5000),
+                    entry(RevocationKind::Token, "secret-target-10", 5000),
                 ],
                 1000,
                 10,

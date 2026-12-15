@@ -194,9 +194,6 @@ pub fn build(
             "configured": policy.auth_config().verifying_key.is_some(),
         },
         "denials": audit.denials_snapshot(),
-        "revoked_scopes": state.revoked_scopes_snapshot().into_iter()
-            .map(|(prefix, reason)| json!({ "scope_key_prefix": prefix, "reason": reason }))
-            .collect::<Vec<_>>(),
         "revoked_nodes": state.revoked_nodes_snapshot().into_iter()
             .map(|(node, reason, expires_at)| json!({
                 "node_id": canonical_node_id(&node),
@@ -265,10 +262,7 @@ mod tests {
             PolicyEngine::new_with_explicit_caps(Policy::default_free(), LicenseState::None, false);
         let audit = AuditLog::new();
         let snapshot = admin_snapshot(&state, &"0".repeat(64), None, &policy, &audit);
-        assert_eq!(
-            snapshot["bundle_features"],
-            json!(["revoked_jtis", "groups_declarative"])
-        );
+        assert_eq!(snapshot["bundle_features"], json!(["revoked_jtis"]));
         assert!(snapshot["supported_capabilities"].is_array());
     }
 }

@@ -15,9 +15,8 @@ use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
 use meshly_core_common::group::derive_scope_key;
 use meshly_core_common::policy::CapabilitySet;
 use meshly_core_common::protocol::{
-    CAPABILITY_DISCOVER, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED,
-    CONTROL_ERR_UNKNOWN_GROUP, DiscoverOk, Frame, Hello, HelloOk, PeerInfo, Register, RegisterOk,
-    SubscribeOk,
+    CAPABILITY_DISCOVER, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_UNKNOWN_GROUP, DiscoverOk, Frame,
+    Hello, HelloOk, PeerInfo, Register, RegisterOk, SubscribeOk,
 };
 
 use meshly_core_server::control::{ControlConfig, ControlHandler};
@@ -71,7 +70,10 @@ async fn spawn_server(state: Arc<ServerState>) -> (Endpoint, Router) {
 
 async fn make_client() -> Endpoint {
     let dir = tempdir().unwrap();
-    meshly_core_test_support::test_endpoint(dir.path()).await.unwrap().0
+    meshly_core_test_support::test_endpoint(dir.path())
+        .await
+        .unwrap()
+        .0
 }
 
 /// Open a control connection and send `Hello`; returns the connection and the
@@ -415,34 +417,6 @@ async fn max_adhoc_groups_is_enforced() {
     assert_eq!(state.adhoc_group_count(), 1);
 
     drop(conn_b);
-    router.shutdown().await.ok();
-}
-
-#[tokio::test]
-async fn revoked_scope_is_refused_even_with_adhoc_enabled() {
-    let scope = derive_scope_key("home", "old-pw").unwrap();
-    let state = make_state(&[], policy(true, 0));
-    let (server, router) = spawn_server(state.clone()).await;
-
-    // A first client gets in and proves ad-hoc creation works.
-    let client = make_client().await;
-    let conn = expect_hello(&client, &server, &scope, "old-client").await;
-    assert_eq!(state.adhoc_group_count(), 1);
-
-    // Rotate: the web console revokes the old scope key.
-    state.revoke_scope(&scope, "password rotated");
-    assert!(state.is_scope_revoked(&scope));
-
-    // A stale client presenting the old scope key is refused outright — it
-    // must not silently re-create an orphaned group under the old password.
-    let stale = make_client().await;
-    let (stale_conn, answer) = hello(&stale, &server, &scope, "stale-client").await;
-    let (code, reason) = answer.expect_err("revoked scope must be rejected");
-    assert_eq!(code, CONTROL_ERR_SCOPE_REVOKED);
-    assert!(reason.contains("rotated or revoked"), "reason: {reason}");
-
-    drop(conn);
-    drop(stale_conn);
     router.shutdown().await.ok();
 }
 

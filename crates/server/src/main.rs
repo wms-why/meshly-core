@@ -20,7 +20,7 @@ use meshly_core_common::alpn::{alpn_control, alpn_data};
 use meshly_core_common::config::{EXIT_CONFIG_NOT_READY, ServerConfig};
 use meshly_core_common::license::{LicenseState, ServerMode};
 use meshly_core_common::policy::Capability;
-use meshly_core_server::cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
+use meshly_core_server::cli::{Cli, Command, CtlAction, LicenseAction, PolicyAction};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -703,36 +703,6 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
             "/admin/v1/policy".into(),
             Some(ctl::policy_body(file)?),
         ),
-        CtlAction::Group {
-            action: GroupAction::Add { scope_key, name },
-        } => (
-            "POST",
-            "/admin/v1/groups".into(),
-            Some(ctl::group_body(scope_key, name)),
-        ),
-        CtlAction::Group {
-            action:
-                GroupAction::Delete {
-                    scope_key,
-                    revoke,
-                    reason,
-                },
-        } => {
-            let mut query = Vec::new();
-            if *revoke {
-                query.push("revoke=true".to_string());
-            }
-            if let Some(reason) = reason {
-                query.push(format!("reason={}", ctl::encode_segment(reason)));
-            }
-            let segment = ctl::encode_segment(scope_key);
-            let path = if query.is_empty() {
-                format!("/admin/v1/groups/{segment}")
-            } else {
-                format!("/admin/v1/groups/{segment}?{}", query.join("&"))
-            };
-            ("DELETE", path, None)
-        }
         CtlAction::Kick { node_id, scope_key } => (
             "POST",
             "/admin/v1/command".into(),
@@ -748,23 +718,6 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
             "/admin/v1/command".into(),
             Some(ctl::command_body(
                 &meshly_core_common::admin::AdminCommandRequest::Unpublish { uuid: uuid.clone() },
-            )),
-        ),
-        CtlAction::RotateGroup {
-            old_scope_key,
-            new_scope_key,
-            display_name,
-            reason,
-        } => (
-            "POST",
-            "/admin/v1/command".into(),
-            Some(ctl::command_body(
-                &meshly_core_common::admin::AdminCommandRequest::RotateGroupToken {
-                    old_scope_key: old_scope_key.clone(),
-                    new_scope_key: new_scope_key.clone(),
-                    display_name: display_name.clone(),
-                    reason: reason.clone(),
-                },
             )),
         ),
         CtlAction::SetRelayRate {

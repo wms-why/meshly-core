@@ -438,7 +438,7 @@ async fn revoked_token_is_refused_at_relay_with_auth_required() {
     state.revoke_token(
         "11111111-1111-4111-8111-111111111111",
         "test revocation",
-        Some(now() + 3600),
+        now() + 3600,
     );
 
     match relay_frame(&consumer, &server, provider.id()).await {

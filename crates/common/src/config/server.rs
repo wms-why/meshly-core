@@ -1,6 +1,6 @@
 //! `server.toml`: the server-side schema.
 //!
-//! Everything a server may set lives here — the managed groups and the ad-hoc
+//! Everything a server may set lives here — the configured groups and the ad-hoc
 //! group policy, the reply-bandwidth relay cap, the public HTTP ingress, the
 //! per-endpoint limits, the local policy/licence/admin plane and the
 //! entitlement-token mode. None of it is a client knob, so none of it can be
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{CommonConfig, ConfigError, REDACTED};
 use crate::uuid::{redact_public_uuid, validate_public_uuid};
 
-/// Server-side: a managed group.
+/// Server-side: a configured group.
 ///
 /// Exactly one of `password` (a derived-scope group) or `group_token` (the
 /// legacy shared token) must be set. With `password`, the server derives the
@@ -681,7 +681,7 @@ fn default_publish_idle_timeout_secs() -> u64 {
 
 /// The `server.toml` schema.
 ///
-/// Only server-authoritative keys exist here: the managed group registry, the
+/// Only server-authoritative keys exist here: the configured group registry, the
 /// local policy, licence and admin plane, the domain-wide relay and ingress
 /// settings and the per-endpoint publish limits. Client-side sections are
 /// absent, so `deny_unknown_fields` turns a stray `[[expose]]` or

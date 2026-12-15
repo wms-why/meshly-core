@@ -483,14 +483,12 @@ A **node group** is defined by `name` + `password`. From that pair the
 ### Runtime
 
 - `registry::ServerState` indexes groups by `scope_key` (O(1) `Hello`).
-  `GroupKind` is `Static` / `Managed` / `Adhoc`; ad-hoc groups are created in
+  `GroupKind` is `Static` / `Adhoc`; ad-hoc groups are created in
   `accept_session` and reclaimed in `drop_session`, both under the same group-map
   write lock — that is what makes create-vs-reclaim race-free. An ad-hoc group's
-  `display_name` is `adhoc:<first 10 chars>`.
-- `revoked_scopes` is checked **before** ad-hoc creation: a rotated scope key is
-  refused with `CONTROL_ERR_SCOPE_REVOKED` (9) even when `allow_adhoc = true`,
-  so a stale client cannot fall into a ghost group. `revoke_scope` does not kick
-  live sessions; drop them explicitly.
+  `display_name` is `adhoc:<first 10 chars>`. The control plane does not manage
+  groups and scope revocation does not exist: only static TOML rows and on-demand
+  ad-hoc groups remain.
 - `Discover` (0x1B) / `DiscoverOk` (0x1C) return only the caller's group:
   canonical NodeIDs, labels, service names/kinds/`requires_service_secret`.
   Never `public_uuid`, passwords, or another group.

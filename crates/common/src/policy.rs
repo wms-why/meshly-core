@@ -263,7 +263,7 @@ impl<'de> Deserialize<'de> for CapabilitySet {
 /// Numeric caps. `None` means unlimited (∞) everywhere.
 ///
 /// There is deliberately **no `max_groups`**: groups are unbounded on
-/// self-hosted installs (decision 9), and managed group counts are a web
+/// self-hosted installs (decision 9), and group counts are a web
 /// concern, not a data-plane quota.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaTable {

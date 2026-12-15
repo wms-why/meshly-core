@@ -197,25 +197,6 @@ pub fn verify_request_signature(
 // Wire types
 // ---------------------------------------------------------------------------
 
-/// One managed group in a policy bundle or group upsert.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedGroupSpec {
-    /// Derived `g1:<64 hex>` scope key.
-    pub scope_key: String,
-    /// Display name for logs and `--status`.
-    pub display_name: String,
-}
-
-/// One revoked `scope_key`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScopeRevocationSpec {
-    pub scope_key: String,
-    #[serde(default)]
-    pub reason: String,
-}
-
 /// Longest accepted entitlement-token `jti` in a bundle.
 pub const MAX_REVOKED_JTI_LEN: usize = 256;
 /// Maximum number of `revoked_jtis` entries accepted in one bundle.
@@ -228,7 +209,7 @@ pub const MAX_REVOKED_JTIS: usize = 10_000;
 pub const MAX_REVOKED_JTI_HORIZON_SECS: i64 = 10 * 365 * 24 * 60 * 60;
 /// Additive bundle fields this server understands, advertised in the admin
 /// snapshot as `bundle_features`.
-pub const BUNDLE_FEATURES: &[&str] = &["revoked_jtis", "groups_declarative"];
+pub const BUNDLE_FEATURES: &[&str] = &["revoked_jtis"];
 
 /// One revoked entitlement token (`jti`) with its expiry time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,20 +232,10 @@ pub struct AdminPolicyBundle {
     pub policy: Policy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_allowlist: Option<Vec<PublishPolicyConfig>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<ManagedGroupSpec>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_scopes: Option<Vec<ScopeRevocationSpec>>,
     /// Revoked entitlement-token ids. Omitted in older bundles, which decode
     /// as an empty list.
     #[serde(default)]
     pub revoked_jtis: Vec<RevokedJtiEntry>,
-    /// Explicit opt-in to declarative managed-group reconciliation: when
-    /// `true`, managed groups omitted from `groups` are pruned. Default
-    /// `false` is merge-only, so an omitted group is never deleted unless the
-    /// bundle says so.
-    #[serde(default)]
-    pub groups_declarative: bool,
 }
 
 /// One imperative admin command (`POST /admin/v1/command`).
@@ -279,15 +250,6 @@ pub enum AdminCommandRequest {
     },
     /// Withdraw a public uuid regardless of which node owns it.
     Unpublish { uuid: String },
-    /// Revoke the old scope and create the new one atomically.
-    RotateGroupToken {
-        old_scope_key: String,
-        new_scope_key: String,
-        #[serde(default)]
-        display_name: Option<String>,
-        #[serde(default)]
-        reason: Option<String>,
-    },
     /// Update a live relay stream and/or the per-consumer override.
     SetRelayRate {
         #[serde(default)]
@@ -298,19 +260,10 @@ pub enum AdminCommandRequest {
     },
 }
 
-/// `POST /admin/v1/groups`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpsertGroupRequest {
-    pub scope_key: String,
-    pub display_name: String,
-}
-
 /// What a revocation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationKind {
-    Scope,
     Token,
     Node,
 }
@@ -568,10 +521,7 @@ mod tests {
         let bundle = AdminPolicyBundle {
             policy: Policy::default_free(),
             publish_allowlist: None,
-            groups: None,
-            revoked_scopes: None,
             revoked_jtis: Vec::new(),
-            groups_declarative: false,
         };
         let json = serde_json::to_string(&bundle).unwrap();
         assert!(json.contains("\"policy\""));
@@ -581,8 +531,7 @@ mod tests {
         let old = r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]}}"#;
         let decoded: AdminPolicyBundle = serde_json::from_str(old).unwrap();
         assert!(decoded.revoked_jtis.is_empty());
-        assert!(!decoded.groups_declarative);
-        assert_eq!(BUNDLE_FEATURES, ["revoked_jtis", "groups_declarative"]);
+        assert_eq!(BUNDLE_FEATURES, ["revoked_jtis"]);
         let with_jti: AdminPolicyBundle = serde_json::from_str(
             r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]},"revoked_jtis":[{"jti":"abc","expires_at":123}]}"#,
         )
@@ -593,6 +542,24 @@ mod tests {
                 jti: "abc".into(),
                 expires_at: 123
             }]
+        );
+    }
+
+    #[test]
+    fn legacy_group_fields_are_rejected_by_deny_unknown_fields() {
+        for field in [
+            r#""groups":[]"#,
+            r#""revoked_scopes":[]"#,
+            r#""groups_declarative":false"#,
+        ] {
+            let json =
+                format!(r#"{{"policy":{{"schema_version":1,"rev":1,"capabilities":[]}},{field}}}"#);
+            let err = serde_json::from_str::<AdminPolicyBundle>(&json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
+        assert!(
+            serde_json::from_str::<RevocationRequest>(r#"{"kind":"scope","target":"g1:abc"}"#)
+                .is_err()
         );
     }
 }

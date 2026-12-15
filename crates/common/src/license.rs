@@ -84,7 +84,7 @@ pub enum ServerMode {
     /// Self-hosted; the default with no licence.
     #[default]
     Standalone,
-    /// Operated through the web control plane (managed groups, remote admin).
+    /// Operated through the web control plane (remote admin).
     Managed,
 }
 

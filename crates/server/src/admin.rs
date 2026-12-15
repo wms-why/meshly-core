@@ -29,7 +29,7 @@ use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
 use meshly_core_common::admin::{
     ADMIN_REPLAY_WINDOW_SECS, AdminCommandRequest, AdminPolicyBundle, RevocationKind,
-    RevocationRequest, UpsertGroupRequest, now_secs, verify_request_signature,
+    RevocationRequest, now_secs, verify_request_signature,
 };
 use meshly_core_common::canonical_node_id;
 use meshly_core_common::config::HttpConfig;
@@ -42,7 +42,7 @@ use tracing::{debug, info, warn};
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
-use crate::registry::{GroupKind, ServerState};
+use crate::registry::ServerState;
 use crate::revocations::{self, RevocationStore, StoredRevocation};
 use crate::store::{self, PolicyStore};
 
@@ -523,11 +523,6 @@ impl AdminServer {
             )),
             (&Method::GET, "/admin/v1/audit") => self.audit_events(parts.uri.query()),
             (&Method::POST, "/admin/v1/command") => self.run_command(&body),
-            (&Method::POST, "/admin/v1/groups") => self.upsert_group(&body),
-            (&Method::DELETE, p) if p.starts_with("/admin/v1/groups/") => {
-                let scope = p.trim_start_matches("/admin/v1/groups/");
-                self.delete_group(scope, parts.uri.query())
-            }
             (&Method::POST, "/admin/v1/revocations") => self.revoke(&body),
             _ => Err(ApiError::not_found("unknown endpoint")),
         };
@@ -717,7 +712,7 @@ impl AdminServer {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        // Validate everything (policy, allowlist rows, managed groups) before
+        // Validate everything (policy, allowlist rows, revoked_jtis) before
         // touching the engine or the disk, so a bad bundle is a pure 400.
         store::validate_bundle(&self.state, &bundle).map_err(ApiError::bad_request)?;
 
@@ -749,22 +744,18 @@ impl AdminServer {
             warn!(err = %e, "admin: policy bundle persistence failed; live state unchanged");
             return Err(ApiError::internal("persist_failed"));
         }
-        let report = match store::apply_bundle(&self.state, &self.policy, &bundle) {
-            Ok(report) => report,
-            Err(e) => {
-                // Validation passed and the file is written, so this is a bug or
-                // a lock failure; make it loud but do not pretend it applied.
-                warn!(err = %e, "admin: validated bundle failed to apply");
-                return Err(ApiError::internal("apply_failed"));
-            }
-        };
+        if let Err(e) = store::apply_bundle(&self.state, &self.policy, &bundle) {
+            // Validation passed and the file is written, so this is a bug or
+            // a lock failure; make it loud but do not pretend it applied.
+            warn!(err = %e, "admin: validated bundle failed to apply");
+            return Err(ApiError::internal("apply_failed"));
+        }
         info!(rev, "admin: policy bundle persisted and applied");
         Ok(json_response(
             StatusCode::OK,
             json!({
                 "ok": true,
                 "rev": rev,
-                "pruned_group_prefixes": report.pruned_group_prefixes,
             }),
         ))
     }
@@ -825,60 +816,6 @@ impl AdminServer {
                     json!({"ok": true, "removed": removed}),
                 ))
             }
-            AdminCommandRequest::RotateGroupToken {
-                old_scope_key,
-                new_scope_key,
-                display_name,
-                reason,
-            } => {
-                if !meshly_core_common::is_derived_scope_key(&new_scope_key) {
-                    return Err(ApiError::bad_request(
-                        "new_scope_key must be a derived g1:<64 hex> key",
-                    ));
-                }
-                if old_scope_key == new_scope_key {
-                    return Err(ApiError::bad_request(
-                        "old_scope_key and new_scope_key must differ",
-                    ));
-                }
-                let now = now_secs();
-                // Persist the revocation *before* rotating live state: if the
-                // rotate below fails (400), the old scope stays durably
-                // revoked even though the group may still exist and use it.
-                // The next `POST /admin/v1/policy` converges the group.
-                let entry = StoredRevocation {
-                    kind: RevocationKind::Scope,
-                    target: old_scope_key.clone(),
-                    reason: reason
-                        .as_deref()
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or("group token rotated")
-                        .to_string(),
-                    expires_at: None,
-                    revoked_at: now,
-                };
-                self.revocations.append(&[entry], now).map_err(|e| {
-                    warn!(err = %e, "admin: revocation persistence failed; group unchanged");
-                    revocation_persist_error(&e)
-                })?;
-                let group = self
-                    .state
-                    .rotate_group_scope(
-                        &old_scope_key,
-                        &new_scope_key,
-                        display_name.as_deref(),
-                        reason.as_deref(),
-                    )
-                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({
-                        "ok": true,
-                        "name": group.display_name(),
-                        "new_scope_key_prefix": meshly_core_common::redact_scope_key(&new_scope_key),
-                    }),
-                ))
-            }
             AdminCommandRequest::SetRelayRate {
                 stream_id,
                 node_id,
@@ -903,77 +840,6 @@ impl AdminServer {
         }
     }
 
-    fn upsert_group(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
-        let req: UpsertGroupRequest = serde_json::from_slice(body)
-            .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
-        let group = self
-            .state
-            .upsert_managed_group(&req.scope_key, &req.display_name)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        Ok(json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "name": group.display_name(),
-                "scope_key_prefix": meshly_core_common::redact_scope_key(&req.scope_key),
-            }),
-        ))
-    }
-
-    fn delete_group(
-        &self,
-        scope: &str,
-        query: Option<&str>,
-    ) -> Result<Response<Full<Bytes>>, ApiError> {
-        // Path segments may arrive percent-encoded; `g1:<hex>` has no reserved
-        // characters, but `%3A` is common from URL builders.
-        let scope = percent_decode(scope);
-        let revoke = query
-            .and_then(|q| query_param(q, "revoke"))
-            .is_some_and(|v| v == "true" || v == "1");
-        let reason = query
-            .and_then(|q| query_param(q, "reason"))
-            .map(|raw| percent_decode(&raw))
-            .unwrap_or_default();
-        if revoke {
-            let Some(group) = self.state.group_by_scope_key(&scope) else {
-                return Err(ApiError::not_found("managed group not found"));
-            };
-            if group.kind() != GroupKind::Managed {
-                return Err(ApiError::not_found("managed group not found"));
-            }
-            let now = now_secs();
-            let entry = StoredRevocation {
-                kind: RevocationKind::Scope,
-                target: scope.clone(),
-                reason: if reason.is_empty() {
-                    "deleted by admin".into()
-                } else {
-                    reason.clone()
-                },
-                expires_at: None,
-                revoked_at: now,
-            };
-            self.revocations.append(&[entry], now).map_err(|e| {
-                warn!(err = %e, "admin: revocation persistence failed; group unchanged");
-                revocation_persist_error(&e)
-            })?;
-        }
-        let removed = self.state.delete_managed_group(&scope, revoke, &reason);
-        if !removed {
-            return Err(ApiError::not_found("managed group not found"));
-        }
-        Ok(json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "deleted": true,
-                "revoked": revoke,
-                "scope_key_prefix": meshly_core_common::redact_scope_key(&scope),
-            }),
-        ))
-    }
-
     fn revoke(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
         let req: RevocationRequest = serde_json::from_slice(body)
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
@@ -993,12 +859,13 @@ impl AdminServer {
             RevocationKind::Node => {
                 meshly_core_common::canonical_node_id(node.as_ref().expect("validated node target"))
             }
-            RevocationKind::Scope | RevocationKind::Token => req.target.clone(),
+            RevocationKind::Token => req.target.clone(),
         };
-        let expires_at = match req.kind {
-            RevocationKind::Scope => None,
-            RevocationKind::Token | RevocationKind::Node => req.expires_at,
-        };
+        // No revocation may be never-expiring: an omitted expiry defaults to
+        // 30 days from now, so the durable table stays bounded and sweepable.
+        let expires_at = req
+            .expires_at
+            .unwrap_or_else(|| now.saturating_add(revocations::DEFAULT_REVOCATION_TTL_SECS));
         let entry = StoredRevocation {
             kind: req.kind,
             target,
@@ -1015,16 +882,8 @@ impl AdminServer {
         })?;
 
         match req.kind {
-            RevocationKind::Scope => {
-                self.state.revoke_scope(&req.target, reason);
-                let kicked = self.state.kick_scope(&req.target);
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "kicked": kicked}),
-                ))
-            }
             RevocationKind::Token => {
-                self.state.revoke_token(&req.target, reason, req.expires_at);
+                self.state.revoke_token(&req.target, reason, expires_at);
                 // A `jti` targets verified sessions; a legacy token target is
                 // a scope key, so kick both shapes in one pass without
                 // double-counting.
@@ -1040,7 +899,7 @@ impl AdminServer {
             }
             RevocationKind::Node => {
                 let node = node.expect("validated node target");
-                self.state.revoke_node(node, reason, req.expires_at);
+                self.state.revoke_node(node, reason, expires_at);
                 let kicked = self.state.kick_node(node, None);
                 Ok(json_response(
                     StatusCode::OK,
@@ -1127,35 +986,6 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_nibble(bytes[i + 1]);
-            let lo = hex_nibble(bytes[i + 2]);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Bind and serve every configured local/remote binding.
 ///
 /// Returns the join handles so `main` can cancel and await them on shutdown.
@@ -1217,21 +1047,6 @@ pub fn spawn_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn percent_decode_handles_percent_and_non_ascii_without_panicking() {
-        assert_eq!(percent_decode("g1%3Aabc"), "g1:abc");
-        assert_eq!(percent_decode("hello%20world"), "hello world");
-        assert_eq!(percent_decode("reason=%E4%BD%A0%E5%A5%BD"), "reason=你好");
-        // The old implementation sliced `input[i+1..i+3]`, which panics when
-        // the byte after `%` is in the middle of a multi-byte UTF-8 scalar.
-        assert_eq!(percent_decode("你好%"), "你好%");
-        assert_eq!(percent_decode("%你"), "%你");
-        assert_eq!(percent_decode("%🚀"), "%🚀");
-        assert_eq!(percent_decode("🚀%41🔥"), "🚀A🔥");
-        assert_eq!(percent_decode("%ZZ"), "%ZZ");
-        assert_eq!(percent_decode("%"), "%");
-    }
 
     fn test_admin_server() -> (Arc<AdminServer>, Arc<AuditLog>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

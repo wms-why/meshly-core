@@ -104,10 +104,8 @@ Chosen by `method + path`; unknown pairs are `404`.
 | `POST /admin/v1/policy` | `admin` (local) / `admin-remote` (remote) | Apply a policy bundle |
 | `GET /admin/v1/snapshot` | same | Status document + `rev`, `mode`, supported capabilities |
 | `GET /admin/v1/audit?since=<seq>` | **`audit-export`** | Pull audit events (Pro/Managed only) |
-| `POST /admin/v1/command` | `admin` / `admin-remote` | kick / unpublish / rotate / set-relay-rate |
-| `POST /admin/v1/groups` | `admin` / `admin-remote` | Upsert a managed group |
-| `DELETE /admin/v1/groups/<scope_key>?revoke=true&reason=...` | `admin` / `admin-remote` | Delete a managed group with full cleanup |
-| `POST /admin/v1/revocations` | `admin` / `admin-remote` | Revoke a scope / token / node |
+| `POST /admin/v1/command` | `admin` / `admin-remote` | kick / unpublish / set-relay-rate |
+| `POST /admin/v1/revocations` | `admin` / `admin-remote` | Revoke a token / node |
 
 ### Capability table (why audit is gated)
 
@@ -139,16 +137,9 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   "publish_allowlist": [
     { "uuid": "...", "max_conns": 64, "bytes_per_sec": 0, "idle_timeout_secs": 120 }
   ],
-  "groups": [
-    { "scope_key": "g1:<64 hex>", "display_name": "home" }
-  ],
-  "revoked_scopes": [
-    { "scope_key": "g1:<64 hex>", "reason": "password rotated" }
-  ],
   "revoked_jtis": [
     { "jti": "<token id>", "expires_at": 1700000000 }
-  ],
-  "groups_declarative": false
+  ]
 }
 ```
 
@@ -162,21 +153,20 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   ```
 
 - On success the engine's base policy is replaced with `source = "remote"`,
-  the allowlist is swapped, and listed managed groups are upserted in place (a
-  static `[[group]]` collision is a `400`). Omission is **not** deletion unless
-  `groups_declarative: true`: then managed groups omitted from `groups` are
-  deleted with their sessions and published endpoints, while static TOML and
-  ad-hoc groups are untouched. A declarative bundle with an empty or absent
-  `groups` list is rejected with `400` (that is a wipe, not a reconciliation).
-  Revoked scopes and non-expired `revoked_jtis` are recorded **last** and their
-  live sessions kicked in one pass. Then `<state_dir>/revocations.json` is
-  unioned and `<state_dir>/policy.json` written atomically (`0600`, temp file +
-  fsync + rename + parent-dir fsync).
+  the allowlist is swapped, and non-expired `revoked_jtis` are recorded
+  **last** and their live sessions kicked in one pass. Then
+  `<state_dir>/revocations.json` is unioned and `<state_dir>/policy.json`
+  written atomically (`0600`, temp file + fsync + rename + parent-dir fsync).
 - `revoked_jtis` rejects duplicates, control characters, non-`i64` expiries and
   expiries more than ten years ahead.
-- Response: `200 {"ok":true,"rev":7,"pruned_group_prefixes":["g1:…"]}`. The
-  list is always present and names only redacted scope-key prefixes of groups
-  actually pruned by this apply.
+- The control plane does not manage groups and does not persist membership: a
+  group is either a static TOML `[[group]]` or an ad-hoc group created on
+  demand from a client's derived scope key. Service access is not authorized
+  by group, and scope revocation does not exist.
+- A legacy `policy.json` carrying `groups`, `revoked_scopes` or
+  `groups_declarative` is refused at startup by `deny_unknown_fields`; delete
+  the file (there are no existing users and no migration).
+- Response: `200 {"ok":true,"rev":7}`.
 
 ### `GET /admin/v1/snapshot`
 
@@ -197,7 +187,7 @@ on the live one.
   "rev": 7,
   "mode": "managed",
   "supported_capabilities": ["meshly.core.mesh", "..."],
-  "bundle_features": ["revoked_jtis", "groups_declarative"],
+  "bundle_features": ["revoked_jtis"],
   "audit_latest_seq": 42,
   "audit_retained": 42
 }
@@ -217,9 +207,8 @@ on the live one.
 - `rev` is the applied policy revision; `mode` is the effective licence mode;
   `supported_capabilities` is the capability vocabulary this build supports
   (`Capability::ALL`), not the effective set; `bundle_features` lists additive
-  `AdminPolicyBundle` fields this build understands (`revoked_jtis`,
-  `groups_declarative`) so the control plane can gate them against older
-  servers.
+  `AdminPolicyBundle` fields this build understands (`revoked_jtis`) so the
+  control plane can gate them against older servers.
 
 ### `GET /admin/v1/audit?since=<seq>`
 
@@ -239,7 +228,6 @@ prefix, 8-char uuid prefix).
 ```json
 {"action":"kick","node_id":"<64 hex>","scope_key":"g1:<64 hex>"}
 {"action":"unpublish","uuid":"..."}
-{"action":"rotate_group_token","old_scope_key":"g1:...","new_scope_key":"g1:...","display_name":"home","reason":"rotated"}
 {"action":"set_relay_rate","stream_id":3,"node_id":"<64 hex>","bytes_per_sec":4096}
 ```
 
@@ -247,43 +235,28 @@ prefix, 8-char uuid prefix).
   services and published entries are cleaned up immediately.
 - `unpublish` removes the uuid and clears the owning service record's
   `public_uuid`, using `PublishedEndpoint.scope_key`.
-- `rotate_group_token` persists the old scope in the durable revocation
-  store **before** tearing down its sessions/services/public endpoints and
-  creating the new managed group. Ordering is deliberate: a failed rotate
-  (for example `400` because the new scope collides with a static group)
-  leaves the old scope revoked; the next `POST /admin/v1/policy` converges
-  the group.
 - `set_relay_rate` needs at least one of `stream_id` / `node_id`; both are
   updated when both are present.
 - Response: `200 {"ok":true,...}`; `400` for an unknown/absent target.
 
-### `POST /admin/v1/groups` and `DELETE /admin/v1/groups/<scope_key>`
-
-Upsert:
-
-```json
-{"scope_key":"g1:<64 hex>","display_name":"home"}
-```
-
-Delete query params: `revoke=true|1`, `reason=<text>`. Deleting removes the
-group (managed only; static is `404`), cancels every session, clears services
-and **all** `published` entries for the scope, and optionally writes
-`revoked_scopes` so reconnecting with the old key gets
-`CONTROL_ERR_SCOPE_REVOKED (9)`.
-
 ### `POST /admin/v1/revocations`
 
 ```json
-{"kind":"scope"|"token"|"node","target":"...","reason":"...","expires_at":1700000000}
+{"kind":"token"|"node","target":"...","reason":"...","expires_at":1700000000}
 ```
 
-- `scope`: record in `revoked_scopes`, kick live sessions.
 - `token`: record in `revoked_tokens` (checked at `Hello`), kick live sessions
   whose verified entitlement carries that `jti` (and any legacy-token scope
   shape) and unpublish their endpoints.
 - `node`: record in `revoked_nodes`, kick the node everywhere, and refuse both
   `Hello` and relay dialing while active. An `expires_at` in the past lifts the
   revocation on the next check (local clock).
+- Both kinds must expire: bundle `revoked_jtis` carry the token's
+  `expires_at`, and an imperative request that omits `expires_at` defaults to
+  `now + 30 days`. Never-expiring revocations are not accepted.
+- A legacy `revocations.json` containing a `kind: "scope"` entry is refused at
+  startup with an error naming the removed concept; delete the file (there are
+  no existing users and no migration).
 - Every imperative revocation is appended to `<state_dir>/revocations.json`
   **before** live state changes; if the write fails the call returns `500`
   (`persist_failed` / `revocation_store_full`) and nothing is applied.
@@ -295,7 +268,7 @@ and **all** `published` entries for the scope, and optionally writes
 | `400` | free-form short code / validation text | malformed JSON, invalid policy, bad NodeID, no group |
 | `401` | `missing_timestamp`, `missing_nonce`, `missing_signature`, `bad_signature`, `replayed_nonce` | remote auth failed |
 | `403` | `not_licensed`, `policy_denied` | capability/mode gate |
-| `404` | `unknown endpoint`, `managed group not found`, `unknown scope_key` | not found |
+| `404` | `unknown endpoint`, `unknown scope_key` | not found |
 | `409` | `stale_rev` (+ `current_rev`, `received_rev`) | bundle `rev` not newer |
 | `413` | `body_too_large` | body above 1 MiB |
 | `429` | `rate_limited` | remote per-IP bucket (60 burst, 10/s refill) |
@@ -307,16 +280,17 @@ and **all** `published` entries for the scope, and optionally writes
   `0600`. On startup it is loaded and applied **before** any session can be
   admitted.
 - Revocations are durable and add-only in `<state_dir>/revocations.json`
-  (entries carry `kind`, `target`, `reason`, optional `expires_at`, and
+  (entries carry `kind`, `target`, `reason`, finite `expires_at`, and
   `revoked_at`; `0600`, atomic write + parent-dir fsync). Bundle entries are
   unioned into it; a later bundle that omits a previously revoked `jti` never
   un-revokes it. Re-revoking an existing `(kind, target)` keeps its original
-  `reason` and `revoked_at` and only widens `expires_at` (`None` wins, so a
-  revocation is never shortened). Expired entries are swept on load and write,
-  the table is capped at 100,000 entries (a write past the cap fails closed),
-  and a corrupt file aborts startup. The bundle and the durable store are both
-  restored on startup, and bundle entries are validated before either is
-  applied.
+  `reason` and `revoked_at` and only widens `expires_at`, so a revocation is
+  never shortened. Stored entries that omit `expires_at` default to
+  `now + 30 days`, both kinds expire and are swept on load and write, the table
+  is capped at 100,000 entries (a write past the cap fails closed), and a
+  corrupt file or a legacy `scope` entry aborts startup. The bundle and the
+  durable store are both restored on startup, and bundle entries are validated
+  before either is applied.
 - **No TTL, no expiry, no fail-open/closed.** If the web disappears, the
   server keeps enforcing the last bundle indefinitely. `rev` is monotonic;
   repeats are rejected with `409 stale_rev`.
@@ -335,11 +309,8 @@ and **all** `published` entries for the scope, and optionally writes
 meshly-core-server ctl --socket /run/meshly/admin.sock snapshot
 meshly-core-server ctl --url http://127.0.0.1:9444 audit --since 12
 meshly-core-server ctl --socket ... policy apply policy.json
-meshly-core-server ctl --socket ... group add --scope-key g1:... --name home
-meshly-core-server ctl --socket ... group delete g1:... --revoke --reason rotated
 meshly-core-server ctl --socket ... kick <node hex> [--scope-key g1:...]
 meshly-core-server ctl --socket ... unpublish <uuid>
-meshly-core-server ctl --socket ... rotate-group --old g1:... --new g1:... --name home
 meshly-core-server ctl --socket ... set-relay-rate --stream-id 3 --bytes-per-sec 4096
 meshly-core-server ctl --socket ... revoke --kind node --target <hex>
 ```
@@ -500,7 +471,7 @@ the connection stays open for the other consumers sharing it.
 | `8` | `AUTH_ERR_CAPABILITY_DENIED` | policy does not grant the capability |
 
 Control-plane errors use `CONTROL_ERROR` with a `u16` code (`6` auth required,
-`7` capability denied, `8` quota exceeded, `9` scope revoked, `10` ad-hoc/group
-rejected); see `crates/common/src/protocol.rs` for the full list and
+`7` capability denied, `8` quota exceeded, `9` credentials revoked (node/token),
+`10` ad-hoc/group rejected); see `crates/common/src/protocol.rs` for the full list and
 [`policy-and-licensing.md`](policy-and-licensing.md) for which gate produces
 which.

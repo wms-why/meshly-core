@@ -11,8 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use meshly_core_common::admin::{
-    AdminCommandRequest, AdminPolicyBundle, RevocationKind, RevocationRequest, UpsertGroupRequest,
-    sign_request,
+    AdminCommandRequest, AdminPolicyBundle, RevocationKind, RevocationRequest, sign_request,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -346,14 +345,6 @@ pub fn policy_body(file: &std::path::Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn group_body(scope_key: &str, display_name: &str) -> Vec<u8> {
-    serde_json::to_vec(&UpsertGroupRequest {
-        scope_key: scope_key.to_string(),
-        display_name: display_name.to_string(),
-    })
-    .unwrap_or_default()
-}
-
 pub fn command_body(command: &AdminCommandRequest) -> Vec<u8> {
     serde_json::to_vec(command).unwrap_or_default()
 }
@@ -366,20 +357,6 @@ pub fn revocation_body(kind: RevocationKind, target: &str, reason: Option<&str>)
         expires_at: None,
     })
     .unwrap_or_default()
-}
-
-/// Percent-encode a path segment (scope keys use `:` which is legal, but URL
-/// builders often encode it).
-pub fn encode_segment(input: &str) -> String {
-    let mut out = String::new();
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]

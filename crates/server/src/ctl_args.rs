@@ -52,12 +52,6 @@ pub enum CtlAction {
         action: PolicyAction,
     },
 
-    /// Managed group operations.
-    Group {
-        #[command(subcommand)]
-        action: GroupAction,
-    },
-
     /// Close a node's control session(s).
     Kick {
         node_id: String,
@@ -67,18 +61,6 @@ pub enum CtlAction {
 
     /// Withdraw a public uuid.
     Unpublish { uuid: String },
-
-    /// Revoke the old scope and create the new one.
-    RotateGroup {
-        #[arg(long)]
-        old_scope_key: String,
-        #[arg(long)]
-        new_scope_key: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        #[arg(long)]
-        reason: Option<String>,
-    },
 
     /// Set a relay stream and/or per-consumer reply rate.
     SetRelayRate {
@@ -90,7 +72,7 @@ pub enum CtlAction {
         bytes_per_sec: u64,
     },
 
-    /// Record a scope/token/node revocation.
+    /// Record a token/node revocation.
     Revoke {
         #[arg(long, value_enum)]
         kind: RevokeKindArg,
@@ -107,28 +89,8 @@ pub enum PolicyAction {
     Apply { file: PathBuf },
 }
 
-#[derive(Subcommand, Debug)]
-pub enum GroupAction {
-    /// Create or update a managed group.
-    Add {
-        #[arg(long)]
-        scope_key: String,
-        #[arg(long)]
-        name: String,
-    },
-    /// Delete a managed group (and optionally revoke its scope).
-    Delete {
-        scope_key: String,
-        #[arg(long)]
-        revoke: bool,
-        #[arg(long)]
-        reason: Option<String>,
-    },
-}
-
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum RevokeKindArg {
-    Scope,
     Token,
     Node,
 }
@@ -136,7 +98,6 @@ pub enum RevokeKindArg {
 impl RevokeKindArg {
     pub fn to_wire(self) -> RevocationKind {
         match self {
-            RevokeKindArg::Scope => RevocationKind::Scope,
             RevokeKindArg::Token => RevocationKind::Token,
             RevokeKindArg::Node => RevocationKind::Node,
         }

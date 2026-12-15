@@ -5,7 +5,7 @@
 //! against the local clock is the revocation table (token/node `expires_at`).
 //!
 //! The write is atomic (`NamedTempFile` + `fsync` + `persist`) with `0600`
-//! permissions, because the bundle contains managed group scope keys.
+//! permissions, because the bundle contains revocation data.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,12 +14,11 @@ use anyhow::{Context, Result};
 use meshly_core_common::admin::{
     AdminPolicyBundle, MAX_REVOKED_JTI_HORIZON_SECS, MAX_REVOKED_JTI_LEN, MAX_REVOKED_JTIS,
 };
-use meshly_core_common::group::{is_derived_scope_key, validate_group_name};
 use meshly_core_common::policy::PolicySource;
 use meshly_core_common::uuid::validate_public_uuid;
 
 use crate::policy::PolicyEngine;
-use crate::registry::{GroupKind, ServerState};
+use crate::registry::ServerState;
 use crate::revocations::{self, RevocationStore};
 
 /// File name inside the state directory.
@@ -185,12 +184,11 @@ pub fn restore_persisted_bundle(
 }
 
 /// Validate everything a bundle can change **before** any mutation or disk
-/// write: the policy schema, every allowlist row, every managed group, and
-/// every revocation entry.
+/// write: the policy schema, every allowlist row, and every revocation entry.
 ///
 /// A failure here is a pure `400` — `PolicyEngine` and `ServerState` are
 /// untouched, and `rev` does not advance.
-pub fn validate_bundle(state: &ServerState, bundle: &AdminPolicyBundle) -> Result<(), String> {
+pub fn validate_bundle(_state: &ServerState, bundle: &AdminPolicyBundle) -> Result<(), String> {
     bundle
         .policy
         .validate()
@@ -222,39 +220,6 @@ pub fn validate_bundle(state: &ServerState, bundle: &AdminPolicyBundle) -> Resul
                 return Err(format!(
                     "publish_allowlist[{idx}].idle_timeout_secs must be > 0"
                 ));
-            }
-        }
-    }
-
-    if bundle.groups_declarative && bundle.groups.as_ref().is_none_or(|g| g.is_empty()) {
-        return Err(
-            "groups_declarative requires a non-empty groups list; refusing to prune every managed group"
-                .into(),
-        );
-    }
-
-    if let Some(groups) = &bundle.groups {
-        for group in groups {
-            if !is_derived_scope_key(&group.scope_key) {
-                return Err("groups[].scope_key must be a derived g1:<64 hex> key".into());
-            }
-            validate_group_name(&group.display_name)
-                .map_err(|e| format!("groups[].display_name {:?}: {e}", group.display_name))?;
-            if let Some(existing) = state.group_by_scope_key(&group.scope_key)
-                && existing.kind() == GroupKind::Static
-            {
-                return Err(format!(
-                    "group {} is a static [[group]] and cannot be overwritten",
-                    meshly_core_common::redact_scope_key(&group.scope_key)
-                ));
-            }
-        }
-    }
-
-    if let Some(revoked) = &bundle.revoked_scopes {
-        for entry in revoked {
-            if entry.scope_key.trim().is_empty() {
-                return Err("revoked_scopes[].scope_key must not be empty".into());
             }
         }
     }
@@ -307,20 +272,12 @@ pub fn validate_bundle(state: &ServerState, bundle: &AdminPolicyBundle) -> Resul
 /// Apply one validated bundle to the live engine and registry.
 ///
 /// Order matters: capabilities/allowlist first (so new groups are admitted
-/// under the new policy), then managed groups, then revocations last — a
-/// bundle that both adds and revokes a scope must end revoked.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ApplyReport {
-    /// Scope-key prefixes (never full keys) of managed groups pruned by a
-    /// declarative bundle.
-    pub pruned_group_prefixes: Vec<String>,
-}
-
+/// under the new policy), then revocations last.
 pub fn apply_bundle(
     state: &ServerState,
     policy: &PolicyEngine,
     bundle: &AdminPolicyBundle,
-) -> Result<ApplyReport, String> {
+) -> Result<(), String> {
     // Validation is idempotent and must precede every mutation, including on
     // the startup-restore path.
     validate_bundle(state, bundle)?;
@@ -334,37 +291,6 @@ pub fn apply_bundle(
     }
     policy.replace(document);
 
-    let mut pruned = Vec::new();
-    if let Some(groups) = &bundle.groups {
-        for group in groups {
-            state
-                .upsert_managed_group(&group.scope_key, &group.display_name)
-                .map_err(|e| format!("group {:?}: {e}", redact(&group.scope_key)))?;
-        }
-        // Omission is not deletion unless the bundle explicitly opts in.
-        if bundle.groups_declarative {
-            let keep: std::collections::HashSet<String> =
-                groups.iter().map(|group| group.scope_key.clone()).collect();
-            pruned = state.prune_managed_groups(&keep);
-            if !pruned.is_empty() {
-                tracing::info!(
-                    removed = pruned.len(),
-                    "managed groups removed by policy bundle"
-                );
-            }
-        }
-    }
-    if let Some(revoked) = &bundle.revoked_scopes {
-        for entry in revoked {
-            let reason = if entry.reason.is_empty() {
-                "revoked by policy bundle"
-            } else {
-                entry.reason.as_str()
-            };
-            state.revoke_scope(&entry.scope_key, reason);
-            state.kick_scope(&entry.scope_key);
-        }
-    }
     if !bundle.revoked_jtis.is_empty() {
         let now = meshly_core_common::admin::now_secs();
         let mut jtis: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -375,7 +301,7 @@ pub fn apply_bundle(
                 continue;
             }
             let expires_at = i64::try_from(entry.expires_at).unwrap_or(i64::MAX);
-            state.revoke_token(&entry.jti, "revoked by policy bundle", Some(expires_at));
+            state.revoke_token(&entry.jti, "revoked by policy bundle", expires_at);
             jtis.insert(entry.jti.as_str());
         }
         if !jtis.is_empty() {
@@ -386,22 +312,14 @@ pub fn apply_bundle(
         }
     }
     tracing::info!(rev, "managed policy bundle applied");
-    Ok(ApplyReport {
-        pruned_group_prefixes: pruned,
-    })
-}
-
-/// Never log a full scope key.
-fn redact(scope_key: &str) -> String {
-    meshly_core_common::redact_scope_key(scope_key)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use meshly_core_common::admin::{
-        AdminCommandRequest, ManagedGroupSpec, RevokedJtiEntry, ScopeRevocationSpec,
-        UpsertGroupRequest,
+        AdminCommandRequest, RevocationKind, RevocationRequest, RevokedJtiEntry,
     };
     use meshly_core_common::policy::Policy;
 
@@ -411,10 +329,7 @@ mod tests {
         AdminPolicyBundle {
             policy,
             publish_allowlist: None,
-            groups: None,
-            revoked_scopes: None,
             revoked_jtis: Vec::new(),
-            groups_declarative: false,
         }
     }
 
@@ -424,11 +339,7 @@ mod tests {
         let store = PolicyStore::new(&dir.path().join("state"));
         assert!(store.load().unwrap().is_none());
 
-        let mut b = bundle(7);
-        b.groups = Some(vec![ManagedGroupSpec {
-            scope_key: format!("g1:{}", "ab".repeat(32)),
-            display_name: "home".into(),
-        }]);
+        let b = bundle(7);
         store.save(&b).unwrap();
         assert_eq!(store.load().unwrap().unwrap(), b);
 
@@ -552,40 +463,43 @@ mod tests {
     }
 
     #[test]
-    fn declarative_pruning_requires_a_non_empty_group_list() {
+    fn bundle_rejects_removed_group_fields_and_legacy_policy_files_refused() {
+        for field in [
+            r#""groups":[]"#,
+            r#""revoked_scopes":[]"#,
+            r#""groups_declarative":false"#,
+        ] {
+            let json =
+                format!(r#"{{"policy":{{"schema_version":1,"rev":1,"capabilities":[]}},{field}}}"#);
+            let err = serde_json::from_str::<AdminPolicyBundle>(&json).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = PolicyStore::new(dir.path());
+        let legacy = r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]},"groups":[],"revoked_scopes":[],"groups_declarative":false}"#;
+        std::fs::write(store.path(), legacy).unwrap();
         let state = ServerState::new(
             &[],
             &meshly_core_common::config::GroupsPolicyConfig::default(),
             &[],
         );
-        let mut b = bundle(1);
-        b.groups_declarative = true;
-        b.groups = Some(Vec::new());
-        let err = validate_bundle(&state, &b).unwrap_err();
-        assert!(err.contains("non-empty"), "{err}");
-
-        b.groups = None;
-        assert!(validate_bundle(&state, &b).is_err());
-
-        b.groups = Some(vec![ManagedGroupSpec {
-            scope_key: format!("g1:{}", "ab".repeat(32)),
-            display_name: "home".into(),
-        }]);
-        validate_bundle(&state, &b).unwrap();
+        let policy = PolicyEngine::default_free();
+        let err = restore_persisted_bundle(&store, &state, &policy)
+            .expect_err("a legacy policy.json carrying removed group fields must fail closed");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("parse") || text.contains("repair or remove"),
+            "recovery guidance missing: {text}"
+        );
+        assert!(
+            text.contains("unknown field") || text.contains("groups"),
+            "error should identify the rejected legacy field: {text}"
+        );
     }
 
     #[test]
     fn request_types_round_trip_through_json() {
-        let g = UpsertGroupRequest {
-            scope_key: format!("g1:{}", "cd".repeat(32)),
-            display_name: "work".into(),
-        };
-        let json = serde_json::to_string(&g).unwrap();
-        assert_eq!(
-            serde_json::from_str::<UpsertGroupRequest>(&json).unwrap(),
-            g
-        );
-
         let cmd = AdminCommandRequest::SetRelayRate {
             stream_id: Some(3),
             node_id: None,
@@ -598,14 +512,19 @@ mod tests {
             cmd
         );
 
-        let r = ScopeRevocationSpec {
-            scope_key: format!("g1:{}", "ef".repeat(32)),
-            reason: "rotated".into(),
+        let r = RevocationRequest {
+            kind: RevocationKind::Token,
+            target: "jti".into(),
+            reason: Some("test".into()),
+            expires_at: None,
         };
         assert_eq!(
-            serde_json::from_str::<ScopeRevocationSpec>(&serde_json::to_string(&r).unwrap())
-                .unwrap(),
+            serde_json::from_str::<RevocationRequest>(&serde_json::to_string(&r).unwrap()).unwrap(),
             r
+        );
+        assert!(
+            serde_json::from_str::<RevocationRequest>(r#"{"kind":"scope","target":"g1:abc"}"#)
+                .is_err()
         );
     }
 }
