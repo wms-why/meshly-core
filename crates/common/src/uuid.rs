@@ -109,6 +109,18 @@ pub fn redact_public_uuid(raw: &str) -> String {
     raw.chars().take(REDACTED_PUBLIC_UUID_CHARS).collect()
 }
 
+/// Redact every occurrence of `uuid` inside a URL (or any other text).
+///
+/// One helper for `Debug` impls and log lines so `https://{uuid}.{domain}` can
+/// be shown as `https://{prefix}.{domain}` without each call site inventing
+/// its own slicing.
+pub fn redact_public_uuid_in_url(text: &str, uuid: &str) -> String {
+    if uuid.is_empty() {
+        return text.to_string();
+    }
+    text.replace(uuid, &redact_public_uuid(uuid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +131,15 @@ mod tests {
     fn accepts_canonical_lowercase_v4() {
         assert!(validate_public_uuid(GOOD).is_ok());
         assert!(is_public_uuid(GOOD));
+    }
+
+    #[test]
+    fn url_redaction_removes_the_full_uuid() {
+        let url = format!("https://{GOOD}.mesh.example.com");
+        let redacted = redact_public_uuid_in_url(&url, GOOD);
+        assert!(!redacted.contains(GOOD), "{redacted}");
+        assert_eq!(redacted, "https://3f2a1c9e.mesh.example.com");
+        assert_eq!(redact_public_uuid_in_url("https://x", ""), "https://x");
     }
 
     #[test]

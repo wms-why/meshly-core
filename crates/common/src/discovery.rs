@@ -74,6 +74,15 @@ pub const DISCOVERY_SIGNATURE_DOMAIN: &[u8] = b"meshly/discovery-v1\n";
 pub const TTL_MIN_SECS: u64 = 60;
 /// Upper bound applied to a document's `ttl_secs`.
 pub const TTL_MAX_SECS: u64 = 86_400;
+/// Maximum age of a signature-verified document, in seconds.
+///
+/// The signature proves *who* wrote the document; this bound proves it is not
+/// an old, validly signed document replayed to roll a client back to a retired
+/// identity. Seven days accommodates a slow release cadence while keeping the
+/// replay window short.
+pub const MAX_SIGNED_DOCUMENT_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+/// Tolerated clock skew for a signed document stamped slightly in the future.
+pub const MAX_DOCUMENT_CLOCK_SKEW_SECS: i64 = 300;
 
 /// File name of the local resolution cache, inside `<config_dir>/meshly/`.
 pub const SERVER_CACHE_FILE: &str = "server-cache.json";
@@ -141,6 +150,41 @@ pub enum DiscoveryError {
 
     #[error("discovery document signature verification failed")]
     BadSignature,
+
+    #[error(
+        "discovery document signature is required (trust anchors are configured or the cached \
+         entry was signature-verified), but the document is unsigned or names an unknown key"
+    )]
+    MissingSignature,
+
+    #[error(
+        "signed discovery document is stale: generated_at {generated_at}, now {now}, maximum age \
+         is {max_age_secs}s"
+    )]
+    SignedDocumentStale {
+        generated_at: i64,
+        now: i64,
+        max_age_secs: i64,
+    },
+
+    #[error(
+        "signed discovery document is stamped in the future: generated_at {generated_at}, now \
+         {now}, allowed clock skew is {skew_secs}s"
+    )]
+    SignedDocumentFromFuture {
+        generated_at: i64,
+        now: i64,
+        skew_secs: i64,
+    },
+
+    #[error(
+        "signed discovery document rolled back: cached generated_at {cached_generated_at}, offered \
+         {generated_at}"
+    )]
+    SignedDocumentRollback {
+        cached_generated_at: i64,
+        generated_at: i64,
+    },
 
     #[error(
         "config pins server NodeID {pinned}, but the discovered server is {candidate}; refusing to \
@@ -929,14 +973,27 @@ pub fn decide_trust(request: TrustRequest<'_>) -> Result<TrustStatus, DiscoveryE
     }
 
     // 2. A signature that verifies against a configured root is authoritative.
-    //    A signature whose `key_id` this client has no root for degrades to
-    //    TOFU: a self-hosted operator signing with a key nobody published is
-    //    exactly as unverifiable as an unsigned document.
-    if request.document.signature.is_some()
-        && let Some(anchor) = request.document.signing_anchor(request.anchors)?
-    {
-        request.document.verify_signature(anchor)?;
-        return Ok(TrustStatus::VerifiedSignature);
+    //    Once a client has anchors or has seen a signature-verified document,
+    //    a missing/unverifiable signature is a downgrade attempt and must fail
+    //    closed rather than silently falling through to TOFU.
+    let signature_required = !request.anchors.is_empty()
+        || request
+            .cached
+            .is_some_and(|entry| entry.trust_kind == CacheTrustKind::Signature);
+    if let Some(sig) = &request.document.signature {
+        if let Some(anchor) = request.anchors.iter().find(|a| a.key_id == sig.key_id) {
+            request.document.verify_signature(anchor)?;
+            validate_signed_document(request.document, request.cached)?;
+            return Ok(TrustStatus::VerifiedSignature);
+        }
+        if signature_required {
+            return Err(DiscoveryError::MissingSignature);
+        }
+        // No anchors and no prior signature trust: an unverifiable signature
+        // is the self-hosted operator case (a key nobody published), which is
+        // treated exactly like an unsigned document below.
+    } else if signature_required {
+        return Err(DiscoveryError::MissingSignature);
     }
 
     // 3. Unverified: pin the fingerprint on first use, and refuse any change.
@@ -1107,50 +1164,36 @@ impl ServerCache {
 
     /// Write the cache atomically (`0600` on Unix).
     ///
-    /// Write-then-rename in the same directory: a crash mid-write leaves the
-    /// previous cache intact instead of a truncated file that the fail-closed
-    /// loader above would then reject.
-    ///
-    /// The temp file is **unique per writer** (pid + random suffix): a resident
-    /// daemon and a `meshly server trust` run may write this file at the same
-    /// moment, and a fixed `.tmp` name would let them interleave into a
-    /// half-written file. On any failure the temp file is removed, so a failed
-    /// write leaves no debris beside the cache.
+    /// A `NamedTempFile` in the target directory, written, `sync_all`-ed and
+    /// persisted with `persist` (which atomically replaces the destination on
+    /// Unix and Windows alike). A crash mid-write leaves the previous cache
+    /// intact instead of a truncated file, and Windows never has to unlink the
+    /// destination first (which briefly made it look like a first-use cache).
     pub fn save(&self, path: &Path) -> Result<(), DiscoveryError> {
         let io_err = |source: std::io::Error| DiscoveryError::CacheIo {
             path: path.to_path_buf(),
             source,
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err)?;
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(io_err)?;
         let bytes = serde_json::to_vec_pretty(self)?;
-        let tmp = temp_path(path);
 
-        let written = (|| {
-            let mut options = std::fs::OpenOptions::new();
-            // `create_new`: the name is unique, so an existing file means a
-            // collision we must not silently append to.
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(&bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            drop(file);
-            replace_file(&tmp, path)
-        })();
-
-        if let Err(source) = written {
-            // Best effort: the write is already failing, and a leftover temp
-            // file would only confuse the next reader of the config dir.
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io_err(source));
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".server-cache.")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .map_err(io_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io_err)?;
         }
+        tmp.write_all(&bytes).map_err(io_err)?;
+        tmp.write_all(b"\n").map_err(io_err)?;
+        tmp.as_file().sync_all().map_err(io_err)?;
+        tmp.persist(path).map_err(|e| io_err(e.error))?;
         Ok(())
     }
 
@@ -1193,44 +1236,42 @@ impl ServerCache {
     }
 }
 
-/// Sibling temp file used for the atomic rename.
-///
-/// Unique per writer (`<name>.<pid>.<random>.tmp`) so two processes saving at
-/// the same time cannot truncate each other's half-written file, and so a
-/// crashed writer's debris is recognisable rather than silently reused.
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(
-        ".{}.{:016x}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    path.with_file_name(name)
-}
 
-/// Move `tmp` onto `path`, replacing it.
+/// Validate the `generated_at` of an already signature-verified document.
 ///
-/// `rename` replaces the destination on Unix but fails on Windows when the
-/// destination exists, so Windows falls back to "remove, then rename". The
-/// window where the cache is absent is tiny and harmless: the loader treats a
-/// *missing* cache as an empty one (first use), while a *malformed* one is an
-/// error.
-fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    #[cfg(not(windows))]
+/// Two independent attacks are closed here: an old but genuinely signed
+/// document replayed to roll the identity back, and an indefinitely old
+/// document replayed when the local cache is gone. Monotonicity allows an
+/// equal timestamp so a 304-cached document re-resolves unchanged.
+fn validate_signed_document(
+    document: &DiscoveryDocument,
+    cached: Option<&ServerCacheEntry>,
+) -> Result<(), DiscoveryError> {
+    if let Some(entry) = cached
+        && (entry.trust_kind == CacheTrustKind::Signature || entry.document.signature.is_some())
+        && document.generated_at < entry.document.generated_at
     {
-        std::fs::rename(tmp, path)
+        return Err(DiscoveryError::SignedDocumentRollback {
+            cached_generated_at: entry.document.generated_at,
+            generated_at: document.generated_at,
+        });
     }
-    #[cfg(windows)]
-    {
-        match std::fs::rename(tmp, path) {
-            Ok(()) => Ok(()),
-            Err(err) if path.exists() => {
-                std::fs::remove_file(path)?;
-                std::fs::rename(tmp, path).map_err(|_| err)
-            }
-            Err(err) => Err(err),
-        }
+    let now = now_unix_secs();
+    if document.generated_at > now.saturating_add(MAX_DOCUMENT_CLOCK_SKEW_SECS) {
+        return Err(DiscoveryError::SignedDocumentFromFuture {
+            generated_at: document.generated_at,
+            now,
+            skew_secs: MAX_DOCUMENT_CLOCK_SKEW_SECS,
+        });
     }
+    if now.saturating_sub(document.generated_at) > MAX_SIGNED_DOCUMENT_AGE_SECS {
+        return Err(DiscoveryError::SignedDocumentStale {
+            generated_at: document.generated_at,
+            now,
+            max_age_secs: MAX_SIGNED_DOCUMENT_AGE_SECS,
+        });
+    }
+    Ok(())
 }
 
 /// Unix seconds, or 0 if the system clock is before the epoch.
@@ -1277,7 +1318,7 @@ mod tests {
     fn document() -> DiscoveryDocument {
         DiscoveryDocument {
             version: DISCOVERY_SCHEMA_VERSION,
-            generated_at: 1_796_990_400,
+            generated_at: now_unix_secs(),
             ttl_secs: 300,
             default_server_id: "primary".to_string(),
             servers: vec![entry("primary", &server_id(), Some("global"))],
@@ -1662,16 +1703,134 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_without_a_known_root_degrades_to_tofu() {
+    fn configured_anchors_refuse_a_signature_from_an_unknown_root() {
         let key = SigningKey::from_bytes(&[3u8; 32]);
         let doc = sign(document(), &key, "self-hosted-root");
-        // The client trusts a different key id, so this document is
-        // unverifiable — first contact, not a forgery.
+        // Configured anchors are authoritative: a signature naming some other
+        // key is exactly the downgrade an attacker would try by rewriting
+        // `key_id`, so it must not silently fall through to TOFU.
         let other = SigningKey::from_bytes(&[4u8; 32]);
         let anchors = [anchor(&other)];
-        assert_eq!(
-            decide_trust(request(&doc, &server_id(), None, &anchors, None)).unwrap(),
-            TrustStatus::TofuFirstUse
+        assert_err(
+            decide_trust(request(&doc, &server_id(), None, &anchors, None)),
+            |e| matches!(e, DiscoveryError::MissingSignature),
+            "MissingSignature",
+        );
+    }
+
+    #[test]
+    fn configured_anchors_refuse_a_stripped_signature() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let mut doc = sign(document(), &key, "test-root");
+        doc.signature = None;
+        let anchors = [anchor(&key)];
+        assert_err(
+            decide_trust(request(&doc, &server_id(), None, &anchors, None)),
+            |e| matches!(e, DiscoveryError::MissingSignature),
+            "MissingSignature",
+        );
+    }
+
+    #[test]
+    fn a_cached_signature_verified_entry_refuses_a_stripped_signature() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let signed = sign(document(), &key, "test-root");
+        let mut cached = cache_entry(&server_id());
+        cached.trust_kind = CacheTrustKind::Signature;
+        cached.document = signed;
+        let unsigned = document();
+        // Even with no anchors configured in this process, a cache entry that
+        // was established by signature must not regress to TOFU.
+        assert_err(
+            decide_trust(request(
+                &unsigned,
+                &server_id(),
+                None,
+                &[],
+                Some(&cached),
+            )),
+            |e| matches!(e, DiscoveryError::MissingSignature),
+            "MissingSignature",
+        );
+    }
+
+    #[test]
+    fn a_signature_verified_update_rejects_a_rollback() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let mut cached = cache_entry(&server_id());
+        let mut old_doc = document();
+        old_doc.generated_at -= 60;
+        let old = sign(old_doc, &key, "test-root");
+        let mut new_doc = document();
+        new_doc.generated_at = old.generated_at - 1;
+        let new = sign(new_doc, &key, "test-root");
+        cached.trust_kind = CacheTrustKind::Signature;
+        cached.document = old;
+        let anchors = [anchor(&key)];
+        assert_err(
+            decide_trust(request(
+                &new,
+                &server_id(),
+                None,
+                &anchors,
+                Some(&cached),
+            )),
+            |e| matches!(e, DiscoveryError::SignedDocumentRollback { .. }),
+            "SignedDocumentRollback",
+        );
+    }
+
+    #[test]
+    fn a_signature_verified_equal_or_newer_document_is_accepted() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let mut cached = cache_entry(&server_id());
+        let first = sign(document(), &key, "test-root");
+        let same = first.clone();
+        let mut newer_doc = document();
+        newer_doc.generated_at = first.generated_at + 1;
+        let newer = sign(newer_doc, &key, "test-root");
+        cached.trust_kind = CacheTrustKind::Signature;
+        cached.document = first;
+        let anchors = [anchor(&key)];
+        let status = decide_trust(request(
+            &same,
+            &server_id(),
+            None,
+            &anchors,
+            Some(&cached),
+        ))
+        .unwrap();
+        assert_eq!(status, TrustStatus::VerifiedSignature);
+        let status = decide_trust(request(
+            &newer,
+            &server_id(),
+            None,
+            &anchors,
+            Some(&cached),
+        ))
+        .unwrap();
+        assert_eq!(status, TrustStatus::VerifiedSignature);
+    }
+
+    #[test]
+    fn a_signed_document_cannot_be_ancient_or_from_the_future() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let anchors = [anchor(&key)];
+        let mut stale_doc = document();
+        stale_doc.generated_at = now_unix_secs() - MAX_SIGNED_DOCUMENT_AGE_SECS - 1;
+        let stale = sign(stale_doc, &key, "test-root");
+        assert_err(
+            decide_trust(request(&stale, &server_id(), None, &anchors, None)),
+            |e| matches!(e, DiscoveryError::SignedDocumentStale { .. }),
+            "SignedDocumentStale",
+        );
+        let mut future_doc = document();
+        future_doc.generated_at = now_unix_secs() + MAX_DOCUMENT_CLOCK_SKEW_SECS + 1;
+        let future = sign(future_doc, &key, "test-root");
+        assert_err(
+            decide_trust(request(&future, &server_id(), None, &anchors, None)),
+            |e| matches!(e, DiscoveryError::SignedDocumentFromFuture { .. }),
+            "SignedDocumentFromFuture",
         );
     }
 
@@ -1875,20 +2034,29 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_temp_file_is_unique_per_writer() {
-        let path = Path::new("/tmp/meshly/server-cache.json");
-        let first = temp_path(path);
-        let second = temp_path(path);
-        assert_ne!(first, second, "two writers must not share a temp file");
-        assert_eq!(first.parent(), path.parent(), "the rename must stay in-dir");
+    fn saving_twice_replaces_the_cache_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SERVER_CACHE_FILE);
+        let mut first = ServerCache::default();
+        first.record(URL, cache_entry(&server_id()));
+        first.save(&path).unwrap();
 
-        let name = first.file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.starts_with("server-cache.json."), "{name}");
-        assert!(
-            name.contains(&std::process::id().to_string()),
-            "the pid makes leftover debris attributable: {name}"
+        let mut second = ServerCache::default();
+        second.record(URL, cache_entry(&other_id()));
+        second.save(&path).unwrap();
+
+        assert_eq!(
+            ServerCache::load(&path).unwrap().entry(URL).unwrap().pinned_node_id,
+            other_id(),
+            "persist must replace the previous cache atomically"
         );
-        assert!(name.ends_with(".tmp"), "{name}");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != SERVER_CACHE_FILE)
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
     }
 
     #[test]

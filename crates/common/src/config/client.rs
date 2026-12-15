@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{CommonConfig, ConfigError, GroupCredential, LEGACY_GROUP_NAME, REDACTED};
 use crate::alpn::{alpn_for_service, validate_service_name};
 use crate::discovery::{normalize_node_id, normalize_server_url, validate_relay_url};
-use crate::uuid::validate_public_uuid;
+use crate::uuid::{redact_public_uuid, validate_public_uuid};
 
 /// Client-side: one node group this client joins.
 ///
@@ -222,7 +222,7 @@ impl std::fmt::Debug for ExposeConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("groups", &self.groups)
-            .field("uuid", &self.uuid)
+            .field("uuid", &self.uuid.as_deref().map(redact_public_uuid))
             .finish()
     }
 }
@@ -238,7 +238,7 @@ impl std::fmt::Debug for StaticConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("groups", &self.groups)
-            .field("uuid", &self.uuid)
+            .field("uuid", &self.uuid.as_deref().map(redact_public_uuid))
             .finish()
     }
 }
@@ -1607,6 +1607,37 @@ shared_secret = "consumer-secret"
             assert!(!debug.contains(secret), "Debug leaked {secret:?}: {debug}");
         }
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn public_uuids_are_redacted_from_debug() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+group_token = "tok"
+
+[[expose]]
+name = "nas"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
+
+[[static]]
+name = "site"
+root_dir = "/tmp"
+shared_secret = "s"
+uuid = "4a2b1c9e-7b4d-4a10-9c2e-6f8b1d3a5c71"
+"#,
+        )
+        .unwrap();
+        let debug = format!("{cfg:?}");
+        for uuid in [
+            "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70",
+            "4a2b1c9e-7b4d-4a10-9c2e-6f8b1d3a5c71",
+        ] {
+            assert!(!debug.contains(uuid), "Debug leaked uuid {uuid}: {debug}");
+        }
+        assert!(debug.contains("3f2a1c9e"), "{debug}");
     }
 
     #[test]

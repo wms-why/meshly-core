@@ -103,5 +103,5 @@ pub use update::{
 };
 pub use uuid::{
     REDACTED_PUBLIC_UUID_CHARS, UuidError, is_public_uuid, new_public_uuid, redact_public_uuid,
-    validate_public_uuid,
+    redact_public_uuid_in_url, validate_public_uuid,
 };

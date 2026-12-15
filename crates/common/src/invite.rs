@@ -127,7 +127,7 @@ impl ServerInvite {
 }
 
 /// A control plane plus one node group to join.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupInvite {
     /// Schema version.
@@ -152,8 +152,23 @@ pub struct GroupInvite {
     pub label: Option<String>,
 }
 
+impl std::fmt::Debug for GroupInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupInvite")
+            .field("v", &self.v)
+            .field("srv", &self.srv)
+            .field("url", &self.url)
+            .field("addrs", &self.addrs)
+            .field("relay", &self.relay)
+            .field("group", &self.group)
+            .field("password", &"<redacted>")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
 /// One service to consume, with the group credential to reach it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceInvite {
     /// Schema version.
@@ -186,11 +201,28 @@ pub struct ServiceInvite {
     pub label: Option<String>,
 }
 
+impl std::fmt::Debug for ServiceInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceInvite")
+            .field("v", &self.v)
+            .field("srv", &self.srv)
+            .field("url", &self.url)
+            .field("group", &self.group)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("grp", &self.grp.as_ref().map(|_| "<redacted>"))
+            .field("svc", &self.svc)
+            .field("sec", &self.sec.as_ref().map(|_| "<redacted>"))
+            .field("bind", &self.bind)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
 /// A decoded invite code.
 ///
 /// Serialised with `kind` as the serde tag, so the wire form is flat:
 /// `{"kind":"server","v":2,"srv":"…"}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InvitePayload {
     /// `kind = "server"`.
@@ -199,6 +231,16 @@ pub enum InvitePayload {
     Group(GroupInvite),
     /// `kind = "service"`.
     Service(ServiceInvite),
+}
+
+impl std::fmt::Debug for InvitePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvitePayload::Server(p) => f.debug_tuple("Server").field(p).finish(),
+            InvitePayload::Group(p) => f.debug_tuple("Group").field(p).finish(),
+            InvitePayload::Service(p) => f.debug_tuple("Service").field(p).finish(),
+        }
+    }
 }
 
 impl InvitePayload {
@@ -534,7 +576,7 @@ fn decode_body(encoded: &str) -> Result<Vec<u8>, InviteError> {
 /// Unknown fields are tolerated here (unlike the v2 structs): the format is
 /// frozen, and a client that reads an old code must not fail on a field some
 /// 0.1.x build happened to add.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct LegacyPairingPayload {
     v: u32,
     srv: String,
@@ -969,5 +1011,26 @@ mod tests {
         assert_eq!(service.service(), Some("nas-web"));
         assert_eq!(service.relay(), None);
         assert_eq!(service.addrs().len(), 0);
+    }
+
+    #[test]
+    fn invite_debug_never_prints_a_password_or_shared_secret() {
+        let group = format!("{:?}", group_payload());
+        assert!(group.contains("<redacted>"), "{group}");
+        assert!(!group.contains("my-group-password"), "{group}");
+
+        let mut service = service_payload();
+        if let InvitePayload::Service(inner) = &mut service {
+            inner.grp = Some("legacy-group-token".into());
+        }
+        let rendered = format!("{service:?}");
+        for secret in [
+            "my-group-password",
+            "optional-per-service-secret",
+            "legacy-group-token",
+        ] {
+            assert!(!rendered.contains(secret), "Debug leaked {secret:?}: {rendered}");
+        }
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

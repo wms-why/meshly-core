@@ -10,15 +10,16 @@
 //!    new bi-stream on the (possibly relayed) provider connection and
 //!    bridge bytes both ways.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -31,12 +32,80 @@ use meshly_core_common::tunnel::{BiStream, bridge};
 use crate::control_client::GroupControl;
 use crate::status::{ConsumerState, RuntimeStatus};
 
+/// Upper bound on concurrently bridged local TCP connections per consumer.
+const MAX_CONCURRENT_FORWARDS: usize = 64;
+
+/// Upper bound on dial attempts for one local connection before reporting
+/// `ConsumerState::Failed` (the old loop could spin forever).
+const MAX_DIAL_ATTEMPTS: u32 = 6;
+
+/// How long a cached provider `EndpointId` is trusted before asking the
+/// control session to resolve it again.
+const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(300);
+
 /// Description of one remote service to consume.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConsumeSpec {
     pub name: String,
     pub local_bind: SocketAddr,
     pub shared_secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for ConsumeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumeSpec")
+            .field("name", &self.name)
+            .field("local_bind", &self.local_bind)
+            .field(
+                "shared_secret",
+                &if self.shared_secret.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
+/// Per-state timestamp for the provider cache. Kept outside `ConsumeState` so
+/// embedders and tests that construct the public struct literally do not need
+/// a new field; `Drop` removes the entry when the state goes away.
+fn provider_cache_stamps() -> &'static StdMutex<HashMap<usize, Instant>> {
+    static STAMPS: OnceLock<StdMutex<HashMap<usize, Instant>>> = OnceLock::new();
+    STAMPS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn provider_cache_key(state: &Arc<ConsumeState>) -> usize {
+    Arc::as_ptr(state) as usize
+}
+
+fn provider_cache_is_fresh(recorded: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(recorded) < PROVIDER_CACHE_TTL
+}
+
+fn record_provider_cache_stamp(state: &Arc<ConsumeState>) {
+    let mut stamps = provider_cache_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stamps.insert(provider_cache_key(state), Instant::now());
+}
+
+fn clear_provider_cache_stamp(state: &Arc<ConsumeState>) {
+    let mut stamps = provider_cache_stamps()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stamps.remove(&provider_cache_key(state));
+}
+
+impl Drop for ConsumeState {
+    fn drop(&mut self) {
+        let key = self as *const ConsumeState as usize;
+        let mut stamps = provider_cache_stamps()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stamps.remove(&key);
+    }
 }
 
 /// Shared state for a consume service: holds the lazy / cached
@@ -143,9 +212,19 @@ impl Default for ReconnectConfig {
 /// Returns `Ok(())` when [`ConsumeState::cancel`] fires, after aborting and
 /// joining every in-flight forwarding task — no socket work outlives it.
 pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
-    let listener = TcpListener::bind(state.spec.local_bind)
-        .await
-        .with_context(|| format!("bind local {}", state.spec.local_bind))?;
+    let listener = match TcpListener::bind(state.spec.local_bind).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            let msg = format!("bind local {}: {e}", state.spec.local_bind);
+            warn!(service = %state.spec.name, err = %e, "local listener bind failed");
+            state
+                .status
+                .set_consumer_state(&state.spec.name, ConsumerState::Failed, None, Some(&msg))
+                .await;
+            return Err(anyhow::Error::new(e)
+                .context(format!("bind local {}", state.spec.local_bind)));
+        }
+    };
     let local_addr = listener.local_addr()?;
     // Record the kind and the address the listener actually bound. The
     // config may have asked for an ephemeral port (`:0`), in which case
@@ -174,6 +253,7 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         info!(service = %state.spec.name, "connect with: {hint}");
     }
 
+    let forward_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARDS));
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
@@ -189,10 +269,21 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
                         continue;
                     }
                 };
+                let permit = tokio::select! {
+                    biased;
+                    _ = state.cancel.cancelled() => break,
+                    permit = forward_permits.clone().acquire_owned() => {
+                        match permit {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        }
+                    }
+                };
                 let service_name = state.spec.name.clone();
                 debug!(service = %service_name, ?peer, "local TCP accepted");
                 let state = state.clone();
                 tasks.spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = forward_one(state, tcp).await {
                         warn!(service = %service_name, err = %e, "forward ended");
                     }
@@ -209,8 +300,44 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
     Ok(())
 }
 
+/// Resolve once the local peer has closed its side of `tcp`.
+///
+/// `peek` leaves any bytes the client sent in place for the bridge, so this
+/// watcher cannot eat application data. While bytes are pending we back off
+/// briefly rather than spin; the normal case is a client that disconnects
+/// while the tunnel is still retrying, which yields EOF immediately.
+async fn wait_local_closed(tcp: &tokio::net::TcpStream) {
+    let mut buf = [0u8; 1];
+    loop {
+        match tcp.peek(&mut buf).await {
+            Ok(0) => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => return,
+        }
+    }
+}
+
 async fn forward_one(state: Arc<ConsumeState>, tcp: tokio::net::TcpStream) -> Result<()> {
-    let (conn, send, recv) = dial_stream(&state).await?;
+    let (conn, send, recv) = {
+        let dial = dial_stream(&state);
+        let local_closed = wait_local_closed(&tcp);
+        tokio::pin!(dial);
+        tokio::pin!(local_closed);
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => {
+                return Err(anyhow!("consumer {:?} cancelled while dialing", state.spec.name));
+            }
+            _ = &mut local_closed => {
+                debug!(
+                    service = %state.spec.name,
+                    "local socket closed while dialing; cancelling"
+                );
+                return Ok(());
+            }
+            result = &mut dial => result?,
+        }
+    };
     let service_name = state.spec.name.clone();
     // Keep the underlying Connection alive for the lifetime of `bridge`.
     let _keepalive = conn;
@@ -248,7 +375,11 @@ pub async fn dial_stream(
         .set_consumer_state(&name, ConsumerState::Dialing, None, None)
         .await;
     let mut backoff_ms = state.reconnect.initial_backoff_ms;
-    loop {
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=MAX_DIAL_ATTEMPTS {
+        if state.cancel.is_cancelled() {
+            return Err(anyhow!(context_cancelled(&state.spec.name)));
+        }
         let provider_id = ensure_provider_id(state).await?;
         if state.reconnect.prefer_direct {
             match dial_direct(state, provider_id).await {
@@ -292,18 +423,48 @@ pub async fn dial_stream(
                         .await;
                     return Err(e);
                 }
-                warn!(service = %state.spec.name, err = %e,
-                    backoff_ms, "relay dial failed; retrying");
                 let msg = format!("{e:#}");
+                last_error = Some(e);
                 state
                     .status
                     .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
                     .await;
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(state.reconnect.max_backoff_ms);
+                if attempt == MAX_DIAL_ATTEMPTS {
+                    warn!(
+                        service = %state.spec.name,
+                        attempt,
+                        max_attempts = MAX_DIAL_ATTEMPTS,
+                        err = %msg,
+                        "dial retry budget exhausted; giving up"
+                    );
+                    break;
+                }
+                let jitter_unit = rand::random::<f64>();
+                let delay_ms = crate::jittered_delay_ms(backoff_ms, jitter_unit).max(1);
+                warn!(
+                    service = %state.spec.name,
+                    err = %msg,
+                    attempt,
+                    max_attempts = MAX_DIAL_ATTEMPTS,
+                    backoff_ms = delay_ms,
+                    "relay dial failed; retrying with backoff"
+                );
+                tokio::select! {
+                    biased;
+                    _ = state.cancel.cancelled() => {
+                        return Err(anyhow!(context_cancelled(&state.spec.name)));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(state.reconnect.max_backoff_ms);
             }
         }
     }
+    Err(last_error.unwrap_or_else(|| anyhow!("dial attempts exhausted for {:?}", state.spec.name)))
+}
+
+fn context_cancelled(service: &str) -> String {
+    format!("consumer {service:?} cancelled")
 }
 
 /// A relay refusal that reconnecting cannot fix (missing sign-in or a plan
@@ -477,9 +638,25 @@ fn relay_refusal(code: u8, reason: &str) -> RelayPolicyError {
 }
 
 /// Return the cached provider EndpointId, or subscribe to discover it.
+///
+/// A cache entry older than [`PROVIDER_CACHE_TTL`] is discarded and resolved
+/// again, so a provider that restarted with a new identity cannot stay stale
+/// forever just because no auth error was observed.
 async fn ensure_provider_id(state: &Arc<ConsumeState>) -> Result<EndpointId> {
-    if let Some(id) = *state.cached_provider.lock().await {
-        return Ok(id);
+    let cached = *state.cached_provider.lock().await;
+    if let Some(id) = cached {
+        let now = Instant::now();
+        let fresh = {
+            let mut stamps = provider_cache_stamps()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let recorded = *stamps.entry(provider_cache_key(state)).or_insert(now);
+            provider_cache_is_fresh(recorded, now)
+        };
+        if fresh {
+            return Ok(id);
+        }
+        invalidate_provider_cache(state).await;
     }
     let id = state
         .group
@@ -493,11 +670,13 @@ async fn ensure_provider_id(state: &Arc<ConsumeState>) -> Result<EndpointId> {
             )
         })?;
     *state.cached_provider.lock().await = Some(id);
+    record_provider_cache_stamp(state);
     Ok(id)
 }
 
 async fn invalidate_provider_cache(state: &Arc<ConsumeState>) {
     *state.cached_provider.lock().await = None;
+    clear_provider_cache_stamp(state);
 }
 
 #[cfg(test)]
@@ -630,5 +809,123 @@ mod tests {
         assert!(transport_config_for(None).is_none());
         assert!(transport_config_for(Some(0)).is_none());
         assert!(transport_config_for(Some(15)).is_some());
+    }
+
+    fn node_id(seed: u8) -> EndpointId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    async fn minimal_endpoint() -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(iroh::SecretKey::from_bytes(&[77u8; 32]))
+            .bind()
+            .await
+            .expect("bind minimal endpoint")
+    }
+
+    fn test_state(
+        endpoint: Endpoint,
+        local_bind: SocketAddr,
+        provider: EndpointId,
+        status: Arc<RuntimeStatus>,
+        initial_backoff_ms: u64,
+    ) -> Arc<ConsumeState> {
+        Arc::new(ConsumeState {
+            spec: ConsumeSpec {
+                name: "svc".into(),
+                local_bind,
+                shared_secret: b"super-secret-consumer-key".to_vec(),
+            },
+            server_addr: EndpointAddr::new(node_id(3)),
+            group: GroupControl::new("test", "g1:test"),
+            endpoint,
+            cached_provider: Mutex::new(Some(provider)),
+            reconnect: ReconnectConfig {
+                initial_backoff_ms,
+                max_backoff_ms: initial_backoff_ms.max(1),
+                prefer_direct: false,
+            },
+            status,
+            keepalive_secs: None,
+            kind: "tcp",
+            ssh_user: None,
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    #[test]
+    fn consume_spec_debug_redacts_the_shared_secret() {
+        let spec = ConsumeSpec {
+            name: "db".into(),
+            local_bind: "127.0.0.1:3307".parse().unwrap(),
+            shared_secret: b"super-secret-consumer-key".to_vec(),
+        };
+        let debug = format!("{spec:?}");
+        assert!(!debug.contains(&format!("{:?}", b"super-secret-consumer-key")), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn provider_cache_ttl_expires() {
+        let start = Instant::now();
+        assert!(provider_cache_is_fresh(start, start + Duration::from_secs(1)));
+        assert!(!provider_cache_is_fresh(start, start + PROVIDER_CACHE_TTL));
+    }
+
+    #[tokio::test]
+    async fn bind_failure_is_reported_as_consumer_failed() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let endpoint = minimal_endpoint().await;
+        let status = RuntimeStatus::new(vec!["svc".to_string()]);
+        let state = test_state(endpoint, addr, node_id(2), status.clone(), 1);
+
+        let err = run(state)
+            .await
+            .expect_err("an occupied port must fail to bind");
+        assert!(format!("{err:#}").contains("bind local"), "{err:#}");
+        let snap = status.snapshot().await;
+        let consumer = snap.consumers.get("svc").expect("consumer status");
+        assert_eq!(consumer.state, ConsumerState::Failed);
+        assert!(
+            consumer
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("bind local")),
+            "last_error: {:?}",
+            consumer.last_error
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_stream_stops_after_bounded_attempts_and_reports_failed() {
+        let endpoint = minimal_endpoint().await;
+        let status = RuntimeStatus::new(vec!["svc".to_string()]);
+        let state = test_state(endpoint, "127.0.0.1:0".parse().unwrap(), node_id(2), status.clone(), 1);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), dial_stream(&state))
+            .await
+            .expect("dial_stream must not retry forever");
+        assert!(result.is_err(), "unreachable provider cannot succeed");
+        let snap = status.snapshot().await;
+        assert_eq!(snap.consumers["svc"].state, ConsumerState::Failed);
+    }
+
+    #[tokio::test]
+    async fn local_socket_close_aborts_dial_retries() {
+        let endpoint = minimal_endpoint().await;
+        let status = RuntimeStatus::new(vec!["svc".to_string()]);
+        let state = test_state(endpoint, "127.0.0.1:0".parse().unwrap(), node_id(2), status, 5000);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server_tcp, _) = listener.accept().await.unwrap();
+        drop(client);
+
+        let result = tokio::time::timeout(Duration::from_secs(1), forward_one(state, server_tcp))
+            .await
+            .expect("closing the local socket must cancel the retrying dial");
+        assert!(result.is_ok(), "{result:?}");
     }
 }

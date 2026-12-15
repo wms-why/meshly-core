@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{CommonConfig, ConfigError, REDACTED};
-use crate::uuid::validate_public_uuid;
+use crate::uuid::{redact_public_uuid, validate_public_uuid};
 
 /// Server-side: a managed group.
 ///
@@ -632,7 +632,7 @@ impl HttpConfig {
 /// limits; under `"allowlist"` they are also the admission key, so a uuid is
 /// publishable only when listed here (and, when `provider` is set, only from
 /// that NodeID).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishPolicyConfig {
     /// Public uuid (canonical lowercase v4, 36 chars).
@@ -657,6 +657,18 @@ pub struct PublishPolicyConfig {
     /// the total request cap is `[http].max_request_secs`.
     #[serde(default = "default_publish_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for PublishPolicyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishPolicyConfig")
+            .field("uuid", &redact_public_uuid(&self.uuid))
+            .field("provider", &self.provider)
+            .field("max_conns", &self.max_conns)
+            .field("bytes_per_sec", &self.bytes_per_sec)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .finish()
+    }
 }
 
 fn default_publish_max_conns() -> u32 {
@@ -1597,6 +1609,23 @@ group_token = "legacy-token-must-not-leak"
         let debug = format!("{cfg:?}");
         assert!(!debug.contains("legacy-token-must-not-leak"), "{debug}");
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn publish_policy_uuid_is_redacted_from_debug() {
+        let row = PublishPolicyConfig {
+            uuid: "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".into(),
+            provider: None,
+            max_conns: 64,
+            bytes_per_sec: 0,
+            idle_timeout_secs: 120,
+        };
+        let debug = format!("{row:?}");
+        assert!(
+            !debug.contains("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"),
+            "{debug}"
+        );
+        assert!(debug.contains("3f2a1c9e"), "{debug}");
     }
 
     /// The policy section carries no secrets (capabilities, quotas, admission),

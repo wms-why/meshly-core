@@ -21,11 +21,10 @@ update = [
     "dep:minisign-verify",
     "dep:flate2",
     "dep:tar",
-    "dep:tempfile",
     "dep:zip",
 ]
 # Offline licence file parsing and verification.
-license = ["dep:minisign-verify", "dep:tempfile"]
+license = ["dep:minisign-verify"]
 # Admin request signing/verification (the server's admin socket contract).
 # `admin` needs `server-config`, never the other way round: `server.toml`
 # validates admin keys through the unconditional `auth` helpers.
@@ -53,6 +52,8 @@ hex.workspace = true
 bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
+# Atomic private-file replacement for the identity key and server cache.
+tempfile.workspace = true
 
 # Self-update engine; all optional so embedders can skip them (`update`).
 reqwest = { workspace = true, optional = true }
@@ -61,7 +62,6 @@ semver = { workspace = true, optional = true }
 minisign-verify = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
 
 # Windows release archives are `.zip`; nothing else in the workspace reads zip
 # files, so the dependency stays scoped to Windows builds.

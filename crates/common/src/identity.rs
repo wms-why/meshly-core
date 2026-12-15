@@ -189,21 +189,36 @@ pub fn load_or_generate_at(key_file: &Path) -> Result<(SecretKey, IdentityPaths)
         f.read_to_end(&mut buf)
             .with_context(|| format!("read identity key {}", key_file.display()))?;
         let key = decode_key(&buf)?;
+        restrict_file(key_file);
         Ok((key, paths))
     } else {
         let key = SecretKey::generate();
         let bytes = key.to_bytes();
-        // Atomic-ish write: write to a tmp file in the same dir, then rename.
-        let tmp = dir.join(".identity.key.tmp");
+        // Create the temporary file with owner-only permissions *before* the
+        // secret is written, then sync and atomically persist. The old recipe
+        // created it with the process umask (typically 0644) and only chmod-ed
+        // after the rename, leaving a readable window (and a fixed `.tmp`
+        // name an attacker could pre-plant as a symlink).
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".identity.key.")
+            .suffix(".tmp")
+            .tempfile_in(&dir)
+            .with_context(|| format!("create tmp identity key in {}", dir.display()))?;
+        #[cfg(unix)]
         {
-            let mut f = std::fs::File::create(&tmp)
-                .with_context(|| format!("create tmp identity key {}", tmp.display()))?;
-            f.write_all(&bytes)
-                .with_context(|| format!("write tmp identity key {}", tmp.display()))?;
-            f.sync_all().ok();
+            use std::os::unix::fs::PermissionsExt as _;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restrict tmp identity key in {}", dir.display()))?;
         }
-        std::fs::rename(&tmp, key_file)
-            .with_context(|| format!("rename identity key to {}", key_file.display()))?;
+        tmp.write_all(&bytes)
+            .with_context(|| format!("write tmp identity key in {}", dir.display()))?;
+        tmp.as_file()
+            .sync_all()
+            .with_context(|| format!("sync tmp identity key in {}", dir.display()))?;
+        tmp.persist(key_file)
+            .map_err(|e| e.error)
+            .with_context(|| format!("persist identity key {}", key_file.display()))?;
         restrict_file(key_file);
         Ok((key, paths))
     }
@@ -375,6 +390,31 @@ mod tests {
         let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o} ({mode})");
 
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The identity key must never be written through a predictable temp
+    /// path: a pre-planted `.identity.key.tmp` symlink used to redirect the
+    /// secret (or be overwritten). `NamedTempFile` picks a fresh random name
+    /// and persists directly onto the target.
+    #[cfg(unix)]
+    #[test]
+    fn generating_a_key_ignores_a_pre_planted_temp_path() {
+        let tmp = std::env::temp_dir().join(format!(
+            "meshly-core-symlink-{}-{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key_file = tmp.join("identity.key");
+        let victim = tmp.join("victim");
+        std::fs::write(&victim, b"do-not-overwrite").unwrap();
+        std::os::unix::fs::symlink(&victim, tmp.join(".identity.key.tmp")).unwrap();
+
+        load_or_generate_at(&key_file).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+        assert!(key_file.exists());
         std::fs::remove_dir_all(&tmp).ok();
     }
 

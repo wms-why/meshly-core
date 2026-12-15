@@ -487,8 +487,10 @@ async fn register_providers(
 struct Engine<'a> {
     endpoint: &'a Endpoint,
     /// The same identity plus every dial hint discovery resolved, used for the
-    /// control, relay and publish dials.
+    /// relay dials.
     server_addr: EndpointAddr,
+    /// Shared with the control loops and the background discovery refresh.
+    server_addr_shared: Arc<tokio::sync::RwLock<EndpointAddr>>,
     auth: &'a crate::auth::AuthCredential,
     cancel: &'a CancellationToken,
     events: &'a mpsc::Sender<ClientEvent>,
@@ -517,7 +519,7 @@ fn spawn_control_loops(
             .expect("every credential has a control handle");
         control_tasks.spawn(control_loop(ControlContext {
             endpoint: engine.endpoint.clone(),
-            server_addr: engine.server_addr.clone(),
+            server_addr: engine.server_addr_shared.clone(),
             control,
             registration: Registration {
                 scope_key: groups.scope_keys[&name].clone(),
@@ -715,6 +717,7 @@ async fn run_inner(
     let state_path = crate::status::state_file_path_for_identity(&identity_file).ok();
 
     let target = config.resolved_server_target();
+    let refresh_options = discovery_options.clone().unwrap_or_default();
     // One resolution, at startup: discovery only runs for a target that has a
     // URL. A self-hosted `[server].node_id` resolves without touching the
     // network at all (see `crate::discovery`).
@@ -751,6 +754,9 @@ async fn run_inner(
     if let Some(lookup) = address_lookup {
         endpoint_builder = endpoint_builder.address_lookup(lookup);
     }
+    if let Some(transport) = ssh_provider_transport_config(&config) {
+        endpoint_builder = endpoint_builder.transport_config(transport);
+    }
     let endpoint = endpoint_builder
         .bind()
         .await
@@ -781,9 +787,11 @@ async fn run_inner(
         }),
     );
 
+    let server_addr_shared = Arc::new(tokio::sync::RwLock::new(server_addr.clone()));
     let engine = Engine {
         endpoint: &endpoint,
         server_addr,
+        server_addr_shared: server_addr_shared.clone(),
         auth: &auth,
         cancel: &cancel,
         events: &events,
@@ -798,6 +806,19 @@ async fn run_inner(
         events.clone(),
         cancel.clone(),
     ));
+
+    // A startup that fell back to `server-cache.json` (or any long-running
+    // URL target) keeps refreshing discovery on the document TTL in the
+    // background instead of pinning the startup snapshot forever.
+    if target.url.is_some() {
+        tasks.spawn(refresh_discovery_loop(
+            target.clone(),
+            refresh_options,
+            groups.status.clone(),
+            server_addr_shared,
+            cancel.clone(),
+        ));
+    }
 
     // The state file is how `status`/`peers` observe this process without
     // booting a second endpoint on the same identity (see AGENTS.md gotchas).
@@ -1020,6 +1041,108 @@ async fn watch_status(
     }
 }
 
+/// Split a backoff base into `[half, full]` using `jitter_unit` in `[0, 1]`.
+///
+/// Applied to every retry in the engine so a fleet of clients that lost the
+/// control plane together does not reconnect in lockstep.
+pub(crate) fn jittered_delay_ms(base_ms: u64, jitter_unit: f64) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let half = base_ms / 2;
+    let span = base_ms - half;
+    let unit = jitter_unit.clamp(0.0, 1.0);
+    half + (span as f64 * unit) as u64
+}
+
+/// Build the endpoint transport config for the provider side of `[[ssh]]`.
+///
+/// QUIC keep-alive is a local endpoint/connection property, and iroh accepts
+/// incoming connections with the endpoint's transport config. When one or more
+/// `[[ssh]]` entries ask for a shorter interval, use the tightest positive one
+/// as the endpoint default so the setting is honoured instead of parsed and
+/// silently dropped. `None` keeps iroh's built-in default.
+fn ssh_provider_keepalive_secs(config: &ClientConfig) -> Option<u64> {
+    config
+        .ssh
+        .iter()
+        .filter_map(|s| s.keepalive_secs)
+        .filter(|&secs| secs > 0)
+        .min()
+}
+
+fn ssh_provider_transport_config(
+    config: &ClientConfig,
+) -> Option<iroh::endpoint::QuicTransportConfig> {
+    let secs = ssh_provider_keepalive_secs(config)?;
+    let interval = Duration::from_secs(secs);
+    let mut builder = iroh::endpoint::QuicTransportConfig::builder();
+    builder = builder.keep_alive_interval(interval);
+    builder = builder.default_path_keep_alive_interval(interval);
+    Some(builder.build())
+}
+
+/// One background discovery refresh: re-resolve, then publish the address and
+/// status if trust succeeded. Extracted so the loop and its test share the
+/// exact update path.
+async fn refresh_discovery_once(
+    target: &meshly_core_common::config::ResolvedServerTarget,
+    options: &crate::discovery::DiscoveryOptions,
+    status: &Arc<crate::status::RuntimeStatus>,
+    server_addr: &Arc<tokio::sync::RwLock<EndpointAddr>>,
+) -> Result<()> {
+    let resolved = crate::discovery::resolve_with(target, options).await?;
+    let node_id = resolved.node_id.clone();
+    let refreshed_addr = resolved.endpoint_addr()?;
+    *server_addr.write().await = refreshed_addr;
+    status
+        .set_control_plane(crate::status::ControlPlaneStatus {
+            mode: resolved.mode.as_str().to_string(),
+            source: resolved.source.as_str().to_string(),
+            trust: resolved.trust.as_str().to_string(),
+            url: resolved.url.clone(),
+            node_id: Some(node_id.clone()),
+        })
+        .await;
+    info!(
+        source = resolved.source.as_str(),
+        trust = resolved.trust.as_str(),
+        server = %node_id,
+        "background control-plane discovery refreshed"
+    );
+    Ok(())
+}
+
+/// Background discovery refresh on the document TTL.
+///
+/// A cached startup (and any URL target) re-resolves periodically; a success
+/// updates the shared control-plane address and the reported status, while a
+/// failure leaves the existing session alone and is logged for follow-up.
+async fn refresh_discovery_loop(
+    target: meshly_core_common::config::ResolvedServerTarget,
+    options: crate::discovery::DiscoveryOptions,
+    status: Arc<crate::status::RuntimeStatus>,
+    server_addr: Arc<tokio::sync::RwLock<EndpointAddr>>,
+    cancel: CancellationToken,
+) {
+    let period = Duration::from_secs(meshly_core_common::discovery::TTL_MIN_SECS);
+    let mut tick = tokio::time::interval(period);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tick.tick() => {
+                if let Err(err) =
+                    refresh_discovery_once(&target, &options, &status, &server_addr).await
+                {
+                    warn!(err = %format!("{err:#}"), "background control-plane discovery refresh failed");
+                }
+            }
+        }
+    }
+}
+
 fn clamp_backoff(field: &'static str, configured: u64, floor: u64) -> u64 {
     if configured < floor {
         warn!(
@@ -1029,5 +1152,114 @@ fn clamp_backoff(field: &'static str, configured: u64, floor: u64) -> u64 {
         floor
     } else {
         configured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jittered_delay_stays_inside_half_to_full() {
+        assert_eq!(jittered_delay_ms(0, 0.5), 0);
+        assert_eq!(jittered_delay_ms(1000, 0.0), 500);
+        assert_eq!(jittered_delay_ms(1000, 0.5), 750);
+        assert_eq!(jittered_delay_ms(1000, 1.0), 1000);
+        assert_eq!(jittered_delay_ms(1000, 2.0), 1000);
+        assert_eq!(jittered_delay_ms(1000, -1.0), 500);
+    }
+
+    #[test]
+    fn ssh_provider_keepalive_uses_the_tightest_positive_setting() {
+        let ssh = |keepalive_secs| meshly_core_common::config::SshExposeConfig {
+            name: "home".into(),
+            local_addr: "127.0.0.1:22".parse().unwrap(),
+            shared_secret: Some("s".into()),
+            groups: Vec::new(),
+            keepalive_secs,
+            user: None,
+        };
+        let mut cfg = ClientConfig::default();
+        assert_eq!(ssh_provider_keepalive_secs(&cfg), None);
+        assert!(ssh_provider_transport_config(&cfg).is_none());
+
+        cfg.ssh = vec![ssh(None), ssh(Some(0)), ssh(Some(30)), ssh(Some(10))];
+        assert_eq!(ssh_provider_keepalive_secs(&cfg), Some(10));
+        assert!(
+            ssh_provider_transport_config(&cfg).is_some(),
+            "a positive [[ssh]].keepalive_secs must reach the endpoint transport config"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "discovery")]
+    async fn background_discovery_refresh_updates_the_shared_address_and_status() {
+        use meshly_core_common::discovery::{
+            CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryServerEntry,
+            ServerCache, ServerCacheEntry,
+        };
+        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
+
+        let server_key = iroh::SecretKey::from_bytes(&[21u8; 32]);
+        let server_id = meshly_core_common::canonical_node_id(&server_key.public());
+        let old_key = iroh::SecretKey::from_bytes(&[22u8; 32]).public();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(meshly_core_common::SERVER_CACHE_FILE);
+        let url = "http://127.0.0.1:1";
+        let document = DiscoveryDocument {
+            version: DISCOVERY_SCHEMA_VERSION,
+            generated_at: meshly_core_common::discovery::now_unix_secs(),
+            ttl_secs: 300,
+            default_server_id: "primary".into(),
+            servers: vec![DiscoveryServerEntry {
+                id: "primary".into(),
+                name: None,
+                node_id: server_id.clone(),
+                region: None,
+                public_base_domain: None,
+                addrs: vec!["10.0.0.7:11204".parse().unwrap()],
+                relay_url: None,
+            }],
+            signature: None,
+        };
+        let mut cache = ServerCache::default();
+        cache.record(
+            url,
+            ServerCacheEntry {
+                pinned_node_id: server_id.clone(),
+                trust_kind: CacheTrustKind::Tofu,
+                etag: None,
+                fetched_at: meshly_core_common::discovery::now_unix_secs(),
+                server_id: Some("primary".into()),
+                document,
+            },
+        );
+        cache.save(&cache_path).unwrap();
+
+        let target = ResolvedServerTarget {
+            mode: ServerTargetMode::SelfHosted,
+            url: Some(url.into()),
+            node_id: None,
+            region: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        let options = crate::discovery::DiscoveryOptions {
+            cache_path: Some(cache_path),
+            anchors: Vec::new(),
+        };
+        let status = crate::status::RuntimeStatus::new(Vec::new());
+        let shared = Arc::new(tokio::sync::RwLock::new(EndpointAddr::new(old_key)));
+
+        refresh_discovery_once(&target, &options, &status, &shared)
+            .await
+            .expect("unreachable control plane refreshes from cache");
+
+        assert_eq!(shared.read().await.id, server_key.public());
+        assert_eq!(
+            status.snapshot().await.control_plane.source,
+            "cached",
+            "status must report the refreshed source"
+        );
     }
 }

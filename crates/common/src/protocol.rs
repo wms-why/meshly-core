@@ -201,19 +201,41 @@ pub struct AuthErr {
 
 /// Publish (control plane): client → server. Publishes one already-registered
 /// service under a globally unique public uuid.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Publish {
     pub service: String,
     pub uuid: String,
 }
 
+impl std::fmt::Debug for Publish {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Publish")
+            .field("service", &self.service)
+            .field("uuid", &crate::uuid::redact_public_uuid(&self.uuid))
+            .finish()
+    }
+}
+
 /// PublishOk (control plane): server → client. The `url` is authoritative —
 /// the server owns the base domain, so the client never has to derive it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PublishOk {
     pub service: String,
     pub uuid: String,
     pub url: String,
+}
+
+impl std::fmt::Debug for PublishOk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishOk")
+            .field("service", &self.service)
+            .field("uuid", &crate::uuid::redact_public_uuid(&self.uuid))
+            .field(
+                "url",
+                &crate::uuid::redact_public_uuid_in_url(&self.url, &self.uuid),
+            )
+            .finish()
+    }
 }
 
 /// Unpublish (control plane): client → server. Withdraws one public endpoint.
@@ -1432,6 +1454,24 @@ mod tests {
             let _ = Frame::decode(DATA_OPEN, &payload);
             let _ = Frame::decode(CONTROL_ERROR, &payload);
             let _ = Frame::decode(DATA_AUTH_ERR, &payload);
+        }
+    }
+
+    #[test]
+    fn publish_frames_redact_the_public_uuid_in_debug() {
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let req = Publish {
+            service: "web".into(),
+            uuid: uuid.into(),
+        };
+        let ok = PublishOk {
+            service: "web".into(),
+            uuid: uuid.into(),
+            url: format!("https://{uuid}.mesh.example.com"),
+        };
+        for debug in [format!("{req:?}"), format!("{ok:?}")] {
+            assert!(!debug.contains(uuid), "Debug leaked uuid: {debug}");
+            assert!(debug.contains("3f2a1c9e"), "{debug}");
         }
     }
 }

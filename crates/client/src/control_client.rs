@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
@@ -32,7 +32,7 @@ use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, Discover, DiscoverOk, Frame, Hello, HelloOk,
     PeerInfo, Register, RegisterOk, Subscribe, SubscribeOk,
 };
-use meshly_core_common::uuid::redact_public_uuid;
+use meshly_core_common::uuid::{redact_public_uuid, redact_public_uuid_in_url};
 
 use crate::status::{self, AuthStatus, ControlState, RuntimeStatus};
 use crate::{ClientEvent, ClientPhase, emit};
@@ -44,12 +44,30 @@ use crate::{ClientEvent, ClientPhase, emit};
 /// margin against the default and matches what server.toml ships.
 pub const CLIENT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long the client waits for the server to finish a heartbeat stream.
+///
+/// The server shuts down its write side once it has recorded the heartbeat, so
+/// waiting for that FIN is a real round-trip acknowledgement. A half-open
+/// connection after a sleep/network switch fails this check and reconnects
+/// instead of looking alive for the lifetime of the process.
+pub const CLIENT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How often a group's peer snapshot is refreshed while the session is live.
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Upper bound on the initial discovery round, so a slow server cannot hold
 /// back the `Registered` state (and therefore `--status` / `peers`).
 const DISCOVER_FIRST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on a periodic discovery round, so a stalled half-open
+/// connection cannot block the heartbeat arm of the session loop.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Initial and maximum control-plane reconnect delay. The actual delay is
+/// jittered down into `[half, full]` so a fleet of clients cannot stampede the
+/// control plane at the same instant after a restart.
+const CONTROL_RECONNECT_INITIAL_MS: u64 = 1_000;
+const CONTROL_RECONNECT_MAX_MS: u64 = 60_000;
 
 /// Consecutive transport-level `Publish` failures tolerated before
 /// publishing is disabled for the process.
@@ -98,7 +116,7 @@ pub struct ServiceRegistration {
 }
 
 /// Everything one group's control session needs to bring itself up.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Registration {
     /// The `scope_key` (or legacy token) sent in `Hello.group_token`.
     pub scope_key: String,
@@ -122,6 +140,21 @@ pub struct ControlSession {
     pub capabilities: Vec<String>,
     /// Per-service `Publish` outcomes (empty when nothing asked for a uuid).
     pub outcomes: Vec<PublishOutcome>,
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registration")
+            .field(
+                "scope_key",
+                &meshly_core_common::group::redact_scope_key(&self.scope_key),
+            )
+            .field("client_info", &self.client_info)
+            .field("node_label", &self.node_label)
+            .field("services", &self.services)
+            .field("publishes", &self.publishes)
+            .finish()
+    }
 }
 
 impl ControlSession {
@@ -311,7 +344,6 @@ pub async fn subscribe_on(conn: &Connection, service: &str) -> Result<Option<iro
 /// The control loop installs the live `Connection` here after every
 /// registration and clears it when the session dies; consumers wait for it
 /// rather than racing the reconnect loop.
-#[derive(Debug)]
 pub struct GroupControl {
     /// Local group name (what the config calls it).
     pub name: String,
@@ -319,6 +351,18 @@ pub struct GroupControl {
     pub scope_key: String,
     conn: tokio::sync::Mutex<Option<Connection>>,
     ready: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for GroupControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupControl")
+            .field("name", &self.name)
+            .field(
+                "scope_key",
+                &meshly_core_common::group::redact_scope_key(&self.scope_key),
+            )
+            .finish()
+    }
 }
 
 impl GroupControl {
@@ -389,14 +433,23 @@ impl ControlWait {
 }
 
 /// One already-registered service to publish.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PublishRequest {
     pub service: String,
     pub uuid: String,
 }
 
+impl std::fmt::Debug for PublishRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishRequest")
+            .field("service", &self.service)
+            .field("uuid", &redact_public_uuid(&self.uuid))
+            .finish()
+    }
+}
+
 /// Result of one `Publish` attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PublishOutcome {
     pub service: String,
     pub uuid: String,
@@ -410,6 +463,25 @@ pub struct PublishOutcome {
     pub refused: bool,
     /// `ControlError.code` when the server refused (e.g. 6 sign-in required).
     pub code: Option<u16>,
+}
+
+impl std::fmt::Debug for PublishOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishOutcome")
+            .field("service", &self.service)
+            .field("uuid", &redact_public_uuid(&self.uuid))
+            .field(
+                "url",
+                &self
+                    .url
+                    .as_deref()
+                    .map(|url| redact_public_uuid_in_url(url, &self.uuid)),
+            )
+            .field("error", &self.error)
+            .field("refused", &self.refused)
+            .field("code", &self.code)
+            .finish()
+    }
 }
 
 /// A failed `Publish`, split into "the server said no" and "the wire broke".
@@ -457,7 +529,12 @@ async fn publish_one(
     let _ = s.shutdown().await;
     match resp {
         Frame::PublishOk(ok) => {
-            info!(service = %ok.service, url = %ok.url, "public endpoint published");
+            let redacted_url = redact_public_uuid_in_url(&ok.url, &ok.uuid);
+            info!(
+                service = %ok.service,
+                url = %redacted_url,
+                "public endpoint published"
+            );
             Ok(ok.url)
         }
         Frame::ControlError { code, reason } => {
@@ -515,8 +592,9 @@ pub async fn unpublish_all(conn: &Connection, services: &[String]) {
 /// from the engine.
 pub(crate) struct ControlContext {
     pub(crate) endpoint: Endpoint,
-    /// Control-plane identity **plus** every resolved dial hint.
-    pub(crate) server_addr: EndpointAddr,
+    /// Control-plane identity **plus** every resolved dial hint. Shared so a
+    /// background discovery refresh updates future reconnect attempts.
+    pub(crate) server_addr: Arc<tokio::sync::RwLock<EndpointAddr>>,
     /// Shared handle consumers use to reach this group's session.
     pub(crate) control: Arc<GroupControl>,
     pub(crate) registration: Registration,
@@ -543,8 +621,35 @@ pub(crate) struct ControlContext {
 /// Every joined group has its own invocation of this loop and its own
 /// `Connection`, so a revocation or network failure in one group leaves the
 /// others registered and their services reachable.
+/// Exponential, jittered reconnect schedule for one group's control loop.
+struct ControlBackoff {
+    next_ms: u64,
+}
+
+impl ControlBackoff {
+    fn new() -> Self {
+        Self {
+            next_ms: CONTROL_RECONNECT_INITIAL_MS,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_ms = CONTROL_RECONNECT_INITIAL_MS;
+    }
+
+    /// Return the jittered delay for this attempt and advance the base.
+    fn next_delay_ms(&mut self, jitter_unit: f64) -> u64 {
+        let base = self.next_ms;
+        self.next_ms = base
+            .saturating_mul(2)
+            .min(CONTROL_RECONNECT_MAX_MS);
+        crate::jittered_delay_ms(base, jitter_unit)
+    }
+}
+
 pub(crate) async fn control_loop(ctx: ControlContext) {
     let mut last_auth_token: Option<String> = None;
+    let mut backoff = ControlBackoff::new();
     loop {
         if ctx.cancel.is_cancelled() {
             return;
@@ -572,12 +677,13 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
             registration.publishes.clear();
         }
 
+        let server_addr = ctx.server_addr.read().await.clone();
         let registered = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return,
             r = register_with_server(
                 &ctx.endpoint,
-                ctx.server_addr.clone(),
+                server_addr,
                 &registration,
                 auth_token.as_deref(),
             ) => r,
@@ -585,6 +691,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
 
         match registered {
             Ok(session) => {
+                backoff.reset();
                 let conn = session.conn.clone();
                 // Consumers can only subscribe once the session is live.
                 ctx.control.set_connection(Some(conn.clone())).await;
@@ -655,10 +762,23 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                 )
                 .await;
                 ctx.control.set_connection(None).await;
+                let delay_ms = backoff.next_delay_ms(rand::random::<f64>());
+                debug!(
+                    group = %ctx.group_name,
+                    retry_in_ms = delay_ms,
+                    "control session closed; reconnecting"
+                );
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
             }
             Err(e) => {
+                let delay_ms = backoff.next_delay_ms(rand::random::<f64>());
                 warn!(group = %ctx.group_name, err = %e,
-                    "register with server failed; retry in 5s");
+                    retry_in_ms = delay_ms,
+                    "register with server failed; retrying with backoff");
                 let msg = format!("{e:#}");
                 ctx.control.set_connection(None).await;
                 ctx.status
@@ -671,7 +791,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                 tokio::select! {
                     biased;
                     _ = ctx.cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                 }
             }
         }
@@ -826,7 +946,7 @@ async fn keep_session(
                 refresh_peers(&conn, group_name, status).await;
             }
             _ = heartbeat_tick.tick() => {
-                let (mut send, _recv) = match conn.open_bi().await {
+                let (mut send, mut recv) = match conn.open_bi().await {
                     Ok(p) => p,
                     Err(_) => {
                         debug!(group = %group_name, "control connection closed; will reconnect");
@@ -837,7 +957,19 @@ async fn keep_session(
                     debug!(group = %group_name, "heartbeat write failed; will reconnect");
                     break 'session;
                 }
-                let _ = send.shutdown().await;
+                if send.shutdown().await.is_err() {
+                    debug!(group = %group_name, "heartbeat shutdown failed; will reconnect");
+                    break 'session;
+                }
+                // The server shuts its write side after recording the
+                // heartbeat; waiting for that FIN is the round-trip proof.
+                if !wait_for_stream_end(&mut recv, CLIENT_HEARTBEAT_TIMEOUT).await {
+                    debug!(
+                        group = %group_name,
+                        "heartbeat acknowledgement timed out; will reconnect"
+                    );
+                    break 'session;
+                }
                 status.record_group_heartbeat(group_name).await;
             }
         }
@@ -857,19 +989,42 @@ async fn keep_session(
     }
 }
 
+/// Wait until the peer closes its write side, or fail after `timeout`.
+///
+/// Used as the heartbeat acknowledgement: server code reads the Heartbeat and
+/// then shuts down the stream's send side, so EOF means the round trip
+/// completed. A half-open connection never produces it.
+async fn wait_for_stream_end<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+    timeout: Duration,
+) -> bool {
+    let wait = async {
+        let mut buf = [0u8; 32];
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    };
+    matches!(tokio::time::timeout(timeout, wait).await, Ok(true))
+}
+
 /// Refresh one group's discovered-peer list into the status snapshot.
 async fn refresh_peers(
     conn: &iroh::endpoint::Connection,
     group_name: &str,
     status: &Arc<RuntimeStatus>,
 ) {
-    match discover(conn).await {
-        Ok(peers) => {
+    match tokio::time::timeout(DISCOVER_TIMEOUT, discover(conn)).await {
+        Ok(Ok(peers)) => {
             let snapshot = peers.iter().map(status::peer_status).collect();
             status.set_group_peers(group_name, snapshot).await;
         }
         // Discovery is best-effort: a hiccup must not tear the session down.
-        Err(e) => debug!(group = %group_name, err = %e, "group discovery failed"),
+        Ok(Err(e)) => debug!(group = %group_name, err = %e, "group discovery failed"),
+        Err(_) => debug!(group = %group_name, "group discovery timed out"),
     }
 }
 
@@ -899,5 +1054,70 @@ mod tests {
         assert!(!should_disable_publishing(false, 1));
         assert!(!should_disable_publishing(false, 2));
         assert!(should_disable_publishing(false, 3));
+    }
+
+    #[test]
+    fn control_reconnect_backoff_grows_caps_and_is_jittered() {
+        let mut backoff = ControlBackoff::new();
+        assert_eq!(backoff.next_delay_ms(0.0), CONTROL_RECONNECT_INITIAL_MS / 2);
+        assert_eq!(backoff.next_delay_ms(0.0), CONTROL_RECONNECT_INITIAL_MS);
+        assert_eq!(backoff.next_delay_ms(0.0), CONTROL_RECONNECT_INITIAL_MS * 2);
+        let full = backoff.next_delay_ms(1.0);
+        let capped_base = (CONTROL_RECONNECT_INITIAL_MS * 8).min(CONTROL_RECONNECT_MAX_MS);
+        assert_eq!(full, capped_base);
+        for _ in 0..10 {
+            let _ = backoff.next_delay_ms(0.0);
+        }
+        assert_eq!(backoff.next_delay_ms(0.5), CONTROL_RECONNECT_MAX_MS * 3 / 4);
+        assert_eq!(backoff.next_delay_ms(0.0), CONTROL_RECONNECT_MAX_MS / 2);
+        backoff.reset();
+        assert_eq!(backoff.next_delay_ms(0.0), CONTROL_RECONNECT_INITIAL_MS / 2);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_ack_wait_detects_a_stream_that_never_ends() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        assert!(
+            !wait_for_stream_end(&mut client, Duration::from_millis(20)).await,
+            "an open stream is not an acknowledgement"
+        );
+        server.shutdown().await.unwrap();
+        assert!(
+            wait_for_stream_end(&mut client, Duration::from_secs(1)).await,
+            "EOF on the ack stream is an acknowledgement"
+        );
+    }
+
+    #[test]
+    fn control_debug_output_never_prints_secrets_or_uuids() {
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let secret = "super-secret-scope-key";
+        let registration = Registration {
+            scope_key: secret.into(),
+            client_info: "test".into(),
+            node_label: None,
+            services: Vec::new(),
+            publishes: vec![PublishRequest {
+                service: "web".into(),
+                uuid: uuid.into(),
+            }],
+        };
+        let control = GroupControl::new("home", secret);
+        let outcome = PublishOutcome {
+            service: "web".into(),
+            uuid: uuid.into(),
+            url: Some(format!("https://{uuid}.mesh.example.com")),
+            error: None,
+            refused: false,
+            code: None,
+        };
+        for debug in [
+            format!("{registration:?}"),
+            format!("{control:?}"),
+            format!("{outcome:?}"),
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked secret: {debug}");
+            assert!(!debug.contains(uuid), "Debug leaked uuid: {debug}");
+        }
     }
 }
