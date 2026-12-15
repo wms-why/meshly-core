@@ -33,12 +33,14 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::identity::canonical_node_id;
+use meshly_core_common::io::{FRAME_READ_TIMEOUT, read_frame_bounded};
 use meshly_core_common::parse_endpoint_id;
-use meshly_core_common::policy::{Capability, Decision};
-use meshly_core_common::protocol::{AuthErr, Frame};
+use meshly_core_common::policy::{Capability, Decision, DenyReason};
+use meshly_core_common::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr, Frame};
 use meshly_core_common::tunnel::{RateLimitHandle, bridge_split, new_handle};
 
 use crate::audit::{AuditLog, DenialEntry};
@@ -132,7 +134,8 @@ impl RelayHandler {
                 }
             };
 
-            let frame = match Frame::read_from(&mut consumer_recv).await {
+            let frame = match read_frame_bounded(&mut consumer_recv, FRAME_READ_TIMEOUT, None).await
+            {
                 Ok(f) => f,
                 Err(e) => {
                     warn!(remote = %remote_str, err = %e,
@@ -267,6 +270,50 @@ impl RelayHandler {
             }
             let provider = target_provider;
 
+            // The relay task lives past this connection loop, so it needs the
+            // consumer session's cancellation token: `kick_node`, revocation
+            // and token expiry cancel that token, and the task must drop the
+            // tunnel even while it is blocked dialing or bridging.
+            let Some(cancel) = self
+                .state
+                .group_by_scope_key(&scope_key)
+                .and_then(|group| group.session_cancel(consumer_node_id))
+            else {
+                warn!(
+                    remote = %remote_str,
+                    service = %target_service,
+                    "relay: consumer session disappeared before the tunnel started"
+                );
+                let _ = consumer_send.shutdown().await;
+                continue;
+            };
+
+            // Bounded relay concurrency: never spawn an unlimited number of
+            // tasks for one connection (or across connections). A full table
+            // fails this stream closed and records an audit event.
+            let Some(slot) = self.state.try_acquire_relay_slot() else {
+                let node = canonical_node_id(&consumer_node_id);
+                self.audit.record_denial(
+                    DenialEntry::new("relay_denied", DenyReason::QuotaExceeded)
+                        .node(&node)
+                        .scope(&scope_key)
+                        .detail("relay concurrency limit reached"),
+                );
+                warn!(
+                    remote = %remote_str,
+                    service = %target_service,
+                    "relay: concurrency limit reached; refusing stream"
+                );
+                let _ = Frame::AuthErr(AuthErr {
+                    code: AUTH_ERR_QUOTA_EXCEEDED,
+                    reason: "relay concurrency limit reached".into(),
+                })
+                .write_to(&mut consumer_send)
+                .await;
+                let _ = consumer_send.shutdown().await;
+                continue;
+            };
+
             // Initial reply rate for this connection: prefer the
             // per-consumer override, fall back to the server default.
             // When the master switch is off (`default_reply_bps ==
@@ -299,6 +346,7 @@ impl RelayHandler {
             let svc = target_service.clone();
             let remote_str2 = remote_str.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Err(e) = run_relay(
                     pool,
                     state,
@@ -307,6 +355,7 @@ impl RelayHandler {
                     svc,
                     consumer_send,
                     consumer_recv,
+                    cancel,
                 )
                 .await
                 {
@@ -334,12 +383,21 @@ async fn run_relay(
     target_service: String,
     consumer_send: iroh::endpoint::SendStream,
     consumer_recv: iroh::endpoint::RecvStream,
+    cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let multi_stream = state.provider_supports_multi_stream(provider);
-    let provider_stream = pool
-        .open_bi(provider, &target_service, multi_stream, RELAY_DIAL_TIMEOUT)
-        .await
-        .context("relay: open provider stream")?;
+    let provider_stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            info!(
+                provider = %provider.fmt_short(), service = %target_service,
+                "relay: cancelled while dialing the provider"
+            );
+            return Ok(());
+        }
+        result = pool.open_bi(provider, &target_service, multi_stream, RELAY_DIAL_TIMEOUT) => result,
+    }
+    .context("relay: open provider stream")?;
     // The connection handle is kept alive until the bridge finishes; for a
     // pooled (multi-stream) provider the pool holds its own clone anyway. It is
     // also what tells a stream-level failure apart from a dead connection.
@@ -359,7 +417,10 @@ async fn run_relay(
     let reply_bps = match initial_reply_bps {
         Some(bps) => {
             let handle = new_handle(bps);
-            state.register_relay_rate(stream_id, handle.clone());
+            if !state.register_relay_rate(stream_id, handle.clone()) {
+                warn!(stream_id, "relay: rate table full; refusing stream");
+                return Err(anyhow::anyhow!("relay rate table full"));
+            }
             Some(handle)
         }
         None => None,
@@ -371,14 +432,24 @@ async fn run_relay(
         "relay: tunnel established"
     );
 
-    let copied = match bridge_split(
-        (consumer_recv, consumer_send),
-        (prov_recv, prov_send),
-        reply_bps,
-    )
-    .await
-    .context("relay: byte bridge")
-    {
+    let copied = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            state.unregister_relay_rate(stream_id);
+            info!(
+                provider = %provider.fmt_short(), service = %target_service,
+                stream_id,
+                "relay: cancelled by session revocation"
+            );
+            return Ok(());
+        }
+        result = bridge_split(
+            (consumer_recv, consumer_send),
+            (prov_recv, prov_send),
+            reply_bps,
+        ) => result.context("relay: byte bridge"),
+    };
+    let copied = match copied {
         Ok(stats) => stats,
         Err(e) => {
             state.unregister_relay_rate(stream_id);

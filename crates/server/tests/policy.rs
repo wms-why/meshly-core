@@ -867,3 +867,96 @@ fn concurrent_publishes_cannot_exceed_publish_max_endpoints() {
     );
     let _ = CapabilitySet::free_defaults();
 }
+
+#[tokio::test]
+async fn kicking_a_consumer_cancels_its_live_relay_task() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let consumer = make_client(lookup.clone()).await;
+    let state = make_state(&[]);
+    let policy = PolicyEngine::from_local(free_policy());
+    let audit = AuditLog::new();
+    let (server, router) = spawn_server(
+        state.clone(),
+        policy,
+        audit,
+        Vec::new(),
+        Some(meshly_core_common::tunnel::new_handle(10_000)),
+        lookup.clone(),
+    )
+    .await;
+
+    let (provider, echo_router) = spawn_echo_provider("web", lookup.clone()).await;
+    let provider_conn = register_provider(&provider, &server, "web").await;
+    let consumer_conn = expect_hello(&consumer, &server).await;
+    let (_data_conn, mut send, _recv) = open_relay(&consumer, &server, provider.id(), "web").await;
+    send.write_all(b"ping").await.unwrap();
+
+    wait_for(
+        "relay task registered its rate handle",
+        Duration::from_secs(5),
+        || !state.relay_rates_snapshot().is_empty(),
+    )
+    .await;
+    assert_eq!(state.kick_node(consumer.id(), None), 1);
+    wait_for(
+        "kicked relay task to unregister",
+        Duration::from_secs(3),
+        || state.relay_rates_snapshot().is_empty(),
+    )
+    .await;
+
+    drop(consumer_conn);
+    drop(provider_conn);
+    echo_router.shutdown().await.ok();
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn relay_concurrency_limit_fails_closed_and_audits() {
+    use meshly_core_common::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr};
+
+    let lookup = Arc::new(MemoryLookup::new());
+    let consumer = make_client(lookup.clone()).await;
+    let state = make_state(&[]);
+    let policy = PolicyEngine::from_local(free_policy());
+    let audit = AuditLog::new();
+    let (server, router) = spawn_server(
+        state.clone(),
+        policy,
+        audit.clone(),
+        Vec::new(),
+        None,
+        lookup.clone(),
+    )
+    .await;
+    let (provider, echo_router) = spawn_echo_provider("web", lookup.clone()).await;
+    let provider_conn = register_provider(&provider, &server, "web").await;
+    let consumer_conn = expect_hello(&consumer, &server).await;
+
+    // Saturate the relay task table; the next stream must be refused, not
+    // spawned without bound.
+    let mut slots = Vec::new();
+    while let Some(slot) = state.try_acquire_relay_slot() {
+        slots.push(slot);
+    }
+    let (_data_conn, mut send, mut recv) =
+        open_relay(&consumer, &server, provider.id(), "web").await;
+    match tokio::time::timeout(Duration::from_secs(3), Frame::read_from(&mut recv))
+        .await
+        .expect("relay answers the refused stream")
+        .unwrap()
+    {
+        Frame::AuthErr(AuthErr { code, .. }) => assert_eq!(code, AUTH_ERR_QUOTA_EXCEEDED),
+        other => panic!("expected quota AuthErr, got {other:?}"),
+    }
+    let snap = audit.denials_snapshot();
+    assert_eq!(snap.by_kind.get("relay_denied"), Some(&1));
+    assert_eq!(snap.by_reason.get("quota_exceeded"), Some(&1));
+
+    let _ = send.shutdown().await;
+    drop(slots);
+    drop(consumer_conn);
+    drop(provider_conn);
+    echo_router.shutdown().await.ok();
+    router.shutdown().await.ok();
+}

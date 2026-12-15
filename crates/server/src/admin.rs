@@ -11,10 +11,11 @@
 //! trace: error responses are fixed JSON objects.
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -32,12 +33,14 @@ use meshly_core_common::admin::{
 };
 use meshly_core_common::canonical_node_id;
 use meshly_core_common::config::HttpConfig;
-use meshly_core_common::policy::{Capability, Decision};
+use meshly_core_common::io::{ReadAbort, timed_read};
+use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::audit::AuditLog;
+use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
 use crate::registry::{GroupKind, ServerState};
 use crate::revocations::{self, RevocationStore, StoredRevocation};
@@ -57,6 +60,15 @@ const MAX_ADMIN_IPS: usize = 65_536;
 const MAX_REPLAY_ENTRIES: usize = 100_000;
 /// Idle age after which a per-IP bucket is swept.
 const BUCKET_IDLE_SECS: u64 = 600;
+/// Request-head budget on an admin connection.
+pub const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Request-body budget before signature verification; an unauthenticated
+/// client must not be able to slow-read the 1 MiB cap forever.
+pub const ADMIN_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded concurrent admin connections across all bindings.
+pub const MAX_ADMIN_CONNECTIONS: usize = 256;
+/// Background sweep cadence for the replay and IP-bucket tables.
+pub const ADMIN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Resolved `[admin]` listener settings.
 #[derive(Debug, Clone)]
@@ -116,11 +128,29 @@ pub struct AdminServer {
     pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
     /// Verifying key for the managed remote binding, when configured.
     pub remote_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Public for tooling/tests (the audit surface historically exposed it).
+    /// `record_nonce` serialises check-and-insert under `replay_lock`.
     pub replay: DashMap<String, i64>,
-    buckets: DashMap<IpAddr, Bucket>,
+    replay_lock: Mutex<()>,
+    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    /// Bounded concurrent connections across the local and remote bindings.
+    connections: Arc<Semaphore>,
     /// Serialises check-`rev` → validate → persist → apply. Never held across
     /// an `.await`: `apply_policy` is a synchronous function.
     policy_write_lock: std::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonceError {
+    Replayed,
+    CacheFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BucketOutcome {
+    Allowed,
+    RateLimited,
+    TableFull,
 }
 
 struct Bucket {
@@ -152,13 +182,54 @@ impl AdminServer {
             trusted_proxies,
             remote_key,
             replay: DashMap::new(),
-            buckets: DashMap::new(),
+            replay_lock: Mutex::new(()),
+            buckets: Mutex::new(HashMap::new()),
+            connections: Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS)),
             policy_write_lock: std::sync::Mutex::new(()),
         })
     }
 
     fn node_id_hex(&self) -> String {
         canonical_node_id(&self.node_id)
+    }
+
+    fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
+        match self.connections.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                self.audit.record_denial(
+                    DenialEntry::new("admin_denied", DenyReason::QuotaExceeded)
+                        .detail("connection limit reached"),
+                );
+                warn!(
+                    limit = MAX_ADMIN_CONNECTIONS,
+                    "admin: connection limit reached; refusing connection"
+                );
+                None
+            }
+        }
+    }
+
+    /// Sweep the admin replay cache and per-IP buckets. Called by the
+    /// background task; the request path never scans a full table.
+    pub fn sweep_tables(&self) {
+        let now_secs_value = now_secs();
+        let replay_cutoff = now_secs_value - ADMIN_REPLAY_WINDOW_SECS * 2;
+        {
+            let _guard = self
+                .replay_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.replay.retain(|_, ts| *ts > replay_cutoff);
+        }
+        let now = Instant::now();
+        if let Some(cutoff) = now.checked_sub(Duration::from_secs(BUCKET_IDLE_SECS)) {
+            let mut buckets = self
+                .buckets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            buckets.retain(|_, bucket| bucket.last >= cutoff);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -220,9 +291,15 @@ impl AdminServer {
                     continue;
                 }
             };
+            let Some(permit) = self.try_acquire_connection() else {
+                drop(stream);
+                continue;
+            };
             let server = self.clone();
+            let cancel = cancel.clone();
             tokio::spawn(async move {
-                if let Err(e) = server.serve_io(stream).await {
+                let _permit = permit;
+                if let Err(e) = server.serve_io(stream, cancel).await {
                     debug!(err = %e, "admin socket connection ended");
                 }
             });
@@ -254,10 +331,16 @@ impl AdminServer {
                     continue;
                 }
             };
+            let Some(permit) = self.try_acquire_connection() else {
+                drop(stream);
+                continue;
+            };
             let server = self.clone();
+            let cancel = cancel.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let io = TokioIo::new(stream);
-                if let Err(e) = server.serve_http(io, peer, false).await {
+                if let Err(e) = server.serve_http(io, peer, false, cancel).await {
                     debug!(err = %e, "admin local connection ended");
                 }
             });
@@ -291,9 +374,15 @@ impl AdminServer {
                     continue;
                 }
             };
+            let Some(permit) = self.try_acquire_connection() else {
+                drop(stream);
+                continue;
+            };
             let server = self.clone();
             let acceptor = acceptor.clone();
+            let cancel = cancel.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let stream =
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
                         .await
@@ -309,7 +398,7 @@ impl AdminServer {
                         }
                     };
                 let io = TokioIo::new(stream);
-                if let Err(e) = server.serve_http(io, peer, true).await {
+                if let Err(e) = server.serve_http(io, peer, true, cancel).await {
                     debug!(err = %e, "admin remote connection ended");
                 }
             });
@@ -318,9 +407,14 @@ impl AdminServer {
     }
 
     #[cfg(unix)]
-    async fn serve_io(self: Arc<Self>, stream: tokio::net::UnixStream) -> Result<()> {
+    async fn serve_io(
+        self: Arc<Self>,
+        stream: tokio::net::UnixStream,
+        cancel: CancellationToken,
+    ) -> Result<()> {
         let peer = loopback_peer();
-        self.serve_http(TokioIo::new(stream), peer, false).await
+        self.serve_http(TokioIo::new(stream), peer, false, cancel)
+            .await
     }
 
     // -------------------------------------------------------------------
@@ -332,6 +426,7 @@ impl AdminServer {
         io: TokioIo<I>,
         peer: SocketAddr,
         remote: bool,
+        cancel: CancellationToken,
     ) -> Result<()>
     where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -339,10 +434,12 @@ impl AdminServer {
         let server = self.clone();
         let service = service_fn(move |req: Request<Incoming>| {
             let server = server.clone();
-            async move { Ok::<_, Infallible>(server.handle(req, peer, remote).await) }
+            let cancel = cancel.clone();
+            async move { Ok::<_, Infallible>(server.handle(req, peer, remote, cancel).await) }
         });
         hyper::server::conn::http1::Builder::new()
             .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(ADMIN_HEADER_READ_TIMEOUT)
             .serve_connection(io, service)
             .await
             .context("admin HTTP connection")
@@ -353,6 +450,7 @@ impl AdminServer {
         req: Request<Incoming>,
         peer: SocketAddr,
         remote: bool,
+        cancel: CancellationToken,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
@@ -372,17 +470,24 @@ impl AdminServer {
                 return err(StatusCode::FORBIDDEN, "not_licensed");
             }
             let client_ip = self.client_ip(&req, peer);
-            if !self.allow_bucket(client_ip) {
-                return err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            match self.allow_bucket(client_ip) {
+                BucketOutcome::Allowed => {}
+                BucketOutcome::RateLimited => {
+                    return err(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+                }
+                BucketOutcome::TableFull => {
+                    return err(StatusCode::SERVICE_UNAVAILABLE, "ip_table_full");
+                }
             }
         } else if !self.policy.current().allows(Capability::Admin) {
             return err(StatusCode::FORBIDDEN, "policy_denied");
         }
 
         let (parts, body) = req.into_parts();
-        let body = match Limited::new(body, MAX_ADMIN_BODY_BYTES).collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(e) => {
+        let collect = Limited::new(body, MAX_ADMIN_BODY_BYTES).collect();
+        let body = match timed_read(collect, ADMIN_BODY_READ_TIMEOUT, Some(&cancel)).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) => {
                 return if e
                     .downcast_ref::<http_body_util::LengthLimitError>()
                     .is_some()
@@ -392,6 +497,12 @@ impl AdminServer {
                     // Truncated or aborted stream: a client error, not 413.
                     err(StatusCode::BAD_REQUEST, "bad_request")
                 };
+            }
+            Err(ReadAbort::Timeout(_)) => {
+                return err(StatusCode::REQUEST_TIMEOUT, "request_timeout");
+            }
+            Err(ReadAbort::Cancelled) => {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "shutting_down");
             }
         };
         if remote && let Err(resp) = self.verify_remote(&parts, &body, &path_and_query) {
@@ -486,28 +597,40 @@ impl AdminServer {
             return Err(err(StatusCode::UNAUTHORIZED, "bad_signature"));
         }
         // Replay cache: the same nonce inside twice the window is refused.
-        // `entry` makes the check-and-insert atomic, so two concurrent copies
-        // of one signed request cannot both pass a separate `get`.
-        let now = meshly_core_common::admin::now_secs();
+        // The mutex makes check-and-insert atomic; a full table fails closed
+        // with an audit event and is swept in the background, never by a
+        // full-table scan on the request path.
+        let now = now_secs();
+        match self.record_nonce(&nonce, now) {
+            Ok(()) => Ok(()),
+            Err(NonceError::Replayed) => Err(err(StatusCode::UNAUTHORIZED, "replayed_nonce")),
+            Err(NonceError::CacheFull) => {
+                Err(err(StatusCode::SERVICE_UNAVAILABLE, "replay_cache_full"))
+            }
+        }
+    }
+
+    fn record_nonce(&self, nonce: &str, now: i64) -> Result<(), NonceError> {
+        let _guard = self
+            .replay_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut known) = self.replay.get_mut(nonce) {
+            if (now - *known).abs() <= ADMIN_REPLAY_WINDOW_SECS * 2 {
+                return Err(NonceError::Replayed);
+            }
+            *known = now;
+            return Ok(());
+        }
         if self.replay.len() >= MAX_REPLAY_ENTRIES {
-            let cutoff = now - ADMIN_REPLAY_WINDOW_SECS * 2;
-            self.replay.retain(|_, ts| *ts > cutoff);
-            if self.replay.len() >= MAX_REPLAY_ENTRIES {
-                // Fail closed rather than grow without bound.
-                return Err(err(StatusCode::SERVICE_UNAVAILABLE, "replay_cache_full"));
-            }
+            drop(_guard);
+            self.audit.record_denial(
+                DenialEntry::new("admin_denied", DenyReason::QuotaExceeded)
+                    .detail("replay cache full"),
+            );
+            return Err(NonceError::CacheFull);
         }
-        match self.replay.entry(nonce) {
-            dashmap::mapref::entry::Entry::Occupied(mut known) => {
-                if (now - *known.get()).abs() <= ADMIN_REPLAY_WINDOW_SECS * 2 {
-                    return Err(err(StatusCode::UNAUTHORIZED, "replayed_nonce"));
-                }
-                known.insert(now);
-            }
-            dashmap::mapref::entry::Entry::Vacant(free) => {
-                free.insert(now);
-            }
-        }
+        self.replay.insert(nonce.to_string(), now);
         Ok(())
     }
 
@@ -542,30 +665,40 @@ impl AdminServer {
         peer.ip()
     }
 
-    fn allow_bucket(&self, ip: IpAddr) -> bool {
+    fn allow_bucket(&self, ip: IpAddr) -> BucketOutcome {
         let now = Instant::now();
-        if !self.buckets.contains_key(&ip) && self.buckets.len() >= MAX_ADMIN_IPS {
-            let cutoff = now.checked_sub(Duration::from_secs(BUCKET_IDLE_SECS));
-            if let Some(cutoff) = cutoff {
-                self.buckets.retain(|_, b| b.last >= cutoff);
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = buckets.get_mut(&ip) {
+            let elapsed = now.saturating_duration_since(entry.last).as_secs_f64();
+            entry.tokens = (entry.tokens + elapsed * BUCKET_REFILL_PER_SEC).min(BUCKET_BURST);
+            entry.last = now;
+            if entry.tokens < 1.0 {
+                return BucketOutcome::RateLimited;
             }
-            if self.buckets.len() >= MAX_ADMIN_IPS {
-                // Fail closed: a new source IP is refused until space frees up.
-                return false;
-            }
+            entry.tokens -= 1.0;
+            return BucketOutcome::Allowed;
         }
-        let mut entry = self.buckets.entry(ip).or_insert(Bucket {
-            tokens: BUCKET_BURST,
-            last: now,
-        });
-        let elapsed = now.saturating_duration_since(entry.last).as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * BUCKET_REFILL_PER_SEC).min(BUCKET_BURST);
-        entry.last = now;
-        if entry.tokens < 1.0 {
-            return false;
+        if buckets.len() >= MAX_ADMIN_IPS {
+            // Fail closed without scanning the table; the background sweep
+            // frees idle buckets, and the caller records the audit event.
+            drop(buckets);
+            self.audit.record_denial(
+                DenialEntry::new("admin_denied", DenyReason::QuotaExceeded)
+                    .detail("source IP table full"),
+            );
+            return BucketOutcome::TableFull;
         }
-        entry.tokens -= 1.0;
-        true
+        buckets.insert(
+            ip,
+            Bucket {
+                tokens: BUCKET_BURST - 1.0,
+                last: now,
+            },
+        );
+        BucketOutcome::Allowed
     }
 
     // -------------------------------------------------------------------
@@ -1062,6 +1195,22 @@ pub fn spawn_all(
             }
         }));
     }
+    {
+        let server = server.clone();
+        let cancel = cancel.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut sweep = tokio::time::interval(ADMIN_SWEEP_INTERVAL);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            sweep.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = sweep.tick() => server.sweep_tables(),
+                }
+            }
+        }));
+    }
     tasks
 }
 
@@ -1082,5 +1231,170 @@ mod tests {
         assert_eq!(percent_decode("🚀%41🔥"), "🚀A🔥");
         assert_eq!(percent_decode("%ZZ"), "%ZZ");
         assert_eq!(percent_decode("%"), "%");
+    }
+
+    fn test_admin_server() -> (Arc<AdminServer>, Arc<AuditLog>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::new(
+            &[],
+            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &[],
+        );
+        let policy = PolicyEngine::default_free();
+        let audit = AuditLog::new();
+        let store = Arc::new(PolicyStore::new(dir.path()));
+        let server = AdminServer::new(
+            iroh::SecretKey::generate().public(),
+            state,
+            policy,
+            audit.clone(),
+            store,
+            None,
+            Vec::new(),
+            None,
+        );
+        (server, audit, dir)
+    }
+
+    #[test]
+    fn replay_cache_full_fails_closed_audits_and_waits_for_sweep() {
+        let (server, audit, _dir) = test_admin_server();
+        let now = now_secs();
+        let expired_at = now - ADMIN_REPLAY_WINDOW_SECS * 2 - 10;
+        server.replay.insert("expired".into(), expired_at);
+        for i in 0..(MAX_REPLAY_ENTRIES - 1) {
+            server.replay.insert(format!("nonce-{i}"), now);
+        }
+        assert_eq!(
+            server.record_nonce("brand-new", now),
+            Err(NonceError::CacheFull)
+        );
+        // Fail-closed rejection wrote an audit event and did not scan the map.
+        let events = audit.events_since(0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "admin_denied");
+        assert_eq!(events[0].reason, DenyReason::QuotaExceeded);
+        assert!(server.replay.contains_key("expired"));
+        server.sweep_tables();
+        assert!(!server.replay.contains_key("expired"));
+        assert_eq!(server.record_nonce("brand-new", now), Ok(()));
+        // A repeated nonce inside the window is still refused.
+        assert_eq!(
+            server.record_nonce("brand-new", now),
+            Err(NonceError::Replayed)
+        );
+    }
+
+    #[test]
+    fn admin_ip_table_full_fails_closed_audits_and_waits_for_sweep() {
+        let (server, audit, _dir) = test_admin_server();
+        let now = Instant::now();
+        let expired_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        {
+            let mut buckets = server.buckets.lock().unwrap();
+            buckets.insert(
+                expired_ip,
+                Bucket {
+                    tokens: 1.0,
+                    last: now - Duration::from_secs(BUCKET_IDLE_SECS) - Duration::from_secs(1),
+                },
+            );
+            for i in 2..=(MAX_ADMIN_IPS as u32) {
+                let ip: IpAddr = std::net::Ipv4Addr::from(i).into();
+                buckets.insert(
+                    ip,
+                    Bucket {
+                        tokens: BUCKET_BURST,
+                        last: now,
+                    },
+                );
+            }
+        }
+        let new_ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(server.allow_bucket(new_ip), BucketOutcome::TableFull);
+        let events = audit.events_since(0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "admin_denied");
+        // The hot path did not prune the expired bucket.
+        assert!(server.buckets.lock().unwrap().contains_key(&expired_ip));
+        server.sweep_tables();
+        assert!(!server.buckets.lock().unwrap().contains_key(&expired_ip));
+        assert_eq!(server.allow_bucket(new_ip), BucketOutcome::Allowed);
+    }
+
+    #[test]
+    fn admin_connection_limit_fails_closed_and_audits() {
+        let (server, audit, _dir) = test_admin_server();
+        let mut permits = Vec::new();
+        while let Some(permit) = server.try_acquire_connection() {
+            permits.push(permit);
+        }
+        assert_eq!(permits.len(), MAX_ADMIN_CONNECTIONS);
+        let events = audit.events_since(0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "admin_denied");
+        assert_eq!(events[0].reason, DenyReason::QuotaExceeded);
+        drop(permits);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_admin_headers_are_cut_off() {
+        let (server, _audit, _dir) = test_admin_server();
+        let (server_io, mut client) = tokio::io::duplex(1024);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(server.clone().serve_http(
+            TokioIo::new(server_io),
+            loopback_peer(),
+            false,
+            cancel.clone(),
+        ));
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(b"GET /admin/v1/snapshot HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(ADMIN_HEADER_READ_TIMEOUT + Duration::from_secs(1)).await;
+        let mut buf = [0u8; 64];
+        use tokio::io::AsyncReadExt;
+        let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("header timeout must close the connection");
+        assert!(read.map(|n| n == 0).unwrap_or(true));
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_admin_body_times_out_before_handling() {
+        let (server, _audit, _dir) = test_admin_server();
+        let (server_io, mut client) = tokio::io::duplex(4096);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(server.clone().serve_http(
+            TokioIo::new(server_io),
+            loopback_peer(),
+            false,
+            cancel.clone(),
+        ));
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(
+                b"POST /admin/v1/policy HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nx",
+            )
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(ADMIN_BODY_READ_TIMEOUT + Duration::from_secs(1)).await;
+        let mut buf = vec![0u8; 1024];
+        use tokio::io::AsyncReadExt;
+        let n = tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("body timeout must answer")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.starts_with("HTTP/1.1 408"), "response was {text:?}");
+        assert!(text.contains("request_timeout"), "response was {text:?}");
+        cancel.cancel();
+        let _ = task.await;
     }
 }

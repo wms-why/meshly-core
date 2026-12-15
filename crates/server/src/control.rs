@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 
 use meshly_core_common::auth::verify_entitlement_token;
 use meshly_core_common::identity::canonical_node_id;
+use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_HELLO_ALREADY_RECEIVED,
@@ -35,7 +36,7 @@ use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{
     PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
 };
-use crate::registry::{Group, PublishError, ServerState};
+use crate::registry::{Group, PublishError, RegisterError, ServerState};
 
 /// Server-side configuration knobs.
 #[derive(Debug, Clone)]
@@ -90,7 +91,9 @@ impl ControlHandler {
     async fn run_session(&self, conn: Connection, remote: EndpointId) -> anyhow::Result<()> {
         // 1. Wait for Hello on the first bi-stream.
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let hello_frame = Frame::read_from(&mut recv).await?;
+        let hello_frame = read_frame_bounded(&mut recv, FRAME_READ_TIMEOUT, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("control hello read failed: {e}"))?;
         let hello = match hello_frame {
             Frame::Hello(h) => h,
             other => {
@@ -269,8 +272,13 @@ impl ControlHandler {
                 },
             };
 
-            let frame = match Frame::read_from(&mut r).await {
+            let frame = match read_frame_bounded(&mut r, FRAME_READ_TIMEOUT, Some(&cancel)).await {
                 Ok(f) => f,
+                Err(FrameReadError::Cancelled) => {
+                    info!(remote = %remote.fmt_short(), group = %group.display_name(),
+                        "control session cancelled by admin while reading a frame");
+                    break;
+                }
                 Err(e) => {
                     debug!(remote = %remote.fmt_short(), err = %e,
                         "control read frame failed");
@@ -280,7 +288,7 @@ impl ControlHandler {
 
             match frame {
                 Frame::Register(reg) => {
-                    Self::handle_register(&self.state, group.as_ref(), remote, &reg, &mut s)
+                    self.handle_register(group.as_ref(), remote, &reg, &mut s)
                         .await?;
                 }
                 Frame::Discover(_) => {
@@ -325,13 +333,13 @@ impl ControlHandler {
     }
 
     async fn handle_register(
-        state: &Arc<ServerState>,
+        &self,
         group: &Group,
         remote: EndpointId,
         reg: &Register,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.register_service(
+        match self.state.register_service(
             group,
             &reg.service,
             remote,
@@ -355,6 +363,15 @@ impl ControlHandler {
                 .await?;
             }
             Err(e) => {
+                if matches!(e, RegisterError::Full) {
+                    let node = canonical_node_id(&remote);
+                    self.audit.record_denial(
+                        DenialEntry::new("register_denied", DenyReason::QuotaExceeded)
+                            .node(&node)
+                            .scope(&group.scope_key)
+                            .detail("group service table full"),
+                    );
+                }
                 let _ = Frame::ControlError {
                     code: CONTROL_ERR_REGISTER_FAILED,
                     reason: format!("register failed: {e}"),

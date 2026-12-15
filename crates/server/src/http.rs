@@ -76,13 +76,11 @@
 //!   5 minutes (idle buckets after 10), with hard caps of 100k IPs and 10k
 //!   uuids so a rotating source cannot grow memory without bound.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -106,7 +104,6 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::policy::PolicyEngine;
 use crate::pool::{PooledStream, ProviderConnPool};
-use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -114,10 +111,13 @@ use tracing::{debug, info, warn};
 use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
 use meshly_core_common::discovery::{WELL_KNOWN_CONTROL_PATH, etag_matches};
 use meshly_core_common::handshake::{HandshakeError, relay_open_handshake};
+use meshly_core_common::io::BodyDeadlines;
 use meshly_core_common::net::IpCidr;
+use meshly_core_common::policy::DenyReason;
 use meshly_core_common::tunnel::BiStream;
 use meshly_core_common::uuid::validate_public_uuid;
 
+use crate::audit::{AuditLog, DenialEntry};
 use crate::discovery::DiscoveryPayload;
 use crate::registry::{PublishedEndpoint, ServerState};
 
@@ -151,9 +151,12 @@ const IP_BUCKET_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Sweep cadence for the per-IP and per-uuid maps.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Hard caps. A rotating or spoofed source cannot grow the maps past these;
-/// at the cap, new entries are refused (IP) or left untracked (uuid).
+/// at the cap, new entries are refused fail-closed with an audit event.
 const MAX_TRACKED_IPS: usize = 100_000;
 const MAX_TRACKED_UUIDS: usize = 10_000;
+/// Bounded concurrent TCP connections accepted by the listener. Separate from
+/// the per-request global permit: accept must never spawn unbounded tasks.
+const MAX_ACCEPT_CONNS: usize = 2048;
 
 /// QUIC dial and `AuthRelay` handshake budget, aligned with the client's
 /// `handshake::dial_backend` timeout. A dead provider must fail the visitor
@@ -170,21 +173,50 @@ const GLOBAL_MAX_CONNS: usize = 1024;
 const PER_IP_BURST: f64 = 60.0;
 const PER_IP_REFILL_PER_SEC: f64 = 10.0;
 
-struct Policy {
-    max_conns: u32,
+struct LivePublishPolicy {
+    max_conns: usize,
     idle_timeout: Duration,
-    #[allow(dead_code)] // parsed + validated; bandwidth capping is not in v1
-    bytes_per_sec: u64,
+}
+
+/// Per-UUID in-flight permit. Decrementing on drop means a live policy change
+/// (lowering `max_conns`) is observed by the very next request without
+/// rebuilding a semaphore.
+struct UuidPermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for UuidPermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UuidLimitError {
+    Limit,
+    TableFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpDecision {
+    Allowed,
+    RateLimited,
+    TableFull,
 }
 
 struct Limits {
     global: Arc<Semaphore>,
-    /// Live policy, read per request so a `PolicyEngine::replace`
-    /// immediately changes the per-uuid ceiling. Never frozen at startup.
+    /// Bounded TCP connection slots; held by the accept loop task.
+    accept: Arc<Semaphore>,
+    /// Live policy, read per request so a `PolicyEngine::replace` or
+    /// `set_publish_allowlist` immediately changes the per-uuid ceiling and
+    /// body idle timeout. Never frozen at startup.
     policy: Arc<PolicyEngine>,
-    per_uuid: DashMap<String, Arc<Semaphore>>,
+    per_uuid: DashMap<String, Arc<AtomicUsize>>,
     per_ip: DashMap<IpAddr, Arc<Mutex<TokenBucket>>>,
-    policies: HashMap<String, Policy>,
+    /// Number of entries inserted into `per_uuid`, including an in-progress
+    /// insertion reservation, so the hard cap holds under races.
+    tracked_uuids: AtomicUsize,
     /// Unix seconds of the last "IP table at hard cap" warning, so a flood
     /// of new sources cannot turn into a flood of log lines.
     cap_warn_at: AtomicU64,
@@ -225,20 +257,18 @@ impl Limits {
     /// many connections at once, and rejecting whichever lost the lock race
     /// would 429 an ordinary page load. The bucket itself is the rate limit;
     /// the mutex is only there to serialise its arithmetic.
-    async fn allow_ip(&self, ip: IpAddr) -> bool {
+    async fn allow_ip(&self, ip: IpAddr) -> IpDecision {
         // Copy the Arc out of the map before awaiting: a DashMap guard must
         // not be held across an await point.
         let bucket = match self.per_ip.get(&ip) {
             Some(entry) => entry.value().clone(),
             None => {
                 if self.per_ip.len() >= MAX_TRACKED_IPS {
-                    self.sweep();
-                }
-                if self.per_ip.len() >= MAX_TRACKED_IPS {
-                    // Fail closed for *new* sources rather than growing without
-                    // bound. Established sources keep working.
+                    // Fail closed for *new* sources without scanning the whole
+                    // table on the hot path; the background sweep frees idle
+                    // buckets on its own cadence.
                     self.warn_cap_once_per_minute();
-                    return false;
+                    return IpDecision::TableFull;
                 }
                 self.per_ip
                     .entry(ip)
@@ -248,7 +278,11 @@ impl Limits {
             }
         };
         let mut guard = bucket.lock().await;
-        guard.take()
+        if guard.take() {
+            IpDecision::Allowed
+        } else {
+            IpDecision::RateLimited
+        }
     }
 
     fn warn_cap_once_per_minute(&self) {
@@ -272,36 +306,79 @@ impl Limits {
         }
     }
 
-    fn uuid_semaphore(&self, uuid: &str) -> Arc<Semaphore> {
-        // The row's own `max_conns`, clamped by the *live* policy ceiling.
-        // The `unwrap_or(64)` default is v1's per-endpoint concurrency and is
-        // clamped the same way, so a policy cap covers endpoints without a
-        // `[[publish]]` row too.
-        let base = self.policies.get(uuid).map(|p| p.max_conns).unwrap_or(64);
-        let max = self.policy.effective_publish_max_conns(base) as usize;
+    /// Resolve the live `[[publish]]` row for `uuid` and clamp it to the
+    /// current policy. `publish_allowlist` is updated live by admin bundles.
+    fn live_publish_policy(&self, uuid: &str) -> LivePublishPolicy {
+        let rows = self.policy.publish_allowlist();
+        let row = rows.iter().find(|row| row.uuid.eq_ignore_ascii_case(uuid));
+        let local_requested = row.map(|row| row.max_conns).unwrap_or(64);
+        let max_conns = self
+            .policy
+            .effective_publish_max_conns(local_requested)
+            .max(1) as usize;
+        let idle_timeout = row
+            .map(|row| Duration::from_secs(row.idle_timeout_secs.max(1)))
+            .unwrap_or(DEFAULT_BODY_IDLE_TIMEOUT);
+        LivePublishPolicy {
+            max_conns,
+            idle_timeout,
+        }
+    }
+
+    fn reserve_uuid_slot(&self) -> bool {
+        let mut current = self.tracked_uuids.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_TRACKED_UUIDS {
+                return false;
+            }
+            match self.tracked_uuids.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Acquire one per-uuid in-flight slot, comparing the live counter with
+    /// `max_conns`. At the tracking cap a new uuid fails closed: we never
+    /// return a fresh unshared counter.
+    fn try_acquire_uuid(&self, uuid: &str, max_conns: usize) -> Result<UuidPermit, UuidLimitError> {
         if let Some(entry) = self.per_uuid.get(uuid) {
-            return entry.value().clone();
+            let counter = entry.value().clone();
+            if !increment_below(&counter, max_conns) {
+                return Err(UuidLimitError::Limit);
+            }
+            drop(entry);
+            return Ok(UuidPermit { counter });
         }
-        if self.per_uuid.len() >= MAX_TRACKED_UUIDS {
-            self.sweep();
+        if !self.reserve_uuid_slot() {
+            return Err(UuidLimitError::TableFull);
         }
-        if self.per_uuid.len() >= MAX_TRACKED_UUIDS {
-            // Do not grow past the cap. The returned semaphore still limits
-            // this one request; it just is not shared with later requests for
-            // the same uuid until the table drains.
-            return Arc::new(Semaphore::new(max));
-        }
-        self.per_uuid
+        let fresh = Arc::new(AtomicUsize::new(0));
+        let entry = self
+            .per_uuid
             .entry(uuid.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(max)))
-            .value()
-            .clone()
+            .or_insert_with(|| fresh.clone());
+        let counter = entry.value().clone();
+        let inserted = Arc::ptr_eq(&counter, &fresh);
+        if !inserted {
+            self.tracked_uuids.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !increment_below(&counter, max_conns) {
+            return Err(UuidLimitError::Limit);
+        }
+        drop(entry);
+        Ok(UuidPermit { counter })
     }
 
     /// Drop entries nothing is using.
     ///
     /// `strong_count == 1` means only the map holds it: an in-flight request
-    /// clones the `Arc` (the bucket before locking, the semaphore via its
+    /// clones the `Arc` (the bucket before locking, the counter via its
     /// permit), so a live entry always counts higher. That is both the
     /// idleness test and the safety check — no timer bookkeeping needed.
     fn sweep(&self) {
@@ -317,7 +394,35 @@ impl Limits {
                 Err(_) => true,
             }
         });
-        self.per_uuid.retain(|_, sem| Arc::strong_count(sem) > 1);
+        let mut removed = 0usize;
+        self.per_uuid.retain(|_, counter| {
+            let keep = counter.load(Ordering::Acquire) > 0 || Arc::strong_count(counter) > 1;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        if removed > 0 {
+            self.tracked_uuids.fetch_sub(removed, Ordering::AcqRel);
+        }
+    }
+}
+
+fn increment_below(counter: &AtomicUsize, max_conns: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= max_conns {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
     }
 }
 
@@ -345,6 +450,8 @@ pub struct HttpIngress {
     require_client_cert: bool,
     /// Hard per-request wall-clock cap.
     max_request: Duration,
+    /// Shared audit log for fail-closed capacity rejections, when wired.
+    audit: Option<Arc<AuditLog>>,
     /// The discovery document served on the bare `base_domain`, if enabled.
     ///
     /// Built once at startup (see [`crate::discovery`]): the request path
@@ -407,7 +514,9 @@ pub async fn serve(
 ) -> Result<()> {
     let IngressOptions {
         http: cfg,
-        policies,
+        // Kept for embedder compatibility; the live rows now come from
+        // `PolicyEngine::publish_allowlist()` on every request.
+        policies: _,
         policy,
         node_id,
     } = options;
@@ -445,7 +554,8 @@ pub async fn serve(
     let require_client_cert = cfg.require_client_cert;
 
     let base_domain = cfg.base_domain.to_ascii_lowercase();
-    let limits = Arc::new(build_limits(&policies, policy));
+    let audit = state.audit();
+    let limits = Arc::new(build_limits(policy));
     let trusted_proxies = cfg.trusted_proxies();
     // One document, built once: `[http].discovery = false` means the apex
     // answers 404 like any other non-tunnel host.
@@ -487,6 +597,7 @@ pub async fn serve(
         trusted_proxies,
         require_client_cert,
         max_request: cfg.max_request(),
+        audit,
         discovery,
     });
 
@@ -520,9 +631,25 @@ pub async fn serve(
                 continue;
             }
         };
+        let Some(conn_permit) = ingress.limits.accept.clone().try_acquire_owned().ok() else {
+            warn!(
+                source_ip = %peer.ip(),
+                reason = "connection_limit",
+                "public ingress: connection limit reached; refusing accept"
+            );
+            if let Some(audit) = &ingress.audit {
+                audit.record_denial(
+                    DenialEntry::new("http_denied", DenyReason::QuotaExceeded)
+                        .detail("connection limit reached"),
+                );
+            }
+            drop(stream);
+            continue;
+        };
         let ingress = ingress.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
             if let Err(e) = ingress.serve_conn(stream, peer, tls).await {
                 debug!(source_ip = %peer.ip(), err = %e, "public ingress connection ended");
             }
@@ -533,26 +660,14 @@ pub async fn serve(
     Ok(())
 }
 
-fn build_limits(policies: &[PublishPolicyConfig], policy: Arc<PolicyEngine>) -> Limits {
-    let policies = policies
-        .iter()
-        .map(|p| {
-            (
-                p.uuid.to_ascii_lowercase(),
-                Policy {
-                    max_conns: p.max_conns,
-                    idle_timeout: Duration::from_secs(p.idle_timeout_secs.max(1)),
-                    bytes_per_sec: p.bytes_per_sec,
-                },
-            )
-        })
-        .collect();
+fn build_limits(policy: Arc<PolicyEngine>) -> Limits {
     Limits {
         global: Arc::new(Semaphore::new(GLOBAL_MAX_CONNS)),
+        accept: Arc::new(Semaphore::new(MAX_ACCEPT_CONNS)),
         policy,
         per_uuid: DashMap::new(),
         per_ip: DashMap::new(),
-        policies,
+        tracked_uuids: AtomicUsize::new(0),
         cap_warn_at: AtomicU64::new(0),
     }
 }
@@ -643,9 +758,26 @@ impl HttpIngress {
 
         // Per-IP budget first: it is the cheapest gate and does not depend
         // on the request being well formed.
-        if !self.limits.allow_ip(source_ip).await {
-            warn!(source_ip = %source_ip, "public ingress: per-IP rate limit hit");
-            return fixed_error(StatusCode::TOO_MANY_REQUESTS);
+        match self.limits.allow_ip(source_ip).await {
+            IpDecision::Allowed => {}
+            IpDecision::RateLimited => {
+                warn!(source_ip = %source_ip, "public ingress: per-IP rate limit hit");
+                return fixed_error(StatusCode::TOO_MANY_REQUESTS);
+            }
+            IpDecision::TableFull => {
+                warn!(
+                    source_ip = %source_ip,
+                    reason = "ip_table_full",
+                    "public ingress: per-IP table at hard cap; refusing new source"
+                );
+                if let Some(audit) = &self.audit {
+                    audit.record_denial(
+                        DenialEntry::new("http_denied", DenyReason::QuotaExceeded)
+                            .detail("per-IP table full"),
+                    );
+                }
+                return fixed_error(StatusCode::TOO_MANY_REQUESTS);
+            }
         }
 
         // Global concurrency. `try_acquire` keeps the handler non-blocking:
@@ -686,27 +818,43 @@ impl HttpIngress {
             return fixed_error(StatusCode::PAYLOAD_TOO_LARGE);
         }
 
-        // Per-uuid concurrency. The permit travels with the response body so
-        // it is held for as long as bytes can still be streamed.
-        let uuid_permit = match self.limits.uuid_semaphore(&route.uuid).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
+        // Per-uuid concurrency from the live policy row. The permit travels
+        // with the response body so it is held for as long as bytes can still
+        // be streamed; a full tracking table fails closed (503).
+        let live_policy = self.limits.live_publish_policy(&route.uuid);
+        let uuid_permit = match self
+            .limits
+            .try_acquire_uuid(&route.uuid, live_policy.max_conns)
+        {
+            Ok(permit) => permit,
+            Err(UuidLimitError::Limit) => {
                 warn!(
                     source_ip = %source_ip, uuid_prefix = %uuid_prefix,
                     "public ingress: per-endpoint concurrency limit hit"
                 );
                 return fixed_error(StatusCode::SERVICE_UNAVAILABLE);
             }
+            Err(UuidLimitError::TableFull) => {
+                warn!(
+                    source_ip = %source_ip, uuid_prefix = %uuid_prefix,
+                    reason = "uuid_table_full",
+                    "public ingress: per-UUID table at hard cap; refusing request"
+                );
+                if let Some(audit) = &self.audit {
+                    audit.record_denial(
+                        DenialEntry::new("http_denied", DenyReason::QuotaExceeded)
+                            .uuid(&route.uuid)
+                            .detail("per-UUID table full"),
+                    );
+                }
+                return fixed_error(StatusCode::SERVICE_UNAVAILABLE);
+            }
         };
 
-        // `idle_timeout_secs` is a *body idle* timeout. The total cap comes
-        // from `[http].max_request_secs`; both are enforced by `ForwardBody`.
-        let idle = self
-            .limits
-            .policies
-            .get(&route.uuid)
-            .map(|p| p.idle_timeout)
-            .unwrap_or(DEFAULT_BODY_IDLE_TIMEOUT);
+        // `idle_timeout_secs` is a *body idle* timeout, read from the live
+        // policy above. The total cap comes from `[http].max_request_secs`;
+        // both are enforced by `RequestBody` and `ForwardBody`.
+        let idle = live_policy.idle_timeout;
 
         let audit = Audit {
             source_ip,
@@ -908,10 +1056,10 @@ impl HttpIngress {
             .headers
             .insert(CONNECTION, HeaderValue::from_static("close"));
         parts.version = Version::HTTP_11;
-        let body = RequestBody::new(body, audit.request_bytes.clone());
+        let remaining = self.max_request.saturating_sub(audit.started.elapsed());
+        let body = RequestBody::new(body, audit.request_bytes.clone(), idle, remaining);
         let out_req = Request::from_parts(parts, body);
 
-        let remaining = self.max_request.saturating_sub(audit.started.elapsed());
         let resp = match tokio::time::timeout(remaining, sender.send_request(out_req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -944,9 +1092,7 @@ impl HttpIngress {
             response_bytes: 0,
             expected,
             saw_error: false,
-            idle,
-            idle_sleep: Box::pin(tokio::time::sleep(idle)),
-            total_sleep: Box::pin(tokio::time::sleep(remaining)),
+            deadlines: BodyDeadlines::new(idle, remaining),
             _global: global_permit,
             _uuid: uuid_permit,
         };
@@ -1048,7 +1194,7 @@ struct Route {
 /// streaming ends) and the audit record (completed at end of stream).
 struct RequestGuard {
     global: OwnedSemaphorePermit,
-    uuid: OwnedSemaphorePermit,
+    uuid: UuidPermit,
     audit: Audit,
 }
 
@@ -1100,14 +1246,16 @@ struct RequestBody {
     inner: Incoming,
     remaining: u64,
     counter: Arc<AtomicU64>,
+    deadlines: BodyDeadlines,
 }
 
 impl RequestBody {
-    fn new(inner: Incoming, counter: Arc<AtomicU64>) -> Self {
+    fn new(inner: Incoming, counter: Arc<AtomicU64>, idle: Duration, total: Duration) -> Self {
         Self {
             inner,
             remaining: MAX_REQUEST_BODY_BYTES,
             counter,
+            deadlines: BodyDeadlines::new(idle, total),
         }
     }
 }
@@ -1121,25 +1269,40 @@ impl Body for RequestBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<BodyFrame<Bytes>, BoxError>>> {
         let this = self.get_mut();
+        if this.deadlines.poll_total(cx) {
+            warn!("public ingress: request exceeded the maximum duration");
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request exceeded the maximum duration",
+            )) as BoxError)));
+        }
         let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled
-            && let Some(data) = frame.data_ref()
-        {
-            let n = data.len() as u64;
-            if n > this.remaining {
-                let over = MAX_REQUEST_BODY_BYTES - this.remaining + n;
-                warn!(
-                    limit = MAX_REQUEST_BODY_BYTES,
-                    received = over,
-                    "public ingress: request body over the configured limit"
-                );
-                return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "request body too large",
-                )) as BoxError)));
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            this.deadlines.reset_idle();
+            if let Some(data) = frame.data_ref() {
+                let n = data.len() as u64;
+                if n > this.remaining {
+                    let over = MAX_REQUEST_BODY_BYTES - this.remaining + n;
+                    warn!(
+                        limit = MAX_REQUEST_BODY_BYTES,
+                        received = over,
+                        "public ingress: request body over the configured limit"
+                    );
+                    return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request body too large",
+                    )) as BoxError)));
+                }
+                this.remaining -= n;
+                this.counter.fetch_add(n, Ordering::Relaxed);
             }
-            this.remaining -= n;
-            this.counter.fetch_add(n, Ordering::Relaxed);
+        }
+        if polled.is_pending() && this.deadlines.poll_idle(cx) {
+            warn!("public ingress: request body idle timeout");
+            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request body idle timeout",
+            )) as BoxError)));
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
@@ -1174,15 +1337,11 @@ struct ForwardBody {
     /// completed response from a visitor that disconnected mid-stream.
     expected: Option<u64>,
     saw_error: bool,
-    /// Abort the stream after this long without a frame. Comes from
-    /// `[[publish]].idle_timeout_secs`.
-    idle: Duration,
-    idle_sleep: Pin<Box<Sleep>>,
-    /// Abort the whole request at this deadline. Comes from
-    /// `[http].max_request_secs`.
-    total_sleep: Pin<Box<Sleep>>,
+    /// Response body idle timeout (`[[publish]].idle_timeout_secs`) and
+    /// request total deadline (`[http].max_request_secs`).
+    deadlines: BodyDeadlines,
     _global: OwnedSemaphorePermit,
-    _uuid: OwnedSemaphorePermit,
+    _uuid: UuidPermit,
 }
 
 impl Body for ForwardBody {
@@ -1197,7 +1356,7 @@ impl Body for ForwardBody {
 
         // Total wall-clock cap for the request, measured from the moment the
         // ingress accepted it.
-        if this.total_sleep.as_mut().poll(cx).is_ready() {
+        if this.deadlines.poll_total(cx) {
             return this.fail("request exceeded the maximum duration");
         }
 
@@ -1207,16 +1366,14 @@ impl Body for ForwardBody {
                 this.response_bytes = this.response_bytes.saturating_add(data.len() as u64);
             }
             // Any progress (data or trailers) restarts the idle clock.
-            this.idle_sleep
-                .as_mut()
-                .reset(TokioInstant::now() + this.idle);
+            this.deadlines.reset_idle();
         }
         if matches!(polled, Poll::Ready(Some(Err(_)))) {
             this.saw_error = true;
         }
 
         // Nothing new arrived: has the stream been idle too long?
-        if polled.is_pending() && this.idle_sleep.as_mut().poll(cx).is_ready() {
+        if polled.is_pending() && this.deadlines.poll_idle(cx) {
             return this.fail("response body idle timeout");
         }
 
@@ -1893,12 +2050,21 @@ mod tests {
 
     // -- B3: concurrent requests from one IP are not spuriously rejected --
 
+    fn engine_with_row(uuid: &str, max_conns: u32, idle_timeout_secs: u64) -> Arc<PolicyEngine> {
+        let engine = crate::policy::PolicyEngine::default_free();
+        engine.set_publish_allowlist(vec![PublishPolicyConfig {
+            uuid: uuid.to_string(),
+            provider: None,
+            max_conns,
+            bytes_per_sec: 0,
+            idle_timeout_secs,
+        }]);
+        engine
+    }
+
     #[tokio::test]
     async fn a_burst_from_one_ip_is_admitted_concurrently() {
-        let limits = Arc::new(build_limits(
-            &[],
-            crate::policy::PolicyEngine::default_free(),
-        ));
+        let limits = Arc::new(build_limits(crate::policy::PolicyEngine::default_free()));
         let ip: IpAddr = "203.0.113.7".parse().unwrap();
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..(PER_IP_BURST as usize) {
@@ -1907,7 +2073,7 @@ mod tests {
         }
         let mut granted = 0usize;
         while let Some(result) = tasks.join_next().await {
-            if result.unwrap() {
+            if result.unwrap() == IpDecision::Allowed {
                 granted += 1;
             }
         }
@@ -1915,8 +2081,9 @@ mod tests {
             granted, PER_IP_BURST as usize,
             "every request inside the burst must be admitted, even concurrently"
         );
-        assert!(
-            !limits.allow_ip(ip).await,
+        assert_eq!(
+            limits.allow_ip(ip).await,
+            IpDecision::RateLimited,
             "the burst must still be exhausted afterwards"
         );
     }
@@ -1924,12 +2091,12 @@ mod tests {
     // -- B2: idle entries are swept, active ones survive ------------------
 
     #[tokio::test]
-    async fn sweep_drops_idle_buckets_and_semaphores() {
-        let limits = build_limits(&[], crate::policy::PolicyEngine::default_free());
+    async fn sweep_drops_idle_buckets_and_uuid_counters() {
+        let limits = build_limits(crate::policy::PolicyEngine::default_free());
         let idle_ip: IpAddr = "198.51.100.1".parse().unwrap();
         let active_ip: IpAddr = "198.51.100.2".parse().unwrap();
-        assert!(limits.allow_ip(idle_ip).await);
-        assert!(limits.allow_ip(active_ip).await);
+        assert_eq!(limits.allow_ip(idle_ip).await, IpDecision::Allowed);
+        assert_eq!(limits.allow_ip(active_ip).await, IpDecision::Allowed);
 
         // Age the idle bucket past the TTL.
         {
@@ -1949,15 +2116,167 @@ mod tests {
         limits.sweep();
         assert!(limits.per_ip.contains_key(&active_ip));
 
-        // Semaphores use the same rule: a held permit keeps the entry.
-        let sem = limits.uuid_semaphore("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70");
-        let permit = sem.clone().acquire_owned().await.unwrap();
+        // Counters use the same rule: a held permit keeps the entry.
+        let permit = limits.try_acquire_uuid(UUID, 4).unwrap();
         limits.sweep();
         assert_eq!(limits.per_uuid.len(), 1);
+        assert_eq!(limits.tracked_uuids.load(Ordering::Acquire), 1);
         drop(permit);
-        drop(sem);
         limits.sweep();
         assert!(limits.per_uuid.is_empty());
+        assert_eq!(limits.tracked_uuids.load(Ordering::Acquire), 0);
+    }
+
+    // -- S1-02: a full per-IP table fails closed without a hot-path scan --
+
+    #[tokio::test]
+    async fn full_ip_table_refuses_without_scanning_the_table() {
+        let limits = build_limits(crate::policy::PolicyEngine::default_free());
+        let expired_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let now = Instant::now();
+        let expired = TokenBucket {
+            tokens: 1.0,
+            last: now - IP_BUCKET_IDLE_TTL - Duration::from_secs(1),
+        };
+        limits
+            .per_ip
+            .insert(expired_ip, Arc::new(Mutex::new(expired)));
+        for i in 2..=(MAX_TRACKED_IPS as u32) {
+            let ip: IpAddr = std::net::Ipv4Addr::from(i).into();
+            limits
+                .per_ip
+                .insert(ip, Arc::new(Mutex::new(TokenBucket::new())));
+        }
+        assert_eq!(limits.per_ip.len(), MAX_TRACKED_IPS);
+        let new_ip: IpAddr = "203.0.113.200".parse().unwrap();
+        assert_eq!(limits.allow_ip(new_ip).await, IpDecision::TableFull);
+        // The hot path must not have run the expired sweep.
+        assert!(limits.per_ip.contains_key(&expired_ip));
+        limits.sweep();
+        assert!(!limits.per_ip.contains_key(&expired_ip));
+        assert_eq!(limits.allow_ip(new_ip).await, IpDecision::Allowed);
+    }
+
+    // -- S1-03: live per-UUID policy and fail-closed tracking cap --------
+
+    #[test]
+    fn live_policy_row_is_keyed_by_lowercase_uuid() {
+        let engine = engine_with_row(&UUID.to_ascii_uppercase(), 3, 30);
+        let limits = build_limits(engine);
+        let live = limits.live_publish_policy(UUID);
+        assert_eq!(live.max_conns, 3);
+        assert_eq!(live.idle_timeout, Duration::from_secs(30));
+        // An endpoint without a row uses the default 64, unclamped here.
+        let defaulted = limits.live_publish_policy("9b1c4d2e-5f3a-4b21-8c7d-1e2f3a4b5c6d");
+        assert_eq!(defaulted.max_conns, 64);
+        assert_eq!(defaulted.idle_timeout, DEFAULT_BODY_IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn live_policy_max_conns_cap_clamps_rows_and_the_default() {
+        let mut document = meshly_core_common::policy::Policy::default_free();
+        document.quotas.publish_max_conns = Some(4);
+        let policy = crate::policy::PolicyEngine::from_local(document);
+        policy.set_publish_allowlist(vec![PublishPolicyConfig {
+            uuid: UUID.to_string(),
+            provider: None,
+            max_conns: 32,
+            bytes_per_sec: 0,
+            idle_timeout_secs: 30,
+        }]);
+        let limits = build_limits(policy.clone());
+        // A configured row is clamped by the policy ceiling.
+        assert_eq!(limits.live_publish_policy(UUID).max_conns, 4);
+        // An endpoint without a row uses the 64 default, also clamped.
+        assert_eq!(
+            limits
+                .live_publish_policy("9b1c4d2e-5f3a-4b21-8c7d-1e2f3a4b5c6d")
+                .max_conns,
+            4
+        );
+        // Four permits are admitted; the fifth is refused.
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(limits.try_acquire_uuid(UUID, 4).unwrap());
+        }
+        assert_eq!(
+            limits.try_acquire_uuid(UUID, 4).err(),
+            Some(UuidLimitError::Limit)
+        );
+
+        // A live policy update is observed by the next request.
+        let mut relaxed = meshly_core_common::policy::Policy::default_free();
+        relaxed.quotas.publish_max_conns = Some(12);
+        policy.replace(relaxed);
+        assert_eq!(
+            limits
+                .live_publish_policy("11111111-2222-4333-8444-555555555555")
+                .max_conns,
+            12
+        );
+    }
+
+    #[test]
+    fn tightening_and_relaxing_the_live_allowlist_applies_to_existing_uuid() {
+        let engine = engine_with_row(UUID, 4, 30);
+        let limits = build_limits(engine.clone());
+        let p1 = limits.try_acquire_uuid(UUID, 4).unwrap();
+        let p2 = limits.try_acquire_uuid(UUID, 4).unwrap();
+        assert_eq!(limits.live_publish_policy(UUID).max_conns, 4);
+
+        // Admin bundle tightens max_conns to 1 and idle timeout to 5s.
+        engine.set_publish_allowlist(vec![PublishPolicyConfig {
+            uuid: UUID.to_string(),
+            provider: None,
+            max_conns: 1,
+            bytes_per_sec: 0,
+            idle_timeout_secs: 5,
+        }]);
+        let live = limits.live_publish_policy(UUID);
+        assert_eq!(live.max_conns, 1);
+        assert_eq!(live.idle_timeout, Duration::from_secs(5));
+        // Two are already in flight; the live limit refuses the next one now.
+        assert_eq!(
+            limits.try_acquire_uuid(UUID, live.max_conns).err(),
+            Some(UuidLimitError::Limit)
+        );
+        drop((p1, p2));
+
+        // Relaxing again admits new requests immediately.
+        engine.set_publish_allowlist(vec![PublishPolicyConfig {
+            uuid: UUID.to_string(),
+            provider: None,
+            max_conns: 3,
+            bytes_per_sec: 0,
+            idle_timeout_secs: 7,
+        }]);
+        let live = limits.live_publish_policy(UUID);
+        assert_eq!(live.max_conns, 3);
+        assert_eq!(live.idle_timeout, Duration::from_secs(7));
+        let p3 = limits.try_acquire_uuid(UUID, live.max_conns).unwrap();
+        drop(p3);
+    }
+
+    #[test]
+    fn per_uuid_tracking_cap_fails_closed() {
+        let limits = build_limits(crate::policy::PolicyEngine::default_free());
+        let mut permits = Vec::with_capacity(MAX_TRACKED_UUIDS);
+        for i in 0..MAX_TRACKED_UUIDS {
+            permits.push(
+                limits
+                    .try_acquire_uuid(&format!("uuid-{i}"), 4)
+                    .expect("below the cap"),
+            );
+        }
+        assert_eq!(
+            limits.try_acquire_uuid("one-too-many", 4).err(),
+            Some(UuidLimitError::TableFull),
+            "at the cap a new uuid must fail closed, never get a private counter"
+        );
+        drop(permits);
+        limits.sweep();
+        assert_eq!(limits.per_uuid.len(), 0);
+        assert_eq!(limits.tracked_uuids.load(Ordering::Acquire), 0);
     }
 
     // -- B4: body idle and total deadlines -------------------------------
@@ -1977,7 +2296,7 @@ mod tests {
     }
 
     async fn body_with_deadlines(idle: Duration, total: Duration) -> ForwardBody {
-        let sem = Arc::new(Semaphore::new(2));
+        let sem = Arc::new(Semaphore::new(1));
         ForwardBody {
             inner: BoxBody::new(NeverBody),
             audit: None,
@@ -1985,11 +2304,11 @@ mod tests {
             response_bytes: 0,
             expected: None,
             saw_error: false,
-            idle,
-            idle_sleep: Box::pin(tokio::time::sleep(idle)),
-            total_sleep: Box::pin(tokio::time::sleep(total)),
+            deadlines: BodyDeadlines::new(idle, total),
             _global: sem.clone().acquire_owned().await.unwrap(),
-            _uuid: sem.acquire_owned().await.unwrap(),
+            _uuid: UuidPermit {
+                counter: Arc::new(AtomicUsize::new(1)),
+            },
         }
     }
 
@@ -2018,57 +2337,5 @@ mod tests {
             Poll::Ready(Some(Err(_))) => {}
             other => panic!("expected a total-deadline error, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn policies_are_keyed_by_lowercase_uuid() {
-        let limits = build_limits(
-            &[PublishPolicyConfig {
-                uuid: UUID.to_string(),
-                provider: None,
-                max_conns: 3,
-                bytes_per_sec: 0,
-                idle_timeout_secs: 30,
-            }],
-            crate::policy::PolicyEngine::default_free(),
-        );
-        let p = limits.policies.get(UUID).expect("policy present");
-        assert_eq!(p.max_conns, 3);
-        assert_eq!(p.idle_timeout, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn live_policy_max_conns_cap_clamps_rows_and_the_default() {
-        let mut document = meshly_core_common::policy::Policy::default_free();
-        document.quotas.publish_max_conns = Some(4);
-        let policy = crate::policy::PolicyEngine::from_local(document);
-        let limits = build_limits(
-            &[PublishPolicyConfig {
-                uuid: UUID.to_string(),
-                provider: None,
-                max_conns: 32,
-                bytes_per_sec: 0,
-                idle_timeout_secs: 30,
-            }],
-            policy.clone(),
-        );
-        // A configured row is clamped by the policy ceiling.
-        let capped = limits.uuid_semaphore(UUID);
-        assert_eq!(capped.available_permits(), 4);
-        // An endpoint without a row uses the 64 default, also clamped.
-        let defaulted = limits.uuid_semaphore("9b1c4d2e-5f3a-4b21-8c7d-1e2f3a4b5c6d");
-        assert_eq!(defaulted.available_permits(), 4);
-
-        // A live policy update is observed by the *next* new uuid, because
-        // the ceiling is read per request rather than frozen at startup.
-        let mut relaxed = meshly_core_common::policy::Policy::default_free();
-        relaxed.quotas.publish_max_conns = Some(12);
-        policy.replace(relaxed);
-        let relaxed = limits.uuid_semaphore("11111111-2222-4333-8444-555555555555");
-        assert_eq!(
-            relaxed.available_permits(),
-            12,
-            "the ingress must see the updated policy"
-        );
     }
 }

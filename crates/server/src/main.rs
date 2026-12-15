@@ -193,6 +193,7 @@ async fn real_main() -> Result<ExitCode> {
         "effective policy resolved"
     );
     let audit = audit::AuditLog::new();
+    state.set_audit(audit.clone());
     if groups_policy.allow_adhoc {
         info!(
             max_adhoc_groups = groups_policy.max_adhoc_groups,

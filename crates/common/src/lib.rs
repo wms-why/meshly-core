@@ -16,6 +16,7 @@ pub mod group;
 pub mod handshake;
 pub mod identity;
 pub mod invite;
+pub mod io;
 #[cfg(feature = "license")]
 pub mod license;
 pub mod net;

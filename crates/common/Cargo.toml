@@ -35,6 +35,7 @@ server-config = []
 
 [dependencies]
 iroh.workspace = true
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "macros"] }
 anyhow.workspace = true
 thiserror.workspace = true

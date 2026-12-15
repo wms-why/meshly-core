@@ -27,6 +27,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
+use crate::io::{FRAME_READ_TIMEOUT, FrameReadError, ReadAbort, read_frame_bounded, timed_read};
 use crate::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame,
     compute_proof,
@@ -115,7 +116,7 @@ pub async fn server_handshake(
     // The peer must write the first frame to unblock our `accept_bi()`
     // (Quinn's bi-stream handshake only progresses once the caller of
     // `open_bi()` writes to its SendStream).
-    let first = match Frame::read_from(&mut recv).await {
+    let first = match read_frame_bounded(&mut recv, FRAME_READ_TIMEOUT, None).await {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(service, err = %e, "failed to read first frame");
@@ -174,7 +175,7 @@ pub async fn server_handshake(
     }
 
     // Client proof.
-    let proof = match Frame::read_from(&mut recv).await {
+    let proof = match read_frame_bounded(&mut recv, FRAME_READ_TIMEOUT, None).await {
         Ok(Frame::AuthProof(AuthProof { mac })) => mac,
         Ok(other) => {
             tracing::warn!(service, got = ?other, "expected AuthProof");
@@ -253,6 +254,22 @@ impl HandshakeError {
     }
 }
 
+/// Map a bounded frame read error to an I/O handshake failure.
+fn frame_read_error(step: &'static str, e: FrameReadError) -> HandshakeError {
+    match e {
+        FrameReadError::Frame(e) => HandshakeError::io(step, e),
+        other => HandshakeError::Io(anyhow::Error::new(other).context(step)),
+    }
+}
+
+/// Map a bounded frame read error on the final reply to `ConnectionLost`.
+fn frame_read_error_lost(step: &'static str, e: FrameReadError) -> HandshakeError {
+    match e {
+        FrameReadError::Frame(e) => HandshakeError::lost(step, e),
+        other => HandshakeError::ConnectionLost(anyhow::Error::new(other).context(step)),
+    }
+}
+
 /// Run the consumer half of the data-plane handshake on a bi-stream that is
 /// already open to the provider.
 ///
@@ -275,7 +292,7 @@ pub async fn client_hmac_handshake(
         .await
         .map_err(|e| HandshakeError::io("write AuthHello", e))?;
 
-    let nonce = match Frame::read_from(recv).await {
+    let nonce = match read_frame_bounded(recv, FRAME_READ_TIMEOUT, None).await {
         Ok(Frame::AuthNonce(AuthNonce { nonce })) => nonce,
         Ok(Frame::AuthErr(AuthErr { code, reason })) => {
             return Err(HandshakeError::AuthErr { code, reason });
@@ -285,7 +302,7 @@ pub async fn client_hmac_handshake(
                 "expected AuthNonce, got {other:?}"
             )));
         }
-        Err(e) => return Err(HandshakeError::io("read AuthNonce", e)),
+        Err(e) => return Err(frame_read_error("read AuthNonce", e)),
     };
 
     Frame::AuthProof(AuthProof {
@@ -295,7 +312,7 @@ pub async fn client_hmac_handshake(
     .await
     .map_err(|e| HandshakeError::io("write AuthProof", e))?;
 
-    match Frame::read_from(recv).await {
+    match read_frame_bounded(recv, FRAME_READ_TIMEOUT, None).await {
         Ok(Frame::AuthOk(AuthOk)) => {
             debug!(service, "client: auth ok");
             Ok(())
@@ -306,7 +323,7 @@ pub async fn client_hmac_handshake(
         Ok(other) => Err(HandshakeError::UnexpectedFrame(format!(
             "expected AuthOk, got {other:?}"
         ))),
-        Err(e) => Err(HandshakeError::lost("read AuthOk", e)),
+        Err(e) => Err(frame_read_error_lost("read AuthOk", e)),
     }
 }
 
@@ -331,12 +348,17 @@ pub async fn relay_open_handshake(
         .await
         .map_err(|e| HandshakeError::io("write AuthRelay", e))?;
 
-    let reply = match tokio::time::timeout(timeout, Frame::read_from(recv)).await {
+    let reply = match timed_read(Frame::read_from(recv), timeout, None).await {
         Ok(Ok(frame)) => frame,
         Ok(Err(e)) => return Err(HandshakeError::lost("read AuthOk", e)),
-        Err(_) => {
+        Err(ReadAbort::Timeout(_)) => {
             return Err(HandshakeError::ConnectionLost(anyhow::anyhow!(
                 "provider auth timed out after {timeout:?}"
+            )));
+        }
+        Err(ReadAbort::Cancelled) => {
+            return Err(HandshakeError::ConnectionLost(anyhow::anyhow!(
+                "provider auth was cancelled"
             )));
         }
     };

@@ -1218,3 +1218,27 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
     assert!(state.lookup_public(PUBLIC_UUID).is_none());
     assert!(group.sessions.get(&node).is_none());
 }
+
+#[tokio::test]
+async fn kick_cancels_a_session_blocked_reading_a_partial_frame() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state.clone()).await;
+    let client_id = client_ep.secret_key().public();
+
+    // Start a command stream with only one byte of the 3-byte frame header:
+    // the server enters `read_frame_bounded` and would otherwise block forever.
+    let (mut send, _recv) = conn.open_bi().await.expect("open partial command");
+    send.write_all(&[0u8]).await.expect("write partial header");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(state.kick_node(client_id, None), 1);
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("admin kick must close the connection even while a frame read is blocked");
+    assert_eq!(state.session_count(), 0);
+
+    drop(send);
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}

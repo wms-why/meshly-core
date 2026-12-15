@@ -44,8 +44,10 @@ use meshly_core_common::protocol::{
     PeerServiceInfo,
 };
 use meshly_core_common::uuid::{redact_public_uuid, validate_public_uuid};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{
     PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
 };
@@ -55,6 +57,22 @@ use crate::pool::ProviderConnPool;
 /// effectively unguessable `scope_key`. Logs and `--status` show
 /// `adhoc:<first 10 chars>` instead of the full key.
 const ADHOC_DISPLAY_PREFIX: &str = "adhoc:";
+
+/// Declared capacity of one group's service table. A `Register` for a new
+/// service at the cap is refused (fail closed) instead of growing the map.
+pub const MAX_SERVICES_PER_GROUP: usize = 1024;
+
+/// Declared capacity of active relay streams. The same bound gates the relay
+/// task semaphore and the `relay_rates` table.
+pub const MAX_RELAY_STREAMS: usize = 1024;
+
+/// Per-consumer reply-rate override table capacity.
+pub const MAX_RELAY_RATE_OVERRIDES: usize = 100_000;
+
+/// In-memory mirrors of the durable revocation table share its cap.
+pub const MAX_REVOKED_SCOPES: usize = crate::revocations::MAX_REVOCATION_ENTRIES;
+pub const MAX_REVOKED_NODES: usize = crate::revocations::MAX_REVOCATION_ENTRIES;
+pub const MAX_REVOKED_TOKENS: usize = crate::revocations::MAX_REVOCATION_ENTRIES;
 
 /// Monotonic, process-wide session identifier source. Every admitted control
 /// session gets a fresh id; `drop_session` compares it so a stale session
@@ -76,6 +94,11 @@ pub struct ServerState {
     /// Active relay streams, keyed by `stream_id`. The value is the
     /// `Arc<AtomicU64>` rate handle the writer reads each refill.
     relay_rates: DashMap<u64, Arc<AtomicU64>>,
+    /// Bounded concurrency for relay tasks; one permit per live task.
+    relay_slots: Arc<Semaphore>,
+    /// Shared audit log, attached by the server at startup so registry
+    /// fail-closed capacity rejections land in the same log as policy denials.
+    audit: RwLock<Option<Arc<AuditLog>>>,
     /// Per-consumer reply-rate overrides. Starts from `[[relay.rate_override]]`
     /// and is updated live by the admin `set_relay_rate` command.
     relay_rate_overrides: DashMap<EndpointId, u64>,
@@ -407,6 +430,8 @@ impl ServerState {
             inner: RwLock::new(ServerStateInner { groups: map }),
             next_stream_id: AtomicU64::new(1),
             relay_rates: DashMap::new(),
+            relay_slots: Arc::new(Semaphore::new(MAX_RELAY_STREAMS)),
+            audit: RwLock::new(None),
             relay_rate_overrides: overrides,
             published: DashMap::new(),
             allow_adhoc: policy.allow_adhoc,
@@ -417,6 +442,41 @@ impl ServerState {
             publish_lock: std::sync::Mutex::new(()),
             conn_pool: RwLock::new(None),
         })
+    }
+
+    /// Attach the server-wide audit log for fail-closed table rejections.
+    pub fn set_audit(&self, audit: Arc<AuditLog>) {
+        match self.audit.write() {
+            Ok(mut slot) => *slot = Some(audit),
+            Err(poisoned) => *poisoned.into_inner() = Some(audit),
+        }
+    }
+
+    /// The attached audit log, when the server wired one.
+    pub fn audit(&self) -> Option<Arc<AuditLog>> {
+        match self.audit.read() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn record_capacity_denial(&self, kind: &'static str, detail: &'static str) {
+        if let Some(audit) = self.audit() {
+            audit.record_denial(DenialEntry::new(kind, DenyReason::QuotaExceeded).detail(detail));
+        } else {
+            tracing::warn!(
+                kind,
+                reason = "quota_exceeded",
+                detail,
+                "registry capacity reached"
+            );
+        }
+    }
+
+    /// Try to reserve one relay task slot. `None` means the relay concurrency
+    /// cap is full; the caller fails the stream closed.
+    pub fn try_acquire_relay_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.relay_slots.clone().try_acquire_owned().ok()
     }
 
     /// Attach the shared provider connection pool.
@@ -665,6 +725,22 @@ impl ServerState {
     /// expected to drop them via [`ServerState::drop_session`].
     #[allow(dead_code)] // admin API writes this table
     pub fn revoke_scope(&self, scope_key: &str, reason: &str) {
+        let _ = self.try_revoke_scope(scope_key, reason);
+    }
+
+    /// Revoke a scope, returning `false` when the bounded table is full.
+    pub fn try_revoke_scope(&self, scope_key: &str, reason: &str) -> bool {
+        if !self.revoked_scopes.contains_key(scope_key)
+            && self.revoked_scopes.len() >= MAX_REVOKED_SCOPES
+        {
+            tracing::warn!(
+                scope_key_prefix = %scope_key_prefix(scope_key),
+                reason,
+                "revoked scope table at capacity; refusing new revocation"
+            );
+            self.record_capacity_denial("revocation_denied", "revoked scope table full");
+            return false;
+        }
         self.revoked_scopes.insert(
             scope_key.to_string(),
             RevocationEntry {
@@ -677,6 +753,7 @@ impl ServerState {
             reason,
             "group scope revoked"
         );
+        true
     }
 
     /// Whether `scope_key` was revoked.
@@ -1037,14 +1114,39 @@ impl ServerState {
             applied |= self.update_relay_rate(stream_id, bytes_per_sec);
         }
         if let Some(node_id) = node_id {
-            self.relay_rate_overrides.insert(node_id, bytes_per_sec);
-            applied = true;
+            if self.relay_rate_overrides.contains_key(&node_id)
+                || self.relay_rate_overrides.len() < MAX_RELAY_RATE_OVERRIDES
+            {
+                self.relay_rate_overrides.insert(node_id, bytes_per_sec);
+                applied = true;
+            } else {
+                tracing::warn!(
+                    node = %canonical_node_id(&node_id),
+                    "relay rate override table at capacity; rejecting new override"
+                );
+                self.record_capacity_denial("relay_denied", "relay rate override table full");
+            }
         }
         applied
     }
 
     /// Revoke a node until `expires_at` (or indefinitely).
     pub fn revoke_node(&self, node: EndpointId, reason: &str, expires_at: Option<i64>) {
+        let _ = self.try_revoke_node(node, reason, expires_at);
+    }
+
+    /// Revoke a node, returning `false` when the bounded table is full.
+    pub fn try_revoke_node(&self, node: EndpointId, reason: &str, expires_at: Option<i64>) -> bool {
+        if !self.revoked_nodes.contains_key(&node) && self.revoked_nodes.len() >= MAX_REVOKED_NODES
+        {
+            tracing::warn!(
+                node = %canonical_node_id(&node),
+                reason,
+                "revoked node table at capacity; refusing new revocation"
+            );
+            self.record_capacity_denial("revocation_denied", "revoked node table full");
+            return false;
+        }
         self.revoked_nodes.insert(
             node,
             RevocationRecord {
@@ -1057,10 +1159,27 @@ impl ServerState {
         // cache unconditionally, even if a session is still winding down.
         self.evict_pool(node);
         tracing::warn!(node = %canonical_node_id(&node), reason, "node revoked");
+        true
     }
 
     /// Revoke a legacy token / scope key used as one.
     pub fn revoke_token(&self, token: &str, reason: &str, expires_at: Option<i64>) {
+        let _ = self.try_revoke_token(token, reason, expires_at);
+    }
+
+    /// Revoke a token, returning `false` when the bounded table is full.
+    pub fn try_revoke_token(&self, token: &str, reason: &str, expires_at: Option<i64>) -> bool {
+        if !self.revoked_tokens.contains_key(token)
+            && self.revoked_tokens.len() >= MAX_REVOKED_TOKENS
+        {
+            tracing::warn!(
+                scope_key_prefix = %scope_key_prefix(token),
+                reason,
+                "revoked token table at capacity; refusing new revocation"
+            );
+            self.record_capacity_denial("revocation_denied", "revoked token table full");
+            return false;
+        }
         self.revoked_tokens.insert(
             token.to_string(),
             RevocationRecord {
@@ -1074,6 +1193,7 @@ impl ServerState {
             reason,
             "token revoked"
         );
+        true
     }
 
     /// Whether `token_id` is currently revoked (expired entries are swept).
@@ -1458,6 +1578,48 @@ impl ServerState {
                 self.drop_session(&group, id, session_id);
                 dropped += 1;
             }
+            // Self-heal the service table in the background: a service whose
+            // provider has no live session must not linger after a crash or a
+            // missed drop path.
+            let orphans: Vec<String> = group
+                .services
+                .iter()
+                .filter(|e| !group.sessions.contains_key(&e.value().provider_id))
+                .map(|e| e.key().clone())
+                .collect();
+            for svc in orphans {
+                group.services.remove(&svc);
+                tracing::info!(
+                    service = %svc,
+                    group = %group.display_name(),
+                    "swept orphan service from group table"
+                );
+            }
+        }
+
+        // Expired revocations are swept in the background rather than on the
+        // lookup hot path.
+        let now = unix_now();
+        let before_nodes = self.revoked_nodes.len();
+        self.revoked_nodes.retain(|_, record| record.active(now));
+        let before_tokens = self.revoked_tokens.len();
+        self.revoked_tokens.retain(|_, record| record.active(now));
+        let swept_revocations =
+            (before_nodes - self.revoked_nodes.len()) + (before_tokens - self.revoked_tokens.len());
+
+        // A relay rate handle whose task vanished without unregistering has no
+        // other strong reference; sweep it. Live tasks hold their own clone.
+        let before_rates = self.relay_rates.len();
+        self.relay_rates
+            .retain(|_, handle| Arc::strong_count(handle) > 1);
+        let swept_rates = before_rates - self.relay_rates.len();
+
+        if swept_revocations > 0 || swept_rates > 0 {
+            tracing::info!(
+                expired_revocations = swept_revocations,
+                orphan_relay_rates = swept_rates,
+                "registry sweeper reclaimed expired entries"
+            );
         }
         dropped
     }
@@ -1604,8 +1766,20 @@ impl ServerState {
     }
 
     /// Register a relay task's rate handle under `stream_id`.
-    pub fn register_relay_rate(&self, stream_id: u64, handle: Arc<AtomicU64>) {
+    ///
+    /// Bounded by [`MAX_RELAY_STREAMS`]; returns `false` when the table is full.
+    pub fn register_relay_rate(&self, stream_id: u64, handle: Arc<AtomicU64>) -> bool {
+        if !self.relay_rates.contains_key(&stream_id) && self.relay_rates.len() >= MAX_RELAY_STREAMS
+        {
+            tracing::warn!(
+                stream_id,
+                "relay rate table at capacity; refusing new stream"
+            );
+            self.record_capacity_denial("relay_denied", "relay rate table full");
+            return false;
+        }
         self.relay_rates.insert(stream_id, handle);
+        true
     }
 
     /// Remove a relay's rate handle when the task ends. Idempotent.
@@ -1672,6 +1846,9 @@ impl Group {
     ) -> Result<Option<ServiceRecord>, RegisterError> {
         meshly_core_common::alpn::validate_service_name(service)
             .map_err(|_| RegisterError::BadName)?;
+        if !self.services.contains_key(service) && self.services.len() >= MAX_SERVICES_PER_GROUP {
+            return Err(RegisterError::Full);
+        }
         let prev = self.services.insert(
             service.to_string(),
             ServiceRecord {
@@ -1838,6 +2015,8 @@ pub enum GroupAdminError {
 pub enum RegisterError {
     #[error("invalid service name")]
     BadName,
+    #[error("group service table is full")]
+    Full,
 }
 
 /// Reasons a publish request can be rejected.
@@ -1870,4 +2049,116 @@ pub fn load_identity(
     tracing::info!(node_id = %node_id, identity = %paths.key_file.display(),
         "server identity ready");
     Ok((key, node_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::AuditLog;
+    use meshly_core_common::config::GroupConfig;
+
+    fn state_with_static_group() -> Arc<ServerState> {
+        ServerState::new(
+            &[GroupConfig {
+                name: "home".into(),
+                password: None,
+                group_token: Some("token".into()),
+            }],
+            &GroupsPolicyConfig::default(),
+            &[],
+        )
+    }
+
+    #[test]
+    fn service_table_cap_fails_closed_and_allows_replacement() {
+        let state = state_with_static_group();
+        let group = state.group_by_scope_key("token").unwrap();
+        let provider = SecretKey::generate().public();
+        for i in 0..MAX_SERVICES_PER_GROUP {
+            group
+                .register_service(&format!("svc-{i}"), provider, None, false)
+                .unwrap();
+        }
+        let err = group
+            .register_service("svc-over-cap", provider, None, false)
+            .unwrap_err();
+        assert!(matches!(err, RegisterError::Full), "got {err:?}");
+        assert_eq!(group.services.len(), MAX_SERVICES_PER_GROUP);
+        // Updating an existing name is an in-place replace, not a new entry.
+        assert!(
+            group
+                .register_service("svc-0", provider, None, false)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(group.services.len(), MAX_SERVICES_PER_GROUP);
+    }
+
+    #[test]
+    fn sweeper_reclaims_orphan_services_and_expired_revocations() {
+        let state = state_with_static_group();
+        let group = state.group_by_scope_key("token").unwrap();
+        let provider = SecretKey::generate().public();
+        group
+            .register_service("orphan", provider, None, false)
+            .unwrap();
+        let now = unix_now();
+        assert!(state.try_revoke_node(provider, "expired", Some(now - 1)));
+        assert_eq!(state.revoked_nodes.len(), 1);
+        // Neither lookup nor revocation was consulted: the background sweep
+        // itself must drop the expired row and the session-less service.
+        state.sweep_expired(Duration::from_secs(3600));
+        assert!(state.revoked_nodes_snapshot().is_empty());
+        assert!(group.services.is_empty());
+    }
+
+    #[test]
+    fn relay_rate_table_is_capped_and_sweeps_orphans() {
+        let state = state_with_static_group();
+        let handles: Vec<_> = (0..MAX_RELAY_STREAMS)
+            .map(|_| Arc::new(AtomicU64::new(0)))
+            .collect();
+        for (i, handle) in handles.iter().enumerate() {
+            assert!(state.register_relay_rate(i as u64 + 1, handle.clone()));
+        }
+        assert!(!state.register_relay_rate(u64::MAX, Arc::new(AtomicU64::new(0))));
+        assert_eq!(state.relay_rates.len(), MAX_RELAY_STREAMS);
+        drop(handles);
+        state.sweep_expired(Duration::from_secs(3600));
+        assert!(state.relay_rates.is_empty());
+    }
+
+    #[test]
+    fn revocation_table_cap_fails_closed_and_audits() {
+        let state = state_with_static_group();
+        let audit = AuditLog::new();
+        state.set_audit(audit.clone());
+        for i in 0..MAX_REVOKED_SCOPES {
+            state.revoked_scopes.insert(
+                format!("scope-{i}"),
+                RevocationEntry {
+                    reason: "seed".into(),
+                    revoked_at: Instant::now(),
+                },
+            );
+        }
+        assert!(!state.try_revoke_scope("scope-over-cap", "test"));
+        assert!(!state.is_scope_revoked("scope-over-cap"));
+        let events = audit.events_since(0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "revocation_denied");
+        assert_eq!(events[0].reason, DenyReason::QuotaExceeded);
+    }
+
+    #[test]
+    fn sweep_drops_expired_tokens_in_the_background() {
+        let state = state_with_static_group();
+        let now = unix_now();
+        assert!(state.try_revoke_token("expired-jti", "test", Some(now - 1)));
+        assert!(state.try_revoke_token("live-jti", "test", Some(now + 3600)));
+        assert_eq!(state.revoked_tokens.len(), 2);
+        state.sweep_expired(Duration::from_secs(3600));
+        assert!(state.revoked_tokens.contains_key("live-jti"));
+        assert!(!state.revoked_tokens.contains_key("expired-jti"));
+    }
 }
