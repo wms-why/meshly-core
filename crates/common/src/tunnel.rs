@@ -180,40 +180,57 @@ impl Bucket {
         }
     }
 
-    fn refill(&mut self) {
+    /// Add elapsed tokens, capped at one second's worth — except when the
+    /// caller needs a larger single chunk (because `bps` was lowered after
+    /// the chunk was chosen), where the cap must rise to the request size or
+    /// the wait could never finish.
+    fn refill(&mut self, needed: f64) {
         let bps = self.handle.load(Ordering::Relaxed);
         if bps == 0 {
             return;
         }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        let cap = bps as f64;
-        // Capping at `cap` (1 second's worth) prevents a long pause
-        // from dumping a huge token reservoir into the next burst.
-        self.available = (self.available + elapsed * cap).min(cap);
+        let rate = bps as f64;
+        let cap = rate.max(needed);
+        self.available = (self.available + elapsed * rate).min(cap);
         self.last_refill = now;
     }
 
     /// Block (asynchronously) until `n` tokens are available, then take them.
+    ///
+    /// The rate is re-read on every wake-up, so raising it or setting `0`
+    /// unblocks a waiting stream promptly instead of after the delay computed
+    /// from the old rate. Each sleep is capped at 50 ms for the same reason.
     async fn acquire(&mut self, n: usize) {
-        let bps = self.handle.load(Ordering::Relaxed);
-        if bps == 0 || n == 0 {
-            return; // unlimited, or empty request
-        }
-        let needed = n as f64;
-        loop {
-            self.refill();
-            if self.available >= needed {
-                self.available -= needed;
+        let mut remaining = n;
+        while remaining > 0 {
+            let bps = self.handle.load(Ordering::Relaxed);
+            if bps == 0 {
+                self.last_refill = Instant::now();
                 return;
             }
-            let deficit = needed - self.available;
-            let wait_secs = deficit / bps as f64;
-            // Floor at 1ms so a large single write against a small cap
-            // doesn't spin in a sub-millisecond loop while the bucket
-            // catches up.
-            let wait = Duration::from_secs_f64(wait_secs).max(Duration::from_millis(1));
-            tokio::time::sleep(wait).await;
+            // A request larger than one second's tokens is split, so a low
+            // `bps` (for example 1 KiB/s against the 16 KiB read buffer) can
+            // never make `available` stall below `needed` forever.
+            let chunk = remaining.min(usize::try_from(bps.max(1)).unwrap_or(usize::MAX));
+            let needed = chunk as f64;
+            loop {
+                let bps = self.handle.load(Ordering::Relaxed);
+                if bps == 0 {
+                    self.last_refill = Instant::now();
+                    return;
+                }
+                self.refill(needed);
+                if self.available >= needed {
+                    self.available -= needed;
+                    break;
+                }
+                let deficit = needed - self.available;
+                let wait_secs = (deficit / bps as f64).clamp(0.001, 0.05);
+                tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
+            }
+            remaining -= chunk;
         }
     }
 }
@@ -245,9 +262,23 @@ where
         if n == 0 {
             break;
         }
-        bucket.acquire(n).await;
-        writer.write_all(&buf[..n]).await?;
-        total += n as u64;
+        // Write in at-most-one-second slices so a small `bps` produces steady
+        // progress and never asks the bucket for more tokens than it can
+        // accumulate. Re-read the handle per slice: an operator may change
+        // the rate (or set `0` for unlimited) while this stream is blocked.
+        let mut written = 0;
+        while written < n {
+            let bps = handle.load(Ordering::Relaxed);
+            let chunk = if bps == 0 {
+                n - written
+            } else {
+                (n - written).min(usize::try_from(bps.max(1)).unwrap_or(usize::MAX))
+            };
+            bucket.acquire(chunk).await;
+            writer.write_all(&buf[written..written + chunk]).await?;
+            written += chunk;
+            total += chunk as u64;
+        }
     }
     writer.flush().await?;
     Ok(total)
@@ -269,8 +300,13 @@ where
 /// Both directions run concurrently, so an interactive protocol (SSH,
 /// HTTP/1.1) cannot deadlock and a slow reply never stalls the request. Each
 /// direction shuts its writer down as soon as its reader reaches EOF, which is
-/// what propagates a half-close to the peer; the byte counts and any error are
-/// returned as-is.
+/// what propagates a half-close to the peer.
+///
+/// An **error** in either direction cancels the opposite copy immediately
+/// (dropping its future closes the streams) instead of waiting forever for a
+/// peer that may keep its half open. A clean EOF is not an error: the other
+/// direction keeps running so request/response protocols that half-close the
+/// write side before reading the reply still work.
 pub async fn bridge_split<AR, AW, BR, BW>(
     a: (AR, AW),
     b: (BR, BW),
@@ -299,10 +335,27 @@ where
         Ok::<u64, io::Error>(copied)
     };
 
-    let (a_to_b, b_to_a) = tokio::join!(a_to_b, b_to_a);
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+
+    let mut a_to_b_bytes = None;
+    let mut b_to_a_bytes = None;
+    while a_to_b_bytes.is_none() || b_to_a_bytes.is_none() {
+        tokio::select! {
+            result = &mut a_to_b, if a_to_b_bytes.is_none() => match result {
+                Ok(bytes) => a_to_b_bytes = Some(bytes),
+                Err(e) => return Err(e),
+            },
+            result = &mut b_to_a, if b_to_a_bytes.is_none() => match result {
+                Ok(bytes) => b_to_a_bytes = Some(bytes),
+                Err(e) => return Err(e),
+            },
+        }
+    }
+
     let stats = BridgeStats {
-        a_to_b: a_to_b?,
-        b_to_a: b_to_a?,
+        a_to_b: a_to_b_bytes.unwrap_or(0),
+        b_to_a: b_to_a_bytes.unwrap_or(0),
     };
     trace!(?stats, "bridge_split done");
     Ok(stats)
@@ -311,9 +364,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::io::Cursor;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
 
     #[tokio::test]
     async fn bridges_bytes_in_both_directions() {
@@ -562,5 +616,137 @@ mod tests {
             elapsed > Duration::from_millis(800),
             "100 KiB at 50 KiB/s should take ~1s, took {elapsed:?}"
         );
+    }
+
+    // -- S0-03: low-rate progress, live unthrottle, error cancellation --
+
+    /// The old bucket livelocked when a read (up to 16 KiB) was larger than
+    /// one second of tokens. 1 KiB/s with a 2 KiB payload is the smallest
+    /// case that reproduces it: the read passes 2048 to `acquire`, the cap is
+    /// 1024, and the old loop could never reach 2048 available tokens.
+    #[tokio::test]
+    async fn copy_throttled_low_rate_below_buffer_size_completes() {
+        let payload = vec![0x42u8; 2048];
+        let mut reader = Cursor::new(payload.clone());
+        let mut sink = tokio::io::sink();
+        let handle = new_handle(1024);
+
+        let copied = tokio::time::timeout(
+            Duration::from_secs(5),
+            copy_throttled(&mut reader, &mut sink, &handle),
+        )
+        .await
+        .expect("1 KiB/s must keep making progress, not livelock")
+        .expect("copy");
+
+        assert_eq!(copied as usize, payload.len());
+    }
+
+    /// A waiter must observe a live change to `0` quickly. The read is 64 KiB
+    /// and every write slice is capped at the 1 KiB/s rate, so without the
+    /// reload inside `acquire` this would sleep for roughly a minute.
+    #[tokio::test]
+    async fn copy_throttled_unblocks_promptly_when_rate_becomes_unlimited() {
+        let payload = vec![0x7Fu8; 64 * 1024];
+        let mut reader = Cursor::new(payload.clone());
+        let mut sink = tokio::io::sink();
+        let handle = new_handle(1024);
+        let control = handle.clone();
+
+        let copy =
+            tokio::spawn(async move { copy_throttled(&mut reader, &mut sink, &handle).await });
+
+        // Let the copy read the first slice and enter `acquire`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!copy.is_finished(), "copy should still be throttled");
+
+        let unthrottled_at = Instant::now();
+        control.store(0, Ordering::Relaxed);
+        let copied = tokio::time::timeout(Duration::from_secs(2), copy)
+            .await
+            .expect("setting bps = 0 must unblock the waiter")
+            .expect("copy task")
+            .expect("copy");
+
+        assert_eq!(copied as usize, payload.len());
+        assert!(
+            unthrottled_at.elapsed() < Duration::from_millis(500),
+            "unthrottle took {:?}",
+            unthrottled_at.elapsed()
+        );
+    }
+
+    /// A reader that fails immediately. The opposite direction is parked on an
+    /// open duplex whose peer is still alive, so before the cancellation fix
+    /// `bridge_split` would wait for it forever.
+    struct FailingReader;
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "synthetic read failure",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_split_cancels_the_opposite_direction_on_error() {
+        let (a_write, _a_peer) = duplex(64);
+        let (b_write, _b_peer) = duplex(64);
+        // Keep this writer alive so `b_read` never reaches EOF on its own.
+        let (mut _b_writer, b_read) = duplex(64);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge_split((FailingReader, a_write), (b_read, b_write), None),
+        )
+        .await
+        .expect("an error must cancel the parked peer direction");
+
+        assert!(result.is_err(), "the synthetic read error must be returned");
+    }
+
+    /// A clean EOF in one direction is a half-close, not a failure: the other
+    /// direction must stay alive and deliver a reply written after the request
+    /// side already returned EOF.
+    #[tokio::test]
+    async fn bridge_split_keeps_the_reply_direction_alive_after_request_eof() {
+        // a_read/a_write are the bridge's client-facing halves; b_read/b_write
+        // are the backend-facing halves.
+        let (a_read, mut request_writer) = duplex(64);
+        let (a_write, mut response_reader) = duplex(64);
+        let (b_write, mut request_reader) = duplex(64);
+        let (b_read, mut reply_writer) = duplex(64);
+
+        let bridge =
+            tokio::spawn(
+                async move { bridge_split((a_read, a_write), (b_read, b_write), None).await },
+            );
+
+        request_writer.write_all(b"request").await.unwrap();
+        request_writer.shutdown().await.ok();
+
+        // The request direction has reached EOF once this returns.
+        let mut seen_request = Vec::new();
+        request_reader.read_to_end(&mut seen_request).await.unwrap();
+        assert_eq!(seen_request, b"request");
+
+        // Only now produce the reply: a join that treats the first EOF as
+        // "done" would have dropped this half already.
+        reply_writer.write_all(b"reply").await.unwrap();
+        reply_writer.shutdown().await.ok();
+
+        let mut seen_reply = Vec::new();
+        response_reader.read_to_end(&mut seen_reply).await.unwrap();
+        assert_eq!(seen_reply, b"reply");
+
+        let stats = bridge.await.unwrap().unwrap();
+        assert_eq!(stats.a_to_b, 7);
+        assert_eq!(stats.b_to_a, 5);
     }
 }

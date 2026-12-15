@@ -12,6 +12,7 @@ use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::config::GroupConfig;
+use meshly_core_common::policy::{Capability, Policy, PublishAdmission};
 use meshly_core_common::protocol::{
     Frame, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk, Subscribe, SubscribeOk,
     Unpublish, UnpublishOk,
@@ -41,6 +42,16 @@ fn make_state() -> Arc<ServerState> {
 /// Build a `ControlHandler` with stable heartbeat config so the test
 /// doesn't sit in the writer loop.
 fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
+    make_handler_with_policy(
+        state,
+        meshly_core_server::policy::PolicyEngine::default_free(),
+    )
+}
+
+fn make_handler_with_policy(
+    state: Arc<ServerState>,
+    policy: Arc<meshly_core_server::policy::PolicyEngine>,
+) -> Arc<ControlHandler> {
     Arc::new(ControlHandler {
         state,
         config: ControlConfig {
@@ -49,7 +60,7 @@ fn make_handler(state: Arc<ServerState>) -> Arc<ControlHandler> {
             public_scheme: "https",
             public_base_domain: Some(PUBLIC_DOMAIN.to_string()),
         },
-        policy: meshly_core_server::policy::PolicyEngine::default_free(),
+        policy,
         audit: meshly_core_server::audit::AuditLog::new(),
     })
 }
@@ -95,7 +106,9 @@ async fn server_handles_hello_then_register() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -174,7 +187,9 @@ async fn server_rejects_hello_with_wrong_group_token() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -244,11 +259,16 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
 
     // Provider endpoint: registers the service "web".
     let provider_dir = tempdir().unwrap();
-    let (provider_ep, _pkey) = meshly_core_test_support::test_endpoint(provider_dir.path()).await.unwrap();
+    let (provider_ep, _pkey) = meshly_core_test_support::test_endpoint(provider_dir.path())
+        .await
+        .unwrap();
     let provider_id = provider_ep.secret_key().public();
 
     let provider_conn = provider_ep
-        .connect(server_addr.clone(), &meshly_core_common::alpn::alpn_control())
+        .connect(
+            server_addr.clone(),
+            &meshly_core_common::alpn::alpn_control(),
+        )
         .await
         .expect("provider connects");
     let (mut ps, mut pr) = provider_conn.open_bi().await.expect("provider open bi");
@@ -280,7 +300,9 @@ async fn server_returns_subscribe_ok_with_provider_node_id() {
 
     // Consumer endpoint: subscribes to "web".
     let consumer_dir = tempdir().unwrap();
-    let (consumer_ep, _ckey) = meshly_core_test_support::test_endpoint(consumer_dir.path()).await.unwrap();
+    let (consumer_ep, _ckey) = meshly_core_test_support::test_endpoint(consumer_dir.path())
+        .await
+        .unwrap();
 
     let consumer_conn = consumer_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -353,7 +375,9 @@ async fn server_returns_subscribe_err_when_service_unknown() {
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
 
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
@@ -432,7 +456,9 @@ async fn open_control(
     let server_addr = server_ep.addr();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
     let conn = client_ep
         .connect(server_addr, &meshly_core_common::alpn::alpn_control())
         .await
@@ -595,7 +621,9 @@ async fn publish_rejects_a_service_the_caller_does_not_own() {
 
     // ...and a second client in the same group tries to publish it.
     let dir = tempdir().unwrap();
-    let (other_ep, _key) = meshly_core_test_support::test_endpoint(dir.path()).await.unwrap();
+    let (other_ep, _key) = meshly_core_test_support::test_endpoint(dir.path())
+        .await
+        .unwrap();
     let other_conn = other_ep
         .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
@@ -735,7 +763,9 @@ async fn unpublish_removes_the_public_endpoint_but_keeps_the_service() {
     // Revoking someone else's published service is refused; a service that
     // was never published is an idempotent success.
     let other_dir = tempdir().unwrap();
-    let (other_ep, _k) = meshly_core_test_support::test_endpoint(other_dir.path()).await.unwrap();
+    let (other_ep, _k) = meshly_core_test_support::test_endpoint(other_dir.path())
+        .await
+        .unwrap();
     let other_conn = other_ep
         .connect(_server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
@@ -798,7 +828,9 @@ async fn publish_is_refused_when_the_server_has_no_http_ingress() {
     .unwrap();
 
     let client_dir = tempdir().unwrap();
-    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path()).await.unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
     let conn = client_ep
         .connect(server_ep.addr(), &meshly_core_common::alpn::alpn_control())
         .await
@@ -876,7 +908,9 @@ async fn dropping_a_session_garbage_collects_its_public_endpoint() {
     assert!(matches!(pubresp, Frame::PublishOk(_)), "got {pubresp:?}");
 
     let group = state.group(TEST_GROUP_NAME).unwrap();
-    state.drop_session(&group, client_ep.secret_key().public());
+    let client_id = client_ep.secret_key().public();
+    let session_id = group.sessions.get(&client_id).unwrap().session_id;
+    state.drop_session(&group, client_id, session_id);
 
     assert!(state.lookup_public(PUBLIC_UUID).is_none());
     assert!(state.lookup_service(TEST_GROUP_NAME, "web").is_none());
@@ -987,7 +1021,8 @@ fn sweep_dead_sessions(state: &Arc<ServerState>, timeout: Duration) {
                 .map(|s| *s.key())
                 .collect();
             for id in dead {
-                g.drop_session(id);
+                let session_id = g.sessions.get(&id).map(|s| s.session_id).unwrap_or(0);
+                g.drop_session(id, session_id);
             }
         }
     }
@@ -1001,4 +1036,185 @@ fn _module_link_check(_f: Frame) -> EndpointId {
     // This function exists solely so the compiler will fail loudly if
     // any of the `use` paths above drift out of sync with the source.
     iroh::SecretKey::generate().public()
+}
+
+async fn open_control_with_policy(
+    state: Arc<ServerState>,
+    policy: Arc<meshly_core_server::policy::PolicyEngine>,
+) -> (
+    iroh::Endpoint,
+    iroh::protocol::Router,
+    iroh::Endpoint,
+    iroh::endpoint::Connection,
+) {
+    let dir = tempdir().unwrap();
+    let (server_ep, router) = meshly_core_test_support::test_provider(
+        dir.path(),
+        meshly_core_common::alpn::alpn_control(),
+        make_handler_with_policy(state, policy),
+    )
+    .await
+    .unwrap();
+    let client_dir = tempdir().unwrap();
+    let (client_ep, _key) = meshly_core_test_support::test_endpoint(client_dir.path())
+        .await
+        .unwrap();
+    let conn = client_ep
+        .connect(server_ep.addr(), &meshly_core_common::alpn::alpn_control())
+        .await
+        .expect("connect to control plane");
+    let (mut s, mut r) = conn.open_bi().await.expect("open bi for hello");
+    Frame::Hello(Hello {
+        group_token: TEST_GROUP_TOKEN.into(),
+        client_info: "test/0.1".into(),
+        node_label: None,
+        auth_token: None,
+        capabilities: Vec::new(),
+    })
+    .write_to(&mut s)
+    .await
+    .expect("write hello");
+    assert!(matches!(read_frame(&mut r).await, Frame::HelloOk(_)));
+    s.shutdown().await.ok();
+    (server_ep, router, client_ep, conn)
+}
+
+async fn register_web(conn: &iroh::endpoint::Connection) {
+    let response = command(
+        conn,
+        Frame::Register(Register {
+            service: "web".into(),
+            kind: None,
+            requires_service_secret: false,
+        }),
+    )
+    .await;
+    assert!(matches!(response, Frame::RegisterOk(_)), "{response:?}");
+}
+
+async fn assert_non_ascii_publish_denied(conn: &iroh::endpoint::Connection) {
+    for uuid in ["你好啊", "🚀🔥💥"] {
+        let response = command(
+            conn,
+            Frame::Publish(Publish {
+                service: "web".into(),
+                uuid: uuid.into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(response, Frame::ControlError { .. }),
+            "non-ASCII uuid {uuid:?} must be rejected without panicking, got {response:?}"
+        );
+    }
+    // The session loop must still be alive after every rejection path.
+    let response = command(
+        conn,
+        Frame::Register(Register {
+            service: "ssh".into(),
+            kind: None,
+            requires_service_secret: false,
+        }),
+    )
+    .await;
+    assert!(matches!(response, Frame::RegisterOk(_)), "{response:?}");
+}
+
+#[tokio::test]
+async fn non_ascii_publish_uuid_never_panics_on_invalid_uuid() {
+    let state = make_state();
+    let (_server_ep, router, client_ep, conn) = open_control(state).await;
+    register_web(&conn).await;
+    assert_non_ascii_publish_denied(&conn).await;
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn non_ascii_publish_uuid_never_panics_on_allowlist_denial() {
+    let mut doc = Policy::default_free();
+    doc.publish_admission = PublishAdmission::Allowlist;
+    let policy = meshly_core_server::policy::PolicyEngine::from_local(doc);
+    let (_server_ep, router, client_ep, conn) =
+        open_control_with_policy(make_state(), policy).await;
+    register_web(&conn).await;
+    assert_non_ascii_publish_denied(&conn).await;
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn non_ascii_publish_uuid_never_panics_on_policy_denial() {
+    let mut doc = Policy::default_free();
+    doc.capabilities.remove(Capability::Publish);
+    let policy = meshly_core_server::policy::PolicyEngine::from_local(doc);
+    let (_server_ep, router, client_ep, conn) =
+        open_control_with_policy(make_state(), policy).await;
+    register_web(&conn).await;
+    assert_non_ascii_publish_denied(&conn).await;
+    drop(conn);
+    drop(client_ep);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
+    let state = make_state();
+    let group = state.group(TEST_GROUP_NAME).expect("group");
+    let node = iroh::SecretKey::generate().public();
+    let policy = meshly_core_server::policy::PolicyEngine::default_free();
+    let caps = policy.session_caps();
+
+    state
+        .accept_session(TEST_GROUP_TOKEN, node, "old".into(), caps.clone(), &policy)
+        .expect("old session");
+    let (old_id, old_cancel) = {
+        let session = group.sessions.get(&node).expect("old session stored");
+        (session.session_id, session.cancel.clone())
+    };
+    state
+        .register_service(&group, "web", node, Some("tcp"), false)
+        .expect("register web");
+    state
+        .publish(&group.scope_key, "web", node, PUBLIC_UUID)
+        .expect("publish web");
+
+    // The same EndpointId reconnects before the old control task exits.
+    state
+        .accept_session(TEST_GROUP_TOKEN, node, "new".into(), caps, &policy)
+        .expect("new session");
+    assert!(old_cancel.is_cancelled(), "old token is replaced");
+    let (new_id, new_cancel) = {
+        let session = group.sessions.get(&node).expect("new session stored");
+        (session.session_id, session.cancel.clone())
+    };
+    assert!(new_id > old_id, "session ids must be monotonic");
+
+    // The old control task finally notices its cancellation and drops the
+    // session it remembers. The compare-and-remove must ignore it.
+    state.drop_session(&group, node, old_id);
+    let current = group.sessions.get(&node).expect("new session survives");
+    assert_eq!(current.session_id, new_id);
+    assert!(
+        !new_cancel.is_cancelled(),
+        "new token must not be cancelled"
+    );
+    drop(current);
+    assert_eq!(
+        state.lookup_service(TEST_GROUP_NAME, "web"),
+        Some(node),
+        "new session's service must survive the stale drop"
+    );
+    assert!(
+        state.lookup_public(PUBLIC_UUID).is_some(),
+        "new session's public endpoint must survive the stale drop"
+    );
+
+    // When the *current* session exits, cleanup happens normally.
+    state.drop_session(&group, node, new_id);
+    assert!(state.lookup_service(TEST_GROUP_NAME, "web").is_none());
+    assert!(state.lookup_public(PUBLIC_UUID).is_none());
+    assert!(group.sessions.get(&node).is_none());
 }

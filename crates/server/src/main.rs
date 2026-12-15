@@ -1,8 +1,8 @@
 //! meshly-core-server entry point.
 
 use meshly_core_server::{
-    admin, audit, cli, control, ctl, http, identity, invite, license, policy, pool, registry, relay,
-    self_update, status, store,
+    admin, audit, cli, control, ctl, http, identity, invite, license, policy, pool, registry,
+    relay, self_update, status, store,
 };
 
 use std::path::{Path, PathBuf};
@@ -16,11 +16,11 @@ use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use meshly_core_server::cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
 use meshly_core_common::config::{EXIT_CONFIG_NOT_READY, ServerConfig};
 use meshly_core_common::license::{LicenseState, ServerMode};
 use meshly_core_common::policy::Capability;
+use meshly_core_server::cli::{Cli, Command, CtlAction, GroupAction, LicenseAction, PolicyAction};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -169,19 +169,22 @@ async fn real_main() -> Result<ExitCode> {
         .as_ref()
         .map(|l| Arc::new(store::PolicyStore::new(&l.state_dir)));
     if let Some(store) = &policy_store {
-        match store.load() {
-            Ok(Some(bundle)) => {
-                store::apply_bundle(&state, &policy, &bundle)
-                    .map_err(anyhow::Error::msg)
-                    .context("apply persisted policy bundle")?;
-                info!(
-                    rev = bundle.policy.rev,
-                    path = %store.path().display(),
-                    "managed policy bundle restored from disk"
-                );
-            }
-            Ok(None) => info!(path = %store.path().display(), "no persisted policy bundle"),
-            Err(e) => warn!(err = %e, "could not load persisted policy bundle"),
+        // Fail closed. A missing file is a cold start, but a file that exists
+        // and cannot be parsed is authoritative state we failed to honour:
+        // booting with the default (open) policy would silently discard a
+        // managed bundle and its restrictions.
+        match store::restore_persisted_bundle(store, &state, &policy).with_context(|| {
+            format!(
+                "restore persisted policy bundle from {}; repair or remove the corrupt file before restarting",
+                store.path().display()
+            )
+        })? {
+            Some(rev) => info!(
+                rev,
+                path = %store.path().display(),
+                "managed policy bundle restored from disk"
+            ),
+            None => info!(path = %store.path().display(), "no persisted policy bundle"),
         }
     }
     info!(
@@ -351,8 +354,7 @@ async fn real_main() -> Result<ExitCode> {
         });
     }
 
-    tokio::signal::ctrl_c().await.ok();
-    info!("ctrl-c received; shutting down router");
+    shutdown_signal().await;
     admin_cancel.cancel();
     for task in admin_tasks {
         let _ = task.await;
@@ -364,6 +366,41 @@ async fn real_main() -> Result<ExitCode> {
     conn_pool_sweeper.abort();
     router.shutdown().await.ok();
     Ok(ExitCode::SUCCESS)
+}
+
+/// Wait for either Ctrl-C or, on Unix, `SIGTERM`.
+///
+/// `systemctl stop` / `restart` sends `SIGTERM`, not `SIGINT`; without this
+/// branch the process would be killed after the unit's timeout instead of
+/// cleaning up the admin socket and shutting the QUIC router down gracefully.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(sig) => sig,
+            Err(e) => {
+                warn!(err = %e, "could not install SIGTERM handler; waiting for ctrl-c only");
+                tokio::signal::ctrl_c().await.ok();
+                info!("ctrl-c received; shutting down router");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("ctrl-c received; shutting down router");
+            }
+            _ = terminate.recv() => {
+                info!("SIGTERM received; shutting down router");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.ok();
+        info!("ctrl-c received; shutting down router");
+    }
 }
 
 /// Registry state from the resolved config.
@@ -596,8 +633,8 @@ fn run_status_offline(config_path: &Path, compact: bool) -> Result<ExitCode> {
             return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
         }
         Err(e) => {
-            let err = anyhow::Error::new(e)
-                .context(format!("load config {}", config_path.display()));
+            let err =
+                anyhow::Error::new(e).context(format!("load config {}", config_path.display()));
             return Err(err);
         }
     };

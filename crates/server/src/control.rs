@@ -29,6 +29,7 @@ use meshly_core_common::protocol::{
     CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED,
     DiscoverOk, Frame, HelloOk, Publish, Register, Subscribe, Unpublish,
 };
+use meshly_core_common::uuid::redact_public_uuid;
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{
@@ -170,7 +171,7 @@ impl ControlHandler {
             .iter()
             .any(|c| c == CAPABILITY_MULTI_STREAM);
 
-        let group = match self.state.accept_session_with_auth(
+        let lease = match self.state.accept_session_with_auth(
             &hello.group_token,
             remote,
             node_label.clone(),
@@ -179,7 +180,7 @@ impl ControlHandler {
             supports_multi_stream,
             &self.policy,
         ) {
-            Ok(g) => g,
+            Ok(lease) => lease,
             Err(reject) => {
                 // Any policy denial at Gate 1 is audited, not just quota.
                 if let Some(reason) = reject.deny_reason {
@@ -212,7 +213,9 @@ impl ControlHandler {
             }
         };
 
-        let cancel = group.session_cancel(remote).unwrap_or_default();
+        let group = lease.group;
+        let session_id = lease.session_id;
+        let cancel = lease.cancel;
 
         info!(remote = %remote.fmt_short(), group = %group.display_name(),
             info = %hello.client_info, label = %node_label,
@@ -220,7 +223,6 @@ impl ControlHandler {
 
         // 2. Send HelloOk. The capability list is how a new client learns
         //    that `Discover` is safe to send at all.
-        let session_id: u64 = rand::random();
         Frame::HelloOk(HelloOk {
             session_id,
             capabilities: vec![CAPABILITY_DISCOVER.to_string()],
@@ -316,7 +318,7 @@ impl ControlHandler {
         }
 
         hb_task.abort();
-        self.state.drop_session(&group, remote);
+        self.state.drop_session(&group, remote, session_id);
         info!(remote = %remote.fmt_short(), group = %group.display_name(),
             "control session closed");
         Ok(())
@@ -404,7 +406,7 @@ impl ControlHandler {
             self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
             warn!(
                 service = %pubreq.service,
-                uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                uuid_prefix = %redact_public_uuid(&pubreq.uuid),
                 "publish denied: uuid is not allowlisted"
             );
             let _ = Frame::ControlError {
@@ -460,7 +462,7 @@ impl ControlHandler {
                 };
                 warn!(
                     service = %pubreq.service,
-                    uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                    uuid_prefix = %redact_public_uuid(&pubreq.uuid),
                     %reason, "publish denied by policy"
                 );
                 let _ = Frame::ControlError {
@@ -474,7 +476,7 @@ impl ControlHandler {
                 let url = format!("{}://{}.{}", self.config.public_scheme, entry.uuid, domain);
                 info!(
                     service = %entry.service,
-                    uuid_prefix = %&entry.uuid[..8],
+                    uuid_prefix = %redact_public_uuid(&entry.uuid),
                     provider = %remote.fmt_short(),
                     "public endpoint published"
                 );
@@ -488,7 +490,7 @@ impl ControlHandler {
             }
             Err(e) => {
                 warn!(service = %pubreq.service,
-                    uuid_prefix = %&pubreq.uuid[..8.min(pubreq.uuid.len())],
+                    uuid_prefix = %redact_public_uuid(&pubreq.uuid),
                     err = %e, "publish rejected");
                 Frame::ControlError {
                     code: CONTROL_ERR_PUBLISH_FAILED,

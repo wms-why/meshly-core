@@ -43,7 +43,7 @@ use meshly_core_common::protocol::{
     CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP, PeerInfo,
     PeerServiceInfo,
 };
-use meshly_core_common::uuid::validate_public_uuid;
+use meshly_core_common::uuid::{redact_public_uuid, validate_public_uuid};
 use tokio_util::sync::CancellationToken;
 
 use crate::policy::{
@@ -55,6 +55,16 @@ use crate::pool::ProviderConnPool;
 /// effectively unguessable `scope_key`. Logs and `--status` show
 /// `adhoc:<first 10 chars>` instead of the full key.
 const ADHOC_DISPLAY_PREFIX: &str = "adhoc:";
+
+/// Monotonic, process-wide session identifier source. Every admitted control
+/// session gets a fresh id; `drop_session` compares it so a stale session
+/// closing after a reconnect cannot tear down the replacement session's
+/// services or published endpoints.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Top-level server state.
 #[derive(Debug)]
@@ -278,6 +288,8 @@ impl Group {
 /// One live control session.
 #[derive(Debug, Clone)]
 pub struct Session {
+    /// Unique monotonic id assigned when this session was installed.
+    pub session_id: u64,
     pub last_heartbeat: Instant,
     /// The `Hello.node_label`, or the client's `client_info` when it did not
     /// send one. Never a secret.
@@ -305,16 +317,33 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(node_label: String, caps: CapabilitySet, supports_multi_stream: bool) -> Self {
+    fn new(
+        node_label: String,
+        caps: CapabilitySet,
+        auth: Option<SessionAuth>,
+        supports_multi_stream: bool,
+    ) -> Self {
         Self {
+            session_id: next_session_id(),
             last_heartbeat: Instant::now(),
             node_label,
-            auth: None,
+            auth,
             caps,
             cancel: CancellationToken::new(),
             supports_multi_stream,
         }
     }
+}
+
+/// Result of admitting a control session: the group plus the exact session id
+/// and cancellation token installed for this connection. The control loop must
+/// keep the id so its eventual `drop_session` is a compare-and-remove and can
+/// never tear down a newer reconnect of the same `(group, EndpointId)`.
+#[derive(Debug, Clone)]
+pub struct SessionLease {
+    pub group: Arc<Group>,
+    pub session_id: u64,
+    pub cancel: CancellationToken,
 }
 
 /// One registered service.
@@ -514,6 +543,7 @@ impl ServerState {
         policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
         self.accept_session_with_auth(scope_key, node, node_label, caps, None, false, policy)
+            .map(|lease| lease.group)
     }
 
     /// [`ServerState::accept_session`] with the verified entitlement and the
@@ -528,7 +558,7 @@ impl ServerState {
         auth: Option<SessionAuth>,
         supports_multi_stream: bool,
         policy: &PolicyEngine,
-    ) -> Result<Arc<Group>, SessionReject> {
+    ) -> Result<SessionLease, SessionReject> {
         let mut inner = self.inner.write().map_err(|_| SessionReject {
             code: CONTROL_ERR_UNKNOWN_GROUP,
             reason: "registry lock poisoned".into(),
@@ -565,8 +595,13 @@ impl ServerState {
             if is_new_session {
                 decide_new_session(policy, &inner, scope_key, node, &caps)?;
             }
-            group.touch_session_with_caps_auth(node, node_label, caps, auth, supports_multi_stream);
-            return Ok(group.clone());
+            let (session_id, cancel) =
+                group.install_session(node, node_label, caps, auth, supports_multi_stream);
+            return Ok(SessionLease {
+                group: group.clone(),
+                session_id,
+                cancel,
+            });
         }
 
         // `allow_adhoc = false` keeps the exact pre-groups answer: an unknown
@@ -609,13 +644,18 @@ impl ServerState {
             adhoc_display_name(scope_key),
             GroupKind::Adhoc,
         );
-        group.touch_session_with_caps_auth(node, node_label, caps, auth, supports_multi_stream);
+        let (session_id, cancel) =
+            group.install_session(node, node_label, caps, auth, supports_multi_stream);
         inner.groups.insert(scope_key.to_string(), group.clone());
         tracing::info!(
             group = %group.display_name(),
             "ad-hoc group created on first hello"
         );
-        Ok(group)
+        Ok(SessionLease {
+            group,
+            session_id,
+            cancel,
+        })
     }
 
     /// Revoke a `scope_key`. Subsequent `Hello`s are rejected with
@@ -835,9 +875,10 @@ impl ServerState {
         let mut kicked = 0;
         for group in groups {
             if let Some(session) = group.sessions.get(&node) {
+                let session_id = session.session_id;
                 session.cancel.cancel();
                 drop(session);
-                self.drop_session(&group, node);
+                self.drop_session(&group, node, session_id);
                 kicked += 1;
             }
         }
@@ -882,7 +923,7 @@ impl ServerState {
             record.public_uuid = None;
         }
         tracing::info!(
-            uuid_prefix = %&uuid[..8.min(uuid.len())],
+            uuid_prefix = %redact_public_uuid(uuid),
             scope_key_prefix = %scope_key_prefix(&entry.scope_key),
             "admin unpublished uuid"
         );
@@ -1028,12 +1069,13 @@ impl ServerState {
 
     /// Cancel every live session of a group without removing the group.
     fn kick_group(&self, group: &Arc<Group>) {
-        let nodes: Vec<EndpointId> = group.sessions.iter().map(|e| *e.key()).collect();
-        for node in nodes {
-            if let Some(session) = group.sessions.get(&node) {
-                session.cancel.cancel();
-            }
-            self.drop_session(group, node);
+        let sessions: Vec<(EndpointId, u64)> = group
+            .sessions
+            .iter()
+            .map(|e| (*e.key(), e.value().session_id))
+            .collect();
+        for (node, session_id) in sessions {
+            self.drop_session(group, node, session_id);
         }
     }
 
@@ -1256,13 +1298,16 @@ impl ServerState {
     /// service table and the global uuid reverse map. If the group was
     /// ad-hoc and this was its last session, the group itself is reclaimed
     /// under the same write lock that `accept_session` uses.
-    pub fn drop_session(&self, group: &Arc<Group>, client_id: EndpointId) {
-        for (service, uuid) in group.drop_session(client_id) {
+    pub fn drop_session(&self, group: &Arc<Group>, client_id: EndpointId, session_id: u64) {
+        // Compare-and-remove: if a reconnect installed a newer session for
+        // this `(group, EndpointId)`, leave the new session, its services and
+        // its published endpoints untouched.
+        for (service, uuid) in group.drop_session(client_id, session_id) {
             if let Some(uuid) = uuid {
                 self.published.remove_if(&uuid, |_, cur| {
                     cur.provider_id == client_id && cur.scope_key == group.scope_key
                 });
-                tracing::info!(service = %service, uuid_prefix = %&uuid[..8.min(uuid.len())],
+                tracing::info!(service = %service, uuid_prefix = %redact_public_uuid(&uuid),
                     "garbage-collected public endpoint from dropped session");
             }
         }
@@ -1310,16 +1355,16 @@ impl ServerState {
             .unwrap_or_else(Instant::now);
         let mut dropped = 0usize;
         for group in self.groups_snapshot_arcs() {
-            let dead: Vec<EndpointId> = group
+            let dead: Vec<(EndpointId, u64)> = group
                 .sessions
                 .iter()
                 .filter(|s| s.value().last_heartbeat < cutoff)
-                .map(|s| *s.key())
+                .map(|s| (*s.key(), s.value().session_id))
                 .collect();
-            for id in dead {
+            for (id, session_id) in dead {
                 tracing::warn!(client = %id.fmt_short(), group = %group.display_name(),
                     "session expired (no heartbeat); dropping");
-                self.drop_session(&group, id);
+                self.drop_session(&group, id, session_id);
                 dropped += 1;
             }
         }
@@ -1568,6 +1613,27 @@ impl Group {
         self.touch_session_with_caps_auth(client_id, node_label, caps, None, false);
     }
 
+    /// Install a fresh session for `client_id`, cancelling any previous
+    /// session's token. A reconnect therefore always gets a new monotonic
+    /// `session_id` and a new `CancellationToken`; the old control task can
+    /// only drop its own id later.
+    fn install_session(
+        &self,
+        client_id: EndpointId,
+        node_label: String,
+        caps: CapabilitySet,
+        auth: Option<SessionAuth>,
+        supports_multi_stream: bool,
+    ) -> (u64, CancellationToken) {
+        let session = Session::new(node_label, caps, auth, supports_multi_stream);
+        let session_id = session.session_id;
+        let cancel = session.cancel.clone();
+        if let Some(old) = self.sessions.insert(client_id, session) {
+            old.cancel.cancel();
+        }
+        (session_id, cancel)
+    }
+
     /// Insert/update a session including its verified entitlement and the
     /// provider capabilities it advertised.
     pub fn touch_session_with_caps_auth(
@@ -1578,14 +1644,7 @@ impl Group {
         auth: Option<SessionAuth>,
         supports_multi_stream: bool,
     ) {
-        let mut entry = self.sessions.entry(client_id).or_insert_with(|| {
-            Session::new(node_label.clone(), caps.clone(), supports_multi_stream)
-        });
-        entry.last_heartbeat = Instant::now();
-        entry.node_label = node_label;
-        entry.caps = caps;
-        entry.auth = auth;
-        entry.supports_multi_stream = supports_multi_stream;
+        self.install_session(client_id, node_label, caps, auth, supports_multi_stream);
     }
 
     /// Refresh an existing session's heartbeat timestamp.
@@ -1603,10 +1662,20 @@ impl Group {
     /// Returns every removed `(service, public_uuid)` so
     /// [`ServerState::drop_session`] can clean the uuid reverse map that
     /// lives one level up.
-    pub fn drop_session(&self, client_id: EndpointId) -> Vec<(String, Option<String>)> {
-        if let Some((_, session)) = self.sessions.remove(&client_id) {
-            session.cancel.cancel();
-        }
+    pub fn drop_session(
+        &self,
+        client_id: EndpointId,
+        session_id: u64,
+    ) -> Vec<(String, Option<String>)> {
+        let Some((_, session)) = self
+            .sessions
+            .remove_if(&client_id, |_, s| s.session_id == session_id)
+        else {
+            // A newer session replaced this one before it exited. Do not
+            // cancel it and do not garbage-collect its services/endpoints.
+            return Vec::new();
+        };
+        session.cancel.cancel();
         let to_remove: Vec<(String, Option<String>)> = self
             .services
             .iter()

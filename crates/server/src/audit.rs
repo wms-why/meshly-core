@@ -21,13 +21,11 @@ use serde::Serialize;
 
 use meshly_core_common::group::redact_scope_key;
 use meshly_core_common::policy::DenyReason;
+use meshly_core_common::uuid::redact_public_uuid;
 
 /// Default ring-buffer size. Enough for a busy hour of denials on a small
 /// server, and bounded so a hostile client cannot grow memory.
 pub const DEFAULT_AUDIT_CAPACITY: usize = 1024;
-
-/// How many uuid characters an audit event keeps.
-const UUID_PREFIX_LEN: usize = 8;
 
 /// One audit event.
 ///
@@ -47,7 +45,8 @@ pub struct AuditEvent {
     /// legacy token).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_key_prefix: Option<String>,
-    /// First [`UUID_PREFIX_LEN`] characters of a public uuid.
+    /// First eight characters of a public uuid
+    /// ([`meshly_core_common::uuid::REDACTED_PUBLIC_UUID_CHARS`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid_prefix: Option<String>,
     /// Fixed, non-leaking explanation.
@@ -162,9 +161,7 @@ impl AuditLog {
             reason: entry.reason,
             node_id: entry.node_id.map(|id| id.to_string()),
             scope_key_prefix: entry.scope_key.map(redact_scope_key),
-            uuid_prefix: entry
-                .uuid
-                .map(|uuid| uuid.chars().take(UUID_PREFIX_LEN).collect::<String>()),
+            uuid_prefix: entry.uuid.map(redact_public_uuid),
             detail: entry.detail.map(|d| d.to_string()),
         };
 
@@ -337,7 +334,20 @@ mod tests {
         assert!(!json.contains(uuid), "full uuid leaked: {json}");
         assert!(!json.contains(legacy), "legacy token leaked: {json}");
         assert!(json.contains(&derived.chars().take(10).collect::<String>()));
-        assert_eq!(events[0].uuid_prefix.as_deref(), Some(&uuid[..8]));
+        assert_eq!(
+            events[0].uuid_prefix.as_deref(),
+            Some(redact_public_uuid(uuid).as_str())
+        );
         assert_eq!(events[1].scope_key_prefix.as_deref(), Some("<redacted>"));
+    }
+
+    #[test]
+    fn non_ascii_uuid_redaction_cannot_panic() {
+        let log = AuditLog::new();
+        log.record_denial(
+            DenialEntry::new("publish_denied", DenyReason::PolicyDenied).uuid("🚀🔥💥"),
+        );
+        let events = log.events_since(0);
+        assert_eq!(events[0].uuid_prefix.as_deref(), Some("🚀🔥💥"));
     }
 }

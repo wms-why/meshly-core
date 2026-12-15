@@ -687,7 +687,12 @@ async fn same_named_groups_cannot_interfere_with_publish() {
     state
         .publish(&first, "web", provider_a, uuid2)
         .expect("first group publishes again");
-    state.drop_session(&group_b, provider_b);
+    let session_id_b = group_b
+        .sessions
+        .get(&provider_b)
+        .expect("provider_b session")
+        .session_id;
+    state.drop_session(&group_b, provider_b, session_id_b);
     assert!(
         state.lookup_public(uuid2).is_some(),
         "dropping a same-named sibling must not GC another group's endpoint"

@@ -79,6 +79,32 @@ impl PolicyStore {
     }
 }
 
+/// Restore the last persisted managed bundle at startup.
+///
+/// A missing file is a normal cold start (`Ok(None)`). A file that exists but
+/// cannot be read, parsed or validated is an error: the server must fail
+/// closed instead of silently booting with the default/open policy when its
+/// authoritative managed bundle is corrupt.
+pub fn restore_persisted_bundle(
+    store: &PolicyStore,
+    state: &ServerState,
+    policy: &PolicyEngine,
+) -> Result<Option<u64>> {
+    let Some(bundle) = store.load()? else {
+        return Ok(None);
+    };
+    let rev = bundle.policy.rev;
+    apply_bundle(state, policy, &bundle)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!(
+                "apply persisted policy bundle from {}; repair or remove the file before restarting",
+                store.path().display()
+            )
+        })?;
+    Ok(Some(rev))
+}
+
 /// Validate everything a bundle can change **before** any mutation or disk
 /// write: the policy schema, every allowlist row, every managed group, and
 /// every revocation entry.
@@ -249,6 +275,34 @@ mod tests {
             .filter(|e| e.file_name() != POLICY_FILE)
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn corrupted_policy_file_fails_closed_instead_of_booting_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PolicyStore::new(dir.path());
+        std::fs::write(store.path(), b"{ this is not json").unwrap();
+
+        let state = ServerState::new(
+            &[],
+            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &[],
+        );
+        let policy = PolicyEngine::default_free();
+        let err = restore_persisted_bundle(&store, &state, &policy)
+            .expect_err("a corrupt policy.json must abort startup");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("parse") || text.contains("repair or remove"),
+            "recovery guidance missing: {text}"
+        );
+
+        // A missing file is still the cold-start path.
+        std::fs::remove_file(store.path()).unwrap();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            None
+        );
     }
 
     #[test]

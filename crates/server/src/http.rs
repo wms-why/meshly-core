@@ -674,7 +674,7 @@ impl HttpIngress {
                 return fixed_error(status);
             }
         };
-        let uuid_prefix = route.uuid[..8].to_string();
+        let uuid_prefix = meshly_core_common::uuid::redact_public_uuid(&route.uuid);
 
         if content_length(&req) > MAX_REQUEST_BODY_BYTES {
             warn!(

@@ -18,6 +18,10 @@ use thiserror::Error;
 /// Number of bytes in a UUID (128 bits).
 const UUID_LEN: usize = 36;
 
+/// Number of characters kept when a public uuid is redacted for logs and
+/// audit events.
+pub const REDACTED_PUBLIC_UUID_CHARS: usize = 8;
+
 /// Errors raised by [`validate_public_uuid`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum UuidError {
@@ -93,6 +97,16 @@ pub fn new_public_uuid() -> String {
 /// Convenience predicate, for match guards.
 pub fn is_public_uuid(uuid: &str) -> bool {
     validate_public_uuid(uuid).is_ok()
+}
+
+/// Redact a public uuid for logs and audit events.
+///
+/// The caller may pass an entirely untrusted string (a `Publish.uuid` from a
+/// peer), so this must never slice bytes: `.chars().take(..)` counts scalar
+/// values, not bytes, and therefore cannot panic on a multi-byte UTF-8
+/// character that straddles the byte offset the redaction used to cut at.
+pub fn redact_public_uuid(raw: &str) -> String {
+    raw.chars().take(REDACTED_PUBLIC_UUID_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -175,6 +189,26 @@ mod tests {
             validate_public_uuid("3f2a1c9e-7b4d-4a10-cc2e-6f8b1d3a5c70"),
             Err(UuidError::WrongVersion(_))
         ));
+    }
+
+    #[test]
+    fn redaction_is_utf8_safe_and_never_slices_bytes() {
+        assert_eq!(
+            redact_public_uuid(GOOD),
+            GOOD.chars().take(8).collect::<String>()
+        );
+        // Each of these is longer than 8 *bytes* but cannot be cut at byte 8:
+        // the old `&value[..8]` panicked on every one of them.
+        for raw in ["你好啊", "🚀🔥💥", "ééééé"] {
+            let redacted = redact_public_uuid(raw);
+            assert_eq!(redacted, raw);
+        }
+        assert_eq!(
+            redact_public_uuid("你好啊-3f2a-4a10"),
+            "你好啊-3f2a"
+        );
+        assert_eq!(redact_public_uuid("你好啊-3f2a-4a10").chars().count(), 8);
+        assert_eq!(redact_public_uuid(""), "");
     }
 
     #[test]

@@ -871,18 +871,28 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&input[i + 1..i + 3], 16)
-        {
-            out.push(v);
-            i += 3;
-            continue;
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1]);
+            let lo = hex_nibble(bytes[i + 2]);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
         }
         out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Bind and serve every configured local/remote binding.
@@ -925,4 +935,24 @@ pub fn spawn_all(
         }));
     }
     tasks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_percent_and_non_ascii_without_panicking() {
+        assert_eq!(percent_decode("g1%3Aabc"), "g1:abc");
+        assert_eq!(percent_decode("hello%20world"), "hello world");
+        assert_eq!(percent_decode("reason=%E4%BD%A0%E5%A5%BD"), "reason=你好");
+        // The old implementation sliced `input[i+1..i+3]`, which panics when
+        // the byte after `%` is in the middle of a multi-byte UTF-8 scalar.
+        assert_eq!(percent_decode("你好%"), "你好%");
+        assert_eq!(percent_decode("%你"), "%你");
+        assert_eq!(percent_decode("%🚀"), "%🚀");
+        assert_eq!(percent_decode("🚀%41🔥"), "🚀A🔥");
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+        assert_eq!(percent_decode("%"), "%");
+    }
 }

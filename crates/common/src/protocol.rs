@@ -158,6 +158,8 @@ pub enum FrameError {
     ShortPayload(usize, usize),
     #[error("frame length {0} exceeds maximum {1}")]
     TooLong(usize, usize),
+    #[error("frame payload has {0} trailing bytes")]
+    TrailingBytes(usize),
     #[error("unknown frame tag: {0}")]
     UnknownTag(u8),
     #[error("invalid UTF-8 in frame: {0}")]
@@ -534,99 +536,79 @@ impl Frame {
     }
 
     /// Parse a frame from tag + payload bytes.
+    ///
+    /// Every length field is consumed through [`PayloadCursor`], which uses
+    /// checked arithmetic and bounds before slicing. A truncated payload or a
+    /// payload with extra trailing bytes returns a [`FrameError`] instead of
+    /// panicking or silently ignoring garbage.
     pub fn decode(tag: u8, payload: &[u8]) -> Result<Frame, FrameError> {
-        let cur = payload;
         let frame = match tag {
             DATA_AUTH_HELLO => {
-                if !payload.is_empty() {
-                    return Err(FrameError::ShortPayload(0, payload.len()));
-                }
+                ensure_empty(payload)?;
                 Frame::AuthHello
             }
             DATA_AUTH_RELAY => {
-                if !payload.is_empty() {
-                    return Err(FrameError::ShortPayload(0, payload.len()));
-                }
+                ensure_empty(payload)?;
                 Frame::AuthRelay
             }
             DATA_AUTH_NONCE => {
-                let n: [u8; 32] = payload
-                    .try_into()
-                    .map_err(|_| FrameError::ShortPayload(32, payload.len()))?;
-                Frame::AuthNonce(AuthNonce { nonce: n })
+                let mut cur = PayloadCursor::new(payload);
+                let nonce = cur.read_array::<32>()?;
+                cur.finish()?;
+                Frame::AuthNonce(AuthNonce { nonce })
             }
             DATA_AUTH_PROOF => {
-                let m: [u8; 32] = payload
-                    .try_into()
-                    .map_err(|_| FrameError::ShortPayload(32, payload.len()))?;
-                Frame::AuthProof(AuthProof { mac: m })
+                let mut cur = PayloadCursor::new(payload);
+                let mac = cur.read_array::<32>()?;
+                cur.finish()?;
+                Frame::AuthProof(AuthProof { mac })
             }
-            DATA_AUTH_OK => Frame::AuthOk(AuthOk),
+            DATA_AUTH_OK => {
+                ensure_empty(payload)?;
+                Frame::AuthOk(AuthOk)
+            }
             DATA_AUTH_ERR => {
-                if payload.is_empty() {
-                    return Err(FrameError::ShortPayload(1, 0));
-                }
-                let code = payload[0];
-                let reason = String::from_utf8(payload[1..].to_vec())?;
+                let mut cur = PayloadCursor::new(payload);
+                let code = cur.read_u8()?;
+                let reason = String::from_utf8(cur.read_rest().to_vec())?;
                 Frame::AuthErr(AuthErr { code, reason })
             }
             DATA_OPEN => {
-                if payload.len() < 2 {
-                    return Err(FrameError::ShortPayload(2, payload.len()));
-                }
-                let svc_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-                // Need at least: svc_len + 2 (prov_len) + 2 (cons_len) + 32 (proof).
-                // We don't know prov_len yet so just require enough room for
-                // the minimum scaffolding and re-check after reading lengths.
-                let need_min = 2 + svc_len + 2 + 2 + 32;
-                if payload.len() < need_min {
-                    return Err(FrameError::ShortPayload(need_min, payload.len()));
-                }
-                let svc = String::from_utf8(payload[2..2 + svc_len].to_vec())?;
-                let prov_len =
-                    u16::from_le_bytes([payload[2 + svc_len], payload[2 + svc_len + 1]]) as usize;
-                let prov_start = 2 + svc_len + 2;
-                let prov_end = prov_start + prov_len;
-                let provider = String::from_utf8(payload[prov_start..prov_end].to_vec())?;
-                // consumer_node_id: same length-prefixed-string shape as
-                // target_provider. Layout: [prov_len: u16 LE][consumer bytes][proof: 32 bytes]
-                let cons_len =
-                    u16::from_le_bytes([payload[prov_end], payload[prov_end + 1]]) as usize;
-                let cons_start = prov_end + 2;
-                let cons_end = cons_start + cons_len;
-                let need_with_cons = cons_end + 32;
-                if payload.len() < need_with_cons {
-                    return Err(FrameError::ShortPayload(need_with_cons, payload.len()));
-                }
-                let consumer = String::from_utf8(payload[cons_start..cons_end].to_vec())?;
-                let mut proof = [0u8; 32];
-                proof.copy_from_slice(&payload[cons_end..cons_end + 32]);
+                let mut cur = PayloadCursor::new(payload);
+                // Layout: [svc_len: u16][svc][prov_len: u16][provider]
+                //         [cons_len: u16][consumer][proof: 32].
+                let target_service = cur.read_u16_len_string()?;
+                let target_provider = cur.read_u16_len_string()?;
+                let consumer_node_id = cur.read_u16_len_string()?;
+                let proof = cur.read_array::<32>()?;
+                cur.finish()?;
                 Frame::DataOpen {
-                    target_service: svc,
-                    target_provider: provider,
-                    consumer_node_id: consumer,
+                    target_service,
+                    target_provider,
+                    consumer_node_id,
                     proof,
                 }
             }
-            CONTROL_HELLO => Frame::Hello(read_json(cur)?),
-            CONTROL_HELLO_OK => Frame::HelloOk(read_json(cur)?),
-            CONTROL_REGISTER => Frame::Register(read_json(cur)?),
-            CONTROL_REGISTER_OK => Frame::RegisterOk(read_json(cur)?),
-            CONTROL_SUBSCRIBE => Frame::Subscribe(read_json(cur)?),
-            CONTROL_SUBSCRIBE_OK => Frame::SubscribeOk(read_json(cur)?),
-            CONTROL_HEARTBEAT => Frame::Heartbeat,
-            CONTROL_PUBLISH => Frame::Publish(read_json(cur)?),
-            CONTROL_PUBLISH_OK => Frame::PublishOk(read_json(cur)?),
-            CONTROL_UNPUBLISH => Frame::Unpublish(read_json(cur)?),
-            CONTROL_UNPUBLISH_OK => Frame::UnpublishOk(read_json(cur)?),
-            CONTROL_DISCOVER => Frame::Discover(read_json(cur)?),
-            CONTROL_DISCOVER_OK => Frame::DiscoverOk(read_json(cur)?),
+            CONTROL_HELLO => Frame::Hello(read_json(payload)?),
+            CONTROL_HELLO_OK => Frame::HelloOk(read_json(payload)?),
+            CONTROL_REGISTER => Frame::Register(read_json(payload)?),
+            CONTROL_REGISTER_OK => Frame::RegisterOk(read_json(payload)?),
+            CONTROL_SUBSCRIBE => Frame::Subscribe(read_json(payload)?),
+            CONTROL_SUBSCRIBE_OK => Frame::SubscribeOk(read_json(payload)?),
+            CONTROL_HEARTBEAT => {
+                ensure_empty(payload)?;
+                Frame::Heartbeat
+            }
+            CONTROL_PUBLISH => Frame::Publish(read_json(payload)?),
+            CONTROL_PUBLISH_OK => Frame::PublishOk(read_json(payload)?),
+            CONTROL_UNPUBLISH => Frame::Unpublish(read_json(payload)?),
+            CONTROL_UNPUBLISH_OK => Frame::UnpublishOk(read_json(payload)?),
+            CONTROL_DISCOVER => Frame::Discover(read_json(payload)?),
+            CONTROL_DISCOVER_OK => Frame::DiscoverOk(read_json(payload)?),
             CONTROL_ERROR => {
-                if payload.len() < 2 {
-                    return Err(FrameError::ShortPayload(2, payload.len()));
-                }
-                let code = u16::from_le_bytes([payload[0], payload[1]]);
-                let reason = String::from_utf8(payload[2..].to_vec())?;
+                let mut cur = PayloadCursor::new(payload);
+                let code = cur.read_u16_le()?;
+                let reason = String::from_utf8(cur.read_rest().to_vec())?;
                 Frame::ControlError { code, reason }
             }
             other => return Err(FrameError::UnknownTag(other)),
@@ -738,6 +720,80 @@ fn read_json<'a, T: Deserialize<'a>>(cur: &'a [u8]) -> Result<T, FrameError> {
             format!("json decode: {e}"),
         ))
     })
+}
+
+fn ensure_empty(payload: &[u8]) -> Result<(), FrameError> {
+    if payload.is_empty() {
+        Ok(())
+    } else {
+        Err(FrameError::TrailingBytes(payload.len()))
+    }
+}
+
+/// Bounds-checked read cursor over an untrusted frame payload.
+struct PayloadCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PayloadCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], FrameError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(FrameError::TooLong(len, self.remaining()))?;
+        if end > self.buf.len() {
+            return Err(FrameError::ShortPayload(end, self.buf.len()));
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, FrameError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, FrameError> {
+        let slice = self.read_exact(2)?;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], FrameError> {
+        let slice = self.read_exact(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
+    }
+
+    fn read_u16_len_string(&mut self) -> Result<String, FrameError> {
+        let len = self.read_u16_le()? as usize;
+        let bytes = self.read_exact(len)?;
+        Ok(String::from_utf8(bytes.to_vec())?)
+    }
+
+    fn read_rest(&mut self) -> &'a [u8] {
+        let rest = &self.buf[self.pos..];
+        self.pos = self.buf.len();
+        rest
+    }
+
+    fn finish(self) -> Result<(), FrameError> {
+        let left = self.remaining();
+        if left == 0 {
+            Ok(())
+        } else {
+            Err(FrameError::TrailingBytes(left))
+        }
+    }
 }
 
 /// Convenience: read a single frame from an in-memory buffer (used in tests).
@@ -1246,5 +1302,136 @@ mod tests {
         let buf: Vec<u8> = vec![];
         let err = Frame::read_from(&mut buf.as_slice()).await.unwrap_err();
         assert!(matches!(err, FrameError::ShortHeader));
+    }
+
+    // -- S0-01: safe binary decoding -------------------------------------
+
+    fn data_open_payload(service: &[u8], provider: &[u8], consumer: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in [service, provider, consumer] {
+            out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+        out.extend_from_slice(&[0xAB; 32]);
+        out
+    }
+
+    #[test]
+    fn data_open_round_trips_through_the_checked_cursor() {
+        let payload = data_open_payload(b"ssh", b"provider", b"consumer");
+        match Frame::decode(DATA_OPEN, &payload).expect("valid DATA_OPEN") {
+            Frame::DataOpen {
+                target_service,
+                target_provider,
+                consumer_node_id,
+                proof,
+            } => {
+                assert_eq!(target_service, "ssh");
+                assert_eq!(target_provider, "provider");
+                assert_eq!(consumer_node_id, "consumer");
+                assert_eq!(proof, [0xAB; 32]);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn data_open_rejects_malicious_lengths_without_panicking() {
+        // `svc_len = 0, prov_len = 65535`: the old decoder trusted the second
+        // length and sliced far beyond the four-byte payload.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&0u16.to_le_bytes());
+        crafted.extend_from_slice(&u16::MAX.to_le_bytes());
+        let err = Frame::decode(DATA_OPEN, &crafted).unwrap_err();
+        assert!(
+            matches!(err, FrameError::ShortPayload(_, _)),
+            "expected a short-payload error, got {err:?}"
+        );
+
+        // A length that claims more service bytes than exist is rejected
+        // before any slice is formed.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&u16::MAX.to_le_bytes());
+        crafted.extend_from_slice(b"short");
+        let err = Frame::decode(DATA_OPEN, &crafted).unwrap_err();
+        assert!(matches!(err, FrameError::ShortPayload(_, _)), "{err:?}");
+
+        // Truncate a valid frame at every byte boundary: none may panic and
+        // every prefix before the full payload must be an error.
+        let valid = data_open_payload(b"ssh", b"provider", b"consumer");
+        for end in 0..valid.len() {
+            let err = Frame::decode(DATA_OPEN, &valid[..end]).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FrameError::ShortPayload(_, _)
+                        | FrameError::Utf8(_)
+                        | FrameError::TrailingBytes(_)
+                        | FrameError::TooLong(_, _)
+                ),
+                "prefix {end} gave {err:?}"
+            );
+        }
+
+        // Trailing garbage after a complete frame is rejected, not ignored.
+        let mut with_trailing = valid.clone();
+        with_trailing.push(0);
+        let err = Frame::decode(DATA_OPEN, &with_trailing).unwrap_err();
+        assert!(matches!(err, FrameError::TrailingBytes(1)), "{err:?}");
+    }
+
+    #[test]
+    fn fixed_payload_tags_reject_trailing_and_truncated_bytes() {
+        for tag in [
+            DATA_AUTH_HELLO,
+            DATA_AUTH_OK,
+            DATA_AUTH_RELAY,
+            CONTROL_HEARTBEAT,
+        ] {
+            assert!(Frame::decode(tag, &[]).is_ok(), "tag {tag:#x}");
+            let err = Frame::decode(tag, &[1]).unwrap_err();
+            assert!(matches!(err, FrameError::TrailingBytes(1)), "{err:?}");
+        }
+        for tag in [DATA_AUTH_NONCE, DATA_AUTH_PROOF] {
+            let err = Frame::decode(tag, &[0u8; 31]).unwrap_err();
+            assert!(matches!(err, FrameError::ShortPayload(_, _)), "{err:?}");
+            let err = Frame::decode(tag, &[0u8; 33]).unwrap_err();
+            assert!(matches!(err, FrameError::TrailingBytes(1)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn decode_never_panics_for_any_tag_or_boundary_length() {
+        let tags: Vec<u8> = (0..=255u8).collect();
+        let lengths = [0usize, 1, 2, 3, 4, 5, 31, 32, 33, 63, 64, 255];
+        for &tag in &tags {
+            for &len in &lengths {
+                let mut payload = vec![0u8; len];
+                // Deterministic LCG pattern; exercise non-UTF-8 and length
+                // fields that are hostile but in-bounds.
+                let mut state = (tag as u64) << 32 | len as u64;
+                for b in payload.iter_mut() {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *b = (state >> 33) as u8;
+                }
+                let _ = Frame::decode(tag, &payload);
+            }
+        }
+
+        // A wider randomized sweep across the known DATA_OPEN layout, with
+        // random u16 lengths and random payload bytes.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..2000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (state as usize) % 96;
+            let mut payload = vec![0u8; len];
+            for b in payload.iter_mut() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (state >> 33) as u8;
+            }
+            let _ = Frame::decode(DATA_OPEN, &payload);
+            let _ = Frame::decode(CONTROL_ERROR, &payload);
+            let _ = Frame::decode(DATA_AUTH_ERR, &payload);
+        }
     }
 }

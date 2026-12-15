@@ -32,6 +32,7 @@ use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, Discover, DiscoverOk, Frame, Hello, HelloOk,
     PeerInfo, Register, RegisterOk, Subscribe, SubscribeOk,
 };
+use meshly_core_common::uuid::redact_public_uuid;
 
 use crate::status::{self, AuthStatus, ControlState, RuntimeStatus};
 use crate::{ClientEvent, ClientPhase, emit};
@@ -752,7 +753,7 @@ async fn apply_publish_outcomes(ctx: &ControlContext, outcomes: &[PublishOutcome
                 warn!(
                     group = %ctx.group_name,
                     service = %outcome.service,
-                    uuid_prefix = %&outcome.uuid[..8.min(outcome.uuid.len())],
+                    uuid_prefix = %redact_public_uuid(&outcome.uuid),
                     err = %err,
                     "public endpoint unavailable; group access continues"
                 );

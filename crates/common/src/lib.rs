@@ -98,4 +98,7 @@ pub use update::{
     MINISIGN_PUBLIC_KEY, Os, UpdateOptions, UpdatePlan, asset_name, check, current_asset,
     current_exe_path, download_and_install, expected_sha256, parse_checksums,
 };
-pub use uuid::{UuidError, is_public_uuid, new_public_uuid, validate_public_uuid};
+pub use uuid::{
+    REDACTED_PUBLIC_UUID_CHARS, UuidError, is_public_uuid, new_public_uuid, redact_public_uuid,
+    validate_public_uuid,
+};
