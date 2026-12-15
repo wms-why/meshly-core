@@ -1,0 +1,73 @@
+{
+  "reserved": ["control", "data", "status", "reload", "admin", "metrics", "ping"],
+  "valid": [
+    "web",
+    "relay",
+    "my-service",
+    "a",
+    "a1-b2-c3",
+    "abcdefghijklmnopqrstuvwxyz123456"
+  ],
+  "invalid": [
+    {
+      "value": "UPPERCASE",
+      "reason": "uppercase"
+    },
+    {
+      "value": "Mixed-Case",
+      "reason": "uppercase"
+    },
+    {
+      "value": "-leading-dash",
+      "reason": "leading-dash"
+    },
+    {
+      "value": "trailing-dash-",
+      "reason": "trailing-dash"
+    },
+    {
+      "value": "double--dash",
+      "reason": "double-dash"
+    },
+    {
+      "value": "abcdefghijklmnopqrstuvwxyz1234567",
+      "reason": "too-long"
+    },
+    {
+      "value": "",
+      "reason": "empty"
+    },
+    {
+      "value": "has_underscore",
+      "reason": "invalid-character"
+    },
+    {
+      "value": "control",
+      "reason": "reserved"
+    },
+    {
+      "value": "data",
+      "reason": "reserved"
+    },
+    {
+      "value": "status",
+      "reason": "reserved"
+    },
+    {
+      "value": "reload",
+      "reason": "reserved"
+    },
+    {
+      "value": "admin",
+      "reason": "reserved"
+    },
+    {
+      "value": "metrics",
+      "reason": "reserved"
+    },
+    {
+      "value": "ping",
+      "reason": "reserved"
+    }
+  ]
+}

@@ -800,6 +800,29 @@ impl HttpIngress {
             .state
             .lookup_public(&uuid)
             .ok_or(StatusCode::NOT_FOUND)?;
+        // Scope or provider-node revocation applies to already-published
+        // endpoints too, not only to new sessions/relays.
+        if self.state.is_scope_revoked(&endpoint.scope_key)
+            || self.state.is_token_revoked(&endpoint.scope_key)
+            || self.state.is_node_revoked(endpoint.provider_id)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        // A provider session carrying a verified entitlement must still hold
+        // a live token: revocation or expiry applies to already-published
+        // endpoints immediately, not only to new publishes/relays.
+        if let Some(auth) = self
+            .state
+            .session_auth(&endpoint.scope_key, endpoint.provider_id)
+        {
+            let policy = &self.limits.policy;
+            let skew = policy.auth_config().clock_skew_secs;
+            if self.state.is_token_revoked(&auth.jti)
+                || policy.now_secs() > auth.expires_at.saturating_add(skew)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
         Ok(Route {
             uuid,
             host: host.to_string(),
@@ -1465,6 +1488,7 @@ fn rewrite_upstream_headers(
 fn fixed_error(status: StatusCode) -> Response<RespBody> {
     let text = match status {
         StatusCode::BAD_REQUEST => "bad request\n",
+        StatusCode::FORBIDDEN => "forbidden\n",
         StatusCode::NOT_FOUND => "not found\n",
         StatusCode::METHOD_NOT_ALLOWED => "method not allowed\n",
         StatusCode::NOT_IMPLEMENTED => "not implemented\n",
@@ -1516,11 +1540,7 @@ fn discovery_response(payload: &DiscoveryPayload, head_only: bool) -> Response<R
     set_header(headers, "content-type", "application/json; charset=utf-8");
     set_header(headers, "cache-control", DISCOVERY_CACHE_CONTROL);
     set_header(headers, "etag", payload.etag());
-    set_header(
-        headers,
-        "content-length",
-        &payload.body().len().to_string(),
-    );
+    set_header(headers, "content-length", &payload.body().len().to_string());
     resp
 }
 

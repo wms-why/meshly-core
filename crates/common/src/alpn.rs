@@ -55,7 +55,10 @@ pub enum AlpnError {
 }
 
 /// Names reserved for future administrative ALPNs (control plane, status, reload).
-const RESERVED: &[&str] = &[
+///
+/// Mirrored byte-for-byte by `tests/contracts/service-names.json`; core,
+/// desktop and web all compare against that shared fixture.
+pub const RESERVED_SERVICE_NAMES: &[&str] = &[
     "control", "data", "status", "reload", "admin", "metrics", "ping",
 ];
 
@@ -71,10 +74,13 @@ pub fn validate_service_name(name: &str) -> Result<(), AlpnError> {
     if name.contains("--") {
         return Err(AlpnError::DoubleDash);
     }
-    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
         return Err(AlpnError::InvalidChars(name.to_string()));
     }
-    if RESERVED.contains(&name) {
+    if RESERVED_SERVICE_NAMES.contains(&name) {
         return Err(AlpnError::Reserved(name.to_string()));
     }
     Ok(())
@@ -87,7 +93,10 @@ mod tests {
     #[test]
     fn alpn_for_valid_service() {
         assert_eq!(alpn_for_service("ssh").unwrap(), b"meshly-core/ssh");
-        assert_eq!(alpn_for_service("my-web-1").unwrap(), b"meshly-core/my-web-1");
+        assert_eq!(
+            alpn_for_service("my-web-1").unwrap(),
+            b"meshly-core/my-web-1"
+        );
     }
 
     #[test]
@@ -100,9 +109,18 @@ mod tests {
             validate_service_name(&"a".repeat(33)),
             Err(AlpnError::BadLength(33))
         ));
-        assert!(matches!(validate_service_name("-ssh"), Err(AlpnError::BadEdge)));
-        assert!(matches!(validate_service_name("ssh-"), Err(AlpnError::BadEdge)));
-        assert!(matches!(validate_service_name("ss--h"), Err(AlpnError::DoubleDash)));
+        assert!(matches!(
+            validate_service_name("-ssh"),
+            Err(AlpnError::BadEdge)
+        ));
+        assert!(matches!(
+            validate_service_name("ssh-"),
+            Err(AlpnError::BadEdge)
+        ));
+        assert!(matches!(
+            validate_service_name("ss--h"),
+            Err(AlpnError::DoubleDash)
+        ));
         assert!(matches!(
             validate_service_name("SSH"),
             Err(AlpnError::InvalidChars(_))
@@ -111,7 +129,10 @@ mod tests {
             validate_service_name("ssh_22"),
             Err(AlpnError::InvalidChars(_))
         ));
-        assert!(matches!(validate_service_name("control"), Err(AlpnError::Reserved(_))));
+        assert!(matches!(
+            validate_service_name("control"),
+            Err(AlpnError::Reserved(_))
+        ));
     }
 
     #[test]
@@ -143,8 +164,14 @@ mod tests {
 
     #[test]
     fn rejects_leading_and_trailing_hyphen() {
-        assert!(matches!(validate_service_name("-x"), Err(AlpnError::BadEdge)));
-        assert!(matches!(validate_service_name("x-"), Err(AlpnError::BadEdge)));
+        assert!(matches!(
+            validate_service_name("-x"),
+            Err(AlpnError::BadEdge)
+        ));
+        assert!(matches!(
+            validate_service_name("x-"),
+            Err(AlpnError::BadEdge)
+        ));
         assert!(matches!(
             validate_service_name("-"),
             Err(AlpnError::BadEdge)
@@ -159,16 +186,20 @@ mod tests {
         ));
         // Leading `--` should be caught by BadEdge first (leading hyphen),
         // not DoubleDash, since we check edges before `--`.
-        assert!(matches!(validate_service_name("--ssh"), Err(AlpnError::BadEdge)));
+        assert!(matches!(
+            validate_service_name("--ssh"),
+            Err(AlpnError::BadEdge)
+        ));
         // Trailing `--` likewise is caught by BadEdge (trailing hyphen).
-        assert!(matches!(validate_service_name("ssh--"), Err(AlpnError::BadEdge)));
+        assert!(matches!(
+            validate_service_name("ssh--"),
+            Err(AlpnError::BadEdge)
+        ));
     }
 
     #[test]
     fn rejects_all_reserved_names() {
-        for name in [
-            "control", "data", "status", "reload", "admin", "metrics", "ping",
-        ] {
+        for name in RESERVED_SERVICE_NAMES {
             assert!(
                 matches!(validate_service_name(name), Err(AlpnError::Reserved(_))),
                 "{name:?} should be reserved"

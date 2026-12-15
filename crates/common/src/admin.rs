@@ -216,6 +216,31 @@ pub struct ScopeRevocationSpec {
     pub reason: String,
 }
 
+/// Longest accepted entitlement-token `jti` in a bundle.
+pub const MAX_REVOKED_JTI_LEN: usize = 256;
+/// Maximum number of `revoked_jtis` entries accepted in one bundle.
+pub const MAX_REVOKED_JTIS: usize = 10_000;
+/// Furthest future `expires_at` a bundle may declare: ten years.
+///
+/// A bundle that could pin never-expiring token revocations would let a
+/// compromised control plane fill the table permanently; the validator
+/// rejects anything beyond `now + this`.
+pub const MAX_REVOKED_JTI_HORIZON_SECS: i64 = 10 * 365 * 24 * 60 * 60;
+/// Additive bundle fields this server understands, advertised in the admin
+/// snapshot as `bundle_features`.
+pub const BUNDLE_FEATURES: &[&str] = &["revoked_jtis", "groups_declarative"];
+
+/// One revoked entitlement token (`jti`) with its expiry time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokedJtiEntry {
+    /// Token id (`jti` claim) to reject.
+    pub jti: String,
+    /// UTC Unix seconds at which the token naturally expires. Entries already
+    /// expired at apply time are ignored; the record is swept after this clock.
+    pub expires_at: u64,
+}
+
 /// The whole managed state pushed by the web control plane.
 ///
 /// This is also the on-disk `<state_dir>/policy.json` shape, so a restart
@@ -230,6 +255,16 @@ pub struct AdminPolicyBundle {
     pub groups: Option<Vec<ManagedGroupSpec>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_scopes: Option<Vec<ScopeRevocationSpec>>,
+    /// Revoked entitlement-token ids. Omitted in older bundles, which decode
+    /// as an empty list.
+    #[serde(default)]
+    pub revoked_jtis: Vec<RevokedJtiEntry>,
+    /// Explicit opt-in to declarative managed-group reconciliation: when
+    /// `true`, managed groups omitted from `groups` are pruned. Default
+    /// `false` is merge-only, so an omitted group is never deleted unless the
+    /// bundle says so.
+    #[serde(default)]
+    pub groups_declarative: bool,
 }
 
 /// One imperative admin command (`POST /admin/v1/command`).
@@ -272,7 +307,7 @@ pub struct UpsertGroupRequest {
 }
 
 /// What a revocation targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationKind {
     Scope,
@@ -535,9 +570,29 @@ mod tests {
             publish_allowlist: None,
             groups: None,
             revoked_scopes: None,
+            revoked_jtis: Vec::new(),
+            groups_declarative: false,
         };
         let json = serde_json::to_string(&bundle).unwrap();
         assert!(json.contains("\"policy\""));
         assert!(!json.contains("publish_allowlist"));
+
+        // Older bundles without `revoked_jtis` still decode (empty list).
+        let old = r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]}}"#;
+        let decoded: AdminPolicyBundle = serde_json::from_str(old).unwrap();
+        assert!(decoded.revoked_jtis.is_empty());
+        assert!(!decoded.groups_declarative);
+        assert_eq!(BUNDLE_FEATURES, ["revoked_jtis", "groups_declarative"]);
+        let with_jti: AdminPolicyBundle = serde_json::from_str(
+            r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]},"revoked_jtis":[{"jti":"abc","expires_at":123}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_jti.revoked_jtis,
+            vec![RevokedJtiEntry {
+                jti: "abc".into(),
+                expires_at: 123
+            }]
+        );
     }
 }

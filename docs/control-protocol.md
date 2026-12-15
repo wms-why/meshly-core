@@ -144,7 +144,11 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   ],
   "revoked_scopes": [
     { "scope_key": "g1:<64 hex>", "reason": "password rotated" }
-  ]
+  ],
+  "revoked_jtis": [
+    { "jti": "<token id>", "expires_at": 1700000000 }
+  ],
+  "groups_declarative": false
 }
 ```
 
@@ -158,11 +162,21 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   ```
 
 - On success the engine's base policy is replaced with `source = "remote"`,
-  the allowlist is swapped, managed groups are upserted in place (a static
-  `[[group]]` collision is a `400`), and revoked scopes are recorded **last**
-  and their live sessions kicked. Then `<state_dir>/policy.json` is written
-  atomically (`0600`, temp file + fsync + rename).
-- Response: `200 {"ok":true,"rev":7}`.
+  the allowlist is swapped, and listed managed groups are upserted in place (a
+  static `[[group]]` collision is a `400`). Omission is **not** deletion unless
+  `groups_declarative: true`: then managed groups omitted from `groups` are
+  deleted with their sessions and published endpoints, while static TOML and
+  ad-hoc groups are untouched. A declarative bundle with an empty or absent
+  `groups` list is rejected with `400` (that is a wipe, not a reconciliation).
+  Revoked scopes and non-expired `revoked_jtis` are recorded **last** and their
+  live sessions kicked in one pass. Then `<state_dir>/revocations.json` is
+  unioned and `<state_dir>/policy.json` written atomically (`0600`, temp file +
+  fsync + rename + parent-dir fsync).
+- `revoked_jtis` rejects duplicates, control characters, non-`i64` expiries and
+  expiries more than ten years ahead.
+- Response: `200 {"ok":true,"rev":7,"pruned_group_prefixes":["g1:…"]}`. The
+  list is always present and names only redacted scope-key prefixes of groups
+  actually pruned by this apply.
 
 ### `GET /admin/v1/snapshot`
 
@@ -183,6 +197,7 @@ on the live one.
   "rev": 7,
   "mode": "managed",
   "supported_capabilities": ["meshly.core.mesh", "..."],
+  "bundle_features": ["revoked_jtis", "groups_declarative"],
   "audit_latest_seq": 42,
   "audit_retained": 42
 }
@@ -201,7 +216,10 @@ on the live one.
   key; only `status --url <remote>` requires `--signing-key` and `--server-id`.
 - `rev` is the applied policy revision; `mode` is the effective licence mode;
   `supported_capabilities` is the capability vocabulary this build supports
-  (`Capability::ALL`), not the effective set.
+  (`Capability::ALL`), not the effective set; `bundle_features` lists additive
+  `AdminPolicyBundle` fields this build understands (`revoked_jtis`,
+  `groups_declarative`) so the control plane can gate them against older
+  servers.
 
 ### `GET /admin/v1/audit?since=<seq>`
 
@@ -229,8 +247,12 @@ prefix, 8-char uuid prefix).
   services and published entries are cleaned up immediately.
 - `unpublish` removes the uuid and clears the owning service record's
   `public_uuid`, using `PublishedEndpoint.scope_key`.
-- `rotate_group_token` atomically revokes the old scope, tears down its
-  sessions/services/public endpoints, and creates the new managed group.
+- `rotate_group_token` persists the old scope in the durable revocation
+  store **before** tearing down its sessions/services/public endpoints and
+  creating the new managed group. Ordering is deliberate: a failed rotate
+  (for example `400` because the new scope collides with a static group)
+  leaves the old scope revoked; the next `POST /admin/v1/policy` converges
+  the group.
 - `set_relay_rate` needs at least one of `stream_id` / `node_id`; both are
   updated when both are present.
 - Response: `200 {"ok":true,...}`; `400` for an unknown/absent target.
@@ -256,10 +278,15 @@ and **all** `published` entries for the scope, and optionally writes
 ```
 
 - `scope`: record in `revoked_scopes`, kick live sessions.
-- `token`: record in `revoked_tokens` (checked at `Hello`), kick live sessions.
+- `token`: record in `revoked_tokens` (checked at `Hello`), kick live sessions
+  whose verified entitlement carries that `jti` (and any legacy-token scope
+  shape) and unpublish their endpoints.
 - `node`: record in `revoked_nodes`, kick the node everywhere, and refuse both
   `Hello` and relay dialing while active. An `expires_at` in the past lifts the
   revocation on the next check (local clock).
+- Every imperative revocation is appended to `<state_dir>/revocations.json`
+  **before** live state changes; if the write fails the call returns `500`
+  (`persist_failed` / `revocation_store_full`) and nothing is applied.
 
 ## 4. Error codes
 
@@ -279,12 +306,25 @@ and **all** `published` entries for the scope, and optionally writes
 - The last applied bundle is written to `<state_dir>/policy.json` with
   `0600`. On startup it is loaded and applied **before** any session can be
   admitted.
+- Revocations are durable and add-only in `<state_dir>/revocations.json`
+  (entries carry `kind`, `target`, `reason`, optional `expires_at`, and
+  `revoked_at`; `0600`, atomic write + parent-dir fsync). Bundle entries are
+  unioned into it; a later bundle that omits a previously revoked `jti` never
+  un-revokes it. Re-revoking an existing `(kind, target)` keeps its original
+  `reason` and `revoked_at` and only widens `expires_at` (`None` wins, so a
+  revocation is never shortened). Expired entries are swept on load and write,
+  the table is capped at 100,000 entries (a write past the cap fails closed),
+  and a corrupt file aborts startup. The bundle and the durable store are both
+  restored on startup, and bundle entries are validated before either is
+  applied.
 - **No TTL, no expiry, no fail-open/closed.** If the web disappears, the
   server keeps enforcing the last bundle indefinitely. `rev` is monotonic;
   repeats are rejected with `409 stale_rev`.
 - The only thing evaluated against the local clock is a revocation's
   `expires_at`, so a revoked node/token cannot become valid forever just
-  because the control plane is unreachable.
+  because the control plane is unreachable. Durable revocations (including
+  bundle `revoked_jtis`) are restored on startup and remain rejected across
+  restarts.
 - Reconnection is a normal `POST /admin/v1/policy` with the current bundle;
   it is idempotent only in the sense that the same `rev` is rejected as stale
   — the web must send `rev + 1` for any change.

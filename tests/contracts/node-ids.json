@@ -1,0 +1,43 @@
+{
+  "_doc": "Single source of truth for NodeID spelling across meshly-core, meshly-web and meshly-desktop. Every repo carries a byte-identical copy at tests/contracts/node-ids.json; scripts/check-umbrella-arch.sh fails when the copies drift. Rule: canonical form is 64 lowercase hex of a valid Ed25519 public key; accepted inputs are that hex in either case, optionally surrounded by ASCII whitespace, and the 52-character unpadded RFC 4648 base32 of the same 32 bytes with zero trailing padding bits. Everything else is rejected.",
+  "canonical_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "valid_rfc4648_base32": {
+    "value": "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ",
+    "expected_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "valid_hex_uppercase": {
+    "value": "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F",
+    "expected_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "valid_base32_lowercase": {
+    "value": "aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypq",
+    "expected_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "valid_with_surrounding_whitespace": {
+    "value": "  000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\t\n",
+    "expected_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "invalid_zbase32_56": "ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8ejkmcpqxot1uwisz",
+  "malformed_hex": [
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1g",
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00",
+    "00000000000000000000000000000000000000000000000000000000"
+  ],
+  "malformed_base32": [
+    "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DY",
+    "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQA",
+    "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ====",
+    "0AAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ"
+  ],
+  "invalid_base32_nonzero_padding_bits": [
+    "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPR"
+  ],
+  "invalid_hex_off_curve": [
+    "abababababababababababababababababababababababababababababababab",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+    "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
+  ]
+}

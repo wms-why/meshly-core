@@ -28,7 +28,7 @@
 //! Active relay streams register their rate-limit handles in the
 //! `relay_rates` DashMap under a unique `stream_id`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -906,6 +906,97 @@ impl ServerState {
         let count = nodes.len();
         self.kick_group(&group);
         count
+    }
+
+    /// Cancel every live session whose verified entitlement carries `jti`.
+    ///
+    /// `drop_session` cancels the session token and removes the provider's
+    /// services and public endpoints in one step, so a revoked token cannot
+    /// keep serving visitors through an already-published uuid.
+    pub fn kick_token(&self, jti: &str) -> usize {
+        let mut jtis = HashSet::new();
+        jtis.insert(jti);
+        self.kick_tokens(&jtis)
+    }
+
+    /// Cancel every live session whose `auth.jti` is in `jtis`, snapshotting
+    /// groups **once** for the whole set (a bundle can revoke thousands).
+    pub fn kick_tokens(&self, jtis: &HashSet<&str>) -> usize {
+        let no_scopes = HashSet::new();
+        self.kick_tokens_and_scopes(jtis, &no_scopes)
+    }
+
+    /// Single-pass kick for a revocation command that targets both shapes
+    /// (`jti` sessions and a legacy token used as a scope key). Each session
+    /// is collected and dropped once, so the returned count never
+    /// double-counts a session matching both predicates.
+    pub fn kick_tokens_and_scopes(&self, jtis: &HashSet<&str>, scopes: &HashSet<&str>) -> usize {
+        if jtis.is_empty() && scopes.is_empty() {
+            return 0;
+        }
+        let mut targets: Vec<(Arc<Group>, EndpointId, u64)> = Vec::new();
+        for group in self.groups_snapshot_arcs() {
+            let scope_match = scopes.contains(group.scope_key.as_str());
+            for entry in group.sessions.iter() {
+                let jti_match = entry
+                    .value()
+                    .auth
+                    .as_ref()
+                    .is_some_and(|a| jtis.contains(a.jti.as_str()));
+                if jti_match || scope_match {
+                    targets.push((group.clone(), *entry.key(), entry.value().session_id));
+                }
+            }
+        }
+        let count = targets.len();
+        for (group, node, session_id) in targets {
+            self.drop_session(&group, node, session_id);
+        }
+        if count > 0 {
+            tracing::warn!(
+                kicked = count,
+                "admin kicked live sessions for revoked token"
+            );
+        }
+        count
+    }
+
+    /// Remove every managed group whose `scope_key` is not in `keep`.
+    ///
+    /// Static `[[group]]` rows and ad-hoc groups are left untouched. Removed
+    /// groups have their sessions cancelled, services cleared and public
+    /// endpoints unpublished, exactly like an explicit managed-group delete.
+    /// Returns the redacted scope-key prefixes of the removed groups.
+    pub fn prune_managed_groups(&self, keep: &HashSet<String>) -> Vec<String> {
+        let removed: Vec<Arc<Group>> = {
+            let Ok(mut inner) = self.inner.write() else {
+                return Vec::new();
+            };
+            let stale: Vec<String> = inner
+                .groups
+                .iter()
+                .filter(|(scope, group)| {
+                    group.kind() == GroupKind::Managed && !keep.contains(scope.as_str())
+                })
+                .map(|(scope, _)| scope.clone())
+                .collect();
+            stale
+                .into_iter()
+                .filter_map(|scope| inner.groups.remove(&scope))
+                .collect()
+        };
+        let mut prefixes = Vec::with_capacity(removed.len());
+        for group in &removed {
+            let prefix = scope_key_prefix(&group.scope_key);
+            self.teardown_group(group);
+            tracing::info!(
+                group = %group.display_name(),
+                scope_key_prefix = %prefix,
+                "managed group removed: omitted from policy bundle"
+            );
+            prefixes.push(prefix);
+        }
+        prefixes
     }
 
     /// Remove the published uuid regardless of which node owns it.

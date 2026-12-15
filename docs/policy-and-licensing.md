@@ -214,15 +214,47 @@ Never echo a full scope key, key material, or a stack trace.
 ### Policy bundle and persistence
 
 `POST /admin/v1/policy` takes `AdminPolicyBundle` (`policy`, optional
-`publish_allowlist`, `groups`, `revoked_scopes`). `policy.validate()` runs
-first; `rev` must be **strictly** greater than current (else `409` with
+`publish_allowlist`, `groups`, `revoked_scopes`, `revoked_jtis`, and
+`groups_declarative` defaulting to `false`). `policy.validate()` runs first;
+`rev` must be **strictly** greater than current (else `409` with
 `current_rev`/`received_rev`). Applying replaces the engine base with
 `PolicySource::Remote`, swaps the live allowlist
-(`PolicyEngine::publish_allowlist`, no restart), upserts managed groups, records
-revocations last and kicks their sessions, then atomically writes
-`<state_dir>/policy.json` (`0600`, temp + fsync + rename). Startup loads that
-file before serving. **No TTL, no expiry** on the bundle; only a revocation's
-`expires_at` is clock-checked.
+(`PolicyEngine::publish_allowlist`, no restart), upserts listed managed groups
+and — only when `groups_declarative: true` — prunes omitted managed groups
+(empty/absent `groups` with the flag is a `400`; static and ad-hoc groups are
+untouched), reports pruned scope-key prefixes in the response, records
+revocations and non-expired `revoked_jtis` last and kicks their sessions in one
+pass, then atomically writes `<state_dir>/policy.json` (`0600`, temp + fsync +
+rename + parent-dir fsync). Bundle revocations are unioned into the durable
+add-only `<state_dir>/revocations.json` (cap 100,000, expired swept on load and
+write, corrupt file fails startup), alongside imperative revocations. Startup
+restores both files before serving. **No TTL, no expiry** on the bundle; only a
+revocation's `expires_at` is clock-checked. `/admin/v1/snapshot` advertises
+`bundle_features: ["revoked_jtis", "groups_declarative"]`.
+
+### Revocation store growth
+
+`<state_dir>/revocations.json` is add-only: an omission from a later bundle
+never removes an entry. Only token and node revocations with an `expires_at`
+expire; they are clock-checked and swept when the file is loaded or rewritten.
+Bundle `revoked_jtis` carry that expiry, and already-expired ones are skipped.
+**Scope revocations never expire** (`expires_at: None`): bundle
+`revoked_scopes`, `POST /admin/v1/revocations` with `kind: "scope"`, group
+rotation and delete-with-revoke all leave permanent rows.
+
+Every append loads the table, merges in memory, and atomically rewrites the
+entire file (`0600`, temp + fsync + rename), so write cost and file size grow
+with the number of live rows. The table is capped at 100,000 entries; a write
+past the cap is refused fail-closed (`500 revocation_store_full`) and logs an
+`error!` (cap and error, never targets). An append that takes the table past
+80 % of the cap logs a `warn!` with the live count and cap, never the targets.
+
+When that warning appears, there is no automatic eviction because dropping a
+row would un-revoke its target. The operator should prune `scope_revocation`
+rows in the control plane that are provably dead (so future bundles stop
+re-sending them), or raise the cap; an already-large local file needs the
+same treatment at the server (remove provably-dead rows with the process
+stopped, or rebuild with a raised cap).
 
 ### Dynamic registry
 
@@ -236,9 +268,18 @@ file before serving. **No TTL, no expiry** on the bundle; only a revocation's
 - `unpublish_by_uuid` resolves the owner via `PublishedEndpoint.scope_key`,
   never the display name.
 - `revoked_nodes` / `revoked_tokens` are checked in `accept_session` (node
-  first) and in `verify_relay_target`; revoking a node also kicks it.
+  first) and in `verify_relay_target`; revoking a node also kicks it. The
+  public HTTP ingress checks revoked scope, legacy token, provider node and
+  revoked/expired entitlement token on the already-published path.
+- `kick_tokens` snapshots groups once and drops every session whose `auth.jti`
+  is in the set; `kick_token` is a one-element wrapper, and the token
+  revocation command uses the combined token/scope pass so counts are unique.
+  `delete_managed_group`/`prune_managed_groups` tear down a managed group's
+  sessions, services and public endpoints without touching static or ad-hoc
+  groups.
 - Every `Session` carries a `CancellationToken`; `kick_node`/`kick_scope`/
-  deletion cancel it and the control loop's `select!` closes the connection.
+  `kick_token`/deletion cancel it and the control loop's `select!` closes the
+  connection.
 - `relay_rate_overrides` is a `DashMap`; `set_relay_rate` updates a live
   `stream_id` handle and future per-consumer overrides.
 
@@ -275,7 +316,9 @@ shared session database: the server holds only the Ed25519 public key.
   `relay`/`publish` under `mode = "required"`: `NotAuthenticated` → 6/7,
   `NotEntitled` → 7/8. `mesh` is never gated, so direct P2P keeps working
   without a licence or a token. Revocation is checked by `jti` through
-  `ServerState::is_token_revoked` at every gate.
+  `ServerState::is_token_revoked` at every gate, and the public HTTP ingress
+  refuses requests when the owning provider session's token is revoked or
+  expired (as well as when its scope or provider node is revoked).
 - **Server config** (`[auth]`, server-only): `mode = "off" | "required"`,
   `public_key` (required for `required`), `issuer`, `clock_skew_secs`.
   `--status` reports `"auth": {mode, issuer, configured}` (never the key).

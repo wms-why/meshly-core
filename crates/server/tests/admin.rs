@@ -11,7 +11,7 @@ use ed25519_dalek::SigningKey;
 use iroh::{EndpointId, SecretKey};
 use meshly_core_common::admin::{
     AdminCommandRequest, AdminPolicyBundle, ManagedGroupSpec, RevocationKind, RevocationRequest,
-    sign_request,
+    RevokedJtiEntry, sign_request,
 };
 use meshly_core_common::config::{
     AdminConfig, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig,
@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use meshly_core_server::admin::AdminServer;
-use meshly_core_server::policy::{ClockFn, PolicyEngine};
+use meshly_core_server::policy::{ClockFn, PolicyEngine, SessionAuth};
 use meshly_core_server::registry::{GroupKind, ServerState};
 use meshly_core_server::store::PolicyStore;
 
@@ -218,6 +218,8 @@ fn policy_bundle(rev: u64) -> AdminPolicyBundle {
             display_name: "home".into(),
         }]),
         revoked_scopes: None,
+        revoked_jtis: Vec::new(),
+        groups_declarative: false,
     }
 }
 
@@ -684,6 +686,65 @@ async fn commands_kick_unpublish_rotate_and_set_rate() {
     cancel.cancel();
 }
 
+#[tokio::test]
+async fn failed_rotate_still_persists_the_old_scope_revocation() {
+    let dir = tempdir().unwrap();
+    let old_scope = meshly_core_common::group::derive_scope_key("static-old", "pw-old").unwrap();
+    let new_scope = meshly_core_common::group::derive_scope_key("static-new", "pw-new").unwrap();
+    let state = ServerState::new(
+        &[
+            GroupConfig {
+                name: "static-old".into(),
+                password: Some("pw-old".into()),
+                group_token: None,
+            },
+            GroupConfig {
+                name: "static-new".into(),
+                password: Some("pw-new".into()),
+                group_token: None,
+            },
+        ],
+        &GroupsPolicyConfig::default(),
+        &[],
+    );
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+
+    let body = serde_json::to_vec(&AdminCommandRequest::RotateGroupToken {
+        old_scope_key: old_scope.clone(),
+        new_scope_key: new_scope.clone(),
+        display_name: Some("renamed".into()),
+        reason: Some("rotation failed".into()),
+    })
+    .unwrap();
+    let (status, value) = http(addr, "POST", "/admin/v1/command", Some(&body)).await;
+    assert_eq!(
+        status, 400,
+        "state-side collision must reject the rotate: {value}"
+    );
+
+    // The old static group still uses the old scope, but the durable
+    // revocation was already written before the state-side failure.
+    assert!(state.group_by_scope_key(&old_scope).is_some());
+    let revocations =
+        meshly_core_server::revocations::RevocationStore::new(&dir.path().join("state"));
+    let now = meshly_core_common::admin::now_secs();
+    let loaded = revocations.load(now).unwrap();
+    assert!(
+        loaded
+            .iter()
+            .any(|e| e.kind == RevocationKind::Scope && e.target == old_scope),
+        "durable store must contain the old scope after failed rotate: {loaded:?}"
+    );
+    cancel.cancel();
+}
+
 // ---------------------------------------------------------------------
 // 5. Revocations: scope / token / node
 // ---------------------------------------------------------------------
@@ -759,6 +820,739 @@ async fn revocations_reject_scope_token_and_node() {
     state.revoke_node(node2, "temporary", Some(1));
     assert!(!state.is_node_revoked(node2));
 
+    cancel.cancel();
+}
+
+// ---------------------------------------------------------------------
+// 5b. Declarative bundle reconciliation, revoked_jtis, token kick
+// ---------------------------------------------------------------------
+
+fn auth_session(jti: &str, scopes: CapabilitySet, expires_at: i64) -> SessionAuth {
+    SessionAuth {
+        user_id: "user-1".into(),
+        jti: jti.into(),
+        plan: "pro".into(),
+        scopes,
+        expires_at,
+    }
+}
+
+#[tokio::test]
+async fn policy_bundle_prunes_omitted_managed_groups_but_keeps_static_and_adhoc() {
+    let dir = tempdir().unwrap();
+    let state = ServerState::new(
+        &[GroupConfig {
+            name: "static".into(),
+            password: None,
+            group_token: Some("static-token".into()),
+        }],
+        &GroupsPolicyConfig {
+            allow_adhoc: true,
+            max_adhoc_groups: 0,
+        },
+        &[],
+    );
+    let policy = free_engine();
+
+    let node_a = SecretKey::generate().public();
+    let node_b = SecretKey::generate().public();
+    let group_a = seed_session(&state, &policy, SCOPE_A, node_a).await;
+    let group_b = seed_session(&state, &policy, SCOPE_B, node_b).await;
+    let token_b = group_b.session_cancel(node_b).unwrap();
+    state.publish(SCOPE_B, "ssh", node_b, UUID).unwrap();
+
+    // An ad-hoc group exists only because a Hello created it.
+    const SCOPE_ADHOC: &str = "g1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let adhoc_node = SecretKey::generate().public();
+    state
+        .accept_session(
+            SCOPE_ADHOC,
+            adhoc_node,
+            "adhoc".into(),
+            policy.session_caps(),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(
+        state.group_by_scope_key(SCOPE_ADHOC).unwrap().kind(),
+        GroupKind::Adhoc
+    );
+
+    let mut first = policy_bundle(1);
+    first.groups = Some(vec![
+        ManagedGroupSpec {
+            scope_key: SCOPE_A.into(),
+            display_name: "home".into(),
+        },
+        ManagedGroupSpec {
+            scope_key: SCOPE_B.into(),
+            display_name: "work".into(),
+        },
+    ]);
+    store::apply_bundle(&state, &policy, &first).unwrap();
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    assert!(state.group_by_scope_key(SCOPE_B).is_some());
+
+    // Newer bundle omits SCOPE_B and opts into declarative pruning: it must
+    // be torn down, while static and ad-hoc groups survive.
+    let mut second = policy_bundle(2);
+    second.groups_declarative = true;
+    second.groups = Some(vec![ManagedGroupSpec {
+        scope_key: SCOPE_A.into(),
+        display_name: "home".into(),
+    }]);
+    let report = store::apply_bundle(&state, &policy, &second).unwrap();
+    assert_eq!(
+        report.pruned_group_prefixes,
+        vec![meshly_core_common::redact_scope_key(SCOPE_B)]
+    );
+
+    assert!(token_b.is_cancelled(), "omitted group session cancelled");
+    assert!(state.group_by_scope_key(SCOPE_B).is_none());
+    assert!(
+        state.lookup_public(UUID).is_none(),
+        "omitted group uuid dropped"
+    );
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    assert_eq!(
+        state.group_by_scope_key("static-token").unwrap().kind(),
+        GroupKind::Static
+    );
+    assert_eq!(
+        state.group_by_scope_key(SCOPE_ADHOC).unwrap().kind(),
+        GroupKind::Adhoc
+    );
+    assert!(group_a.session_cancel(node_a).is_some());
+    let _ = dir;
+}
+
+#[tokio::test]
+async fn revoked_jtis_persist_restart_kick_and_unpublish() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let store = test_store(dir.path());
+    let now = meshly_core_common::admin::now_secs();
+
+    let node = SecretKey::generate().public();
+    state.upsert_managed_group(SCOPE_A, "home").unwrap();
+    let lease = state
+        .accept_session_with_auth(
+            SCOPE_A,
+            node,
+            "node".into(),
+            policy.session_caps(),
+            Some(auth_session("jti-live", policy.session_caps(), now + 3600)),
+            false,
+            &policy,
+        )
+        .unwrap();
+    let token = lease.cancel.clone();
+    state
+        .register_service(&lease.group, "ssh", node, Some("tcp"), false)
+        .unwrap();
+    state.publish(SCOPE_A, "ssh", node, UUID).unwrap();
+
+    let mut bundle = policy_bundle(1);
+    bundle.revoked_jtis = vec![
+        RevokedJtiEntry {
+            jti: "jti-live".into(),
+            expires_at: (now + 3600) as u64,
+        },
+        RevokedJtiEntry {
+            jti: "jti-already-expired".into(),
+            expires_at: 1,
+        },
+    ];
+    store.save(&bundle).unwrap();
+
+    // Startup restore records the live jti but skips the already-expired one.
+    let restored_state = test_state();
+    let restored_policy = free_engine();
+    assert_eq!(
+        store::restore_persisted_bundle(&store, &restored_state, &restored_policy).unwrap(),
+        Some(1)
+    );
+    assert!(restored_state.is_token_revoked("jti-live"));
+    assert!(!restored_state.is_token_revoked("jti-already-expired"));
+
+    // Applying live records the jti, kicks the session and unpublishes.
+    store::apply_bundle(&state, &policy, &bundle).unwrap();
+    assert!(token.is_cancelled(), "matching jti session cancelled");
+    assert_eq!(state.session_count(), 0);
+    assert!(state.lookup_public(UUID).is_none());
+    assert!(state.is_token_revoked("jti-live"));
+}
+
+#[tokio::test]
+async fn token_revocation_kicks_only_the_matching_jti_and_unpublishes() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+    let now = meshly_core_common::admin::now_secs();
+
+    let node = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    state.upsert_managed_group(SCOPE_A, "home").unwrap();
+    let lease = state
+        .accept_session_with_auth(
+            SCOPE_A,
+            node,
+            "node".into(),
+            policy.session_caps(),
+            Some(auth_session(
+                "jti-target",
+                policy.session_caps(),
+                now + 3600,
+            )),
+            false,
+            &policy,
+        )
+        .unwrap();
+    let token = lease.cancel.clone();
+    state
+        .register_service(&lease.group, "ssh", node, Some("tcp"), false)
+        .unwrap();
+    state.publish(SCOPE_A, "ssh", node, UUID).unwrap();
+    state
+        .accept_session_with_auth(
+            SCOPE_A,
+            other,
+            "other".into(),
+            policy.session_caps(),
+            Some(auth_session("jti-other", policy.session_caps(), now + 3600)),
+            false,
+            &policy,
+        )
+        .unwrap();
+
+    let body = serde_json::to_vec(&RevocationRequest {
+        kind: RevocationKind::Token,
+        target: "jti-target".into(),
+        reason: Some("test".into()),
+        expires_at: None,
+    })
+    .unwrap();
+    let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["kicked"], 1);
+    assert!(token.is_cancelled());
+    assert!(state.lookup_public(UUID).is_none());
+    assert_eq!(state.session_count(), 1, "unrelated jti stays connected");
+    assert!(state.is_token_revoked("jti-target"));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn bundle_without_declarative_flag_never_prunes_omitted_managed_groups() {
+    let dir = tempdir().unwrap();
+    let state = ServerState::new(
+        &[GroupConfig {
+            name: "static".into(),
+            password: None,
+            group_token: Some("static-token".into()),
+        }],
+        &GroupsPolicyConfig::default(),
+        &[],
+    );
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+
+    let node_a = SecretKey::generate().public();
+    let node_b = SecretKey::generate().public();
+    seed_session(&state, &policy, SCOPE_A, node_a).await;
+    let group_b = seed_session(&state, &policy, SCOPE_B, node_b).await;
+    let token_b = group_b.session_cancel(node_b).unwrap();
+
+    let mut first = policy_bundle(1);
+    first.groups = Some(vec![
+        ManagedGroupSpec {
+            scope_key: SCOPE_A.into(),
+            display_name: "home".into(),
+        },
+        ManagedGroupSpec {
+            scope_key: SCOPE_B.into(),
+            display_name: "work".into(),
+        },
+    ]);
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&first).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["pruned_group_prefixes"], serde_json::json!([]));
+
+    // Merge-only default: omitting SCOPE_B must not delete it.
+    let mut second = policy_bundle(2);
+    second.groups = Some(vec![ManagedGroupSpec {
+        scope_key: SCOPE_A.into(),
+        display_name: "home".into(),
+    }]);
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&second).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["pruned_group_prefixes"], serde_json::json!([]));
+    assert!(state.group_by_scope_key(SCOPE_B).is_some());
+    assert!(!token_b.is_cancelled(), "omitted group session stays alive");
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn declarative_prune_reports_prefixes_is_idempotent_and_keeps_static() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+    state.upsert_managed_group(SCOPE_A, "home").unwrap();
+    state.upsert_managed_group(SCOPE_B, "work").unwrap();
+
+    let mut first = policy_bundle(1);
+    first.groups = Some(vec![
+        ManagedGroupSpec {
+            scope_key: SCOPE_A.into(),
+            display_name: "home".into(),
+        },
+        ManagedGroupSpec {
+            scope_key: SCOPE_B.into(),
+            display_name: "work".into(),
+        },
+    ]);
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&first).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["pruned_group_prefixes"], serde_json::json!([]));
+
+    let mut second = policy_bundle(2);
+    second.groups_declarative = true;
+    second.groups = Some(vec![ManagedGroupSpec {
+        scope_key: SCOPE_A.into(),
+        display_name: "home".into(),
+    }]);
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&second).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["pruned_group_prefixes"],
+        serde_json::json!([meshly_core_common::redact_scope_key(SCOPE_B)])
+    );
+    assert!(state.group_by_scope_key(SCOPE_B).is_none());
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    assert_eq!(
+        state.group_by_scope_key("static-token").unwrap().kind(),
+        GroupKind::Static
+    );
+
+    // Re-applying the same declarative bundle is idempotent.
+    let mut third = second.clone();
+    third.policy.rev = 3;
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&third).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["pruned_group_prefixes"], serde_json::json!([]));
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    assert_eq!(
+        state.group_by_scope_key("static-token").unwrap().kind(),
+        GroupKind::Static
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn declarative_prune_with_empty_groups_is_400_and_deletes_nothing() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let store = test_store(dir.path());
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        store.clone(),
+    ))
+    .await;
+    let node = SecretKey::generate().public();
+    let group = seed_session(&state, &policy, SCOPE_A, node).await;
+    let token = group.session_cancel(node).unwrap();
+
+    let mut bundle = policy_bundle(1);
+    bundle.groups_declarative = true;
+    bundle.groups = Some(Vec::new());
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&bundle).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(policy.current().rev, 0);
+    assert!(state.group_by_scope_key(SCOPE_A).is_some());
+    assert!(!token.is_cancelled());
+    assert!(store.load().unwrap().is_none());
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn imperative_revocations_persist_across_restart() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+    let node = SecretKey::generate().public();
+    let node_hex = meshly_core_common::canonical_node_id(&node);
+
+    for (kind, target) in [
+        (RevocationKind::Token, "jti-durable".to_string()),
+        (RevocationKind::Scope, SCOPE_B.to_string()),
+        (RevocationKind::Node, node_hex),
+    ] {
+        let body = serde_json::to_vec(&RevocationRequest {
+            kind,
+            target,
+            reason: Some("durable".into()),
+            expires_at: None,
+        })
+        .unwrap();
+        let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
+        assert_eq!(status, 200, "{value}");
+    }
+
+    let restored_state = test_state();
+    let restored_policy = free_engine();
+    let restored_store = test_store(dir.path());
+    assert_eq!(
+        store::restore_persisted_bundle(&restored_store, &restored_state, &restored_policy)
+            .unwrap(),
+        None
+    );
+    assert!(restored_state.is_token_revoked("jti-durable"));
+    assert!(restored_state.is_scope_revoked(SCOPE_B));
+    assert!(restored_state.is_node_revoked(node));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn bundle_omitting_previously_revoked_jti_does_not_unrevoke_after_restart() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+    let now = meshly_core_common::admin::now_secs();
+
+    let mut first = policy_bundle(1);
+    first.revoked_jtis = vec![RevokedJtiEntry {
+        jti: "jti-keep".into(),
+        expires_at: (now + 3600) as u64,
+    }];
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&first).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // A later bundle replaces policy.json but omits the jti.
+    let mut second = policy_bundle(2);
+    second.revoked_jtis = Vec::new();
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&second).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let persisted = test_store(dir.path()).load().unwrap().unwrap();
+    assert_eq!(persisted.policy.rev, 2);
+    assert!(persisted.revoked_jtis.is_empty());
+
+    let restored_state = test_state();
+    let restored_policy = free_engine();
+    assert_eq!(
+        store::restore_persisted_bundle(&test_store(dir.path()), &restored_state, &restored_policy)
+            .unwrap(),
+        Some(2)
+    );
+    assert!(
+        restored_state.is_token_revoked("jti-keep"),
+        "omitting a jti from a new bundle must not un-revoke it"
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn corrupt_revocations_file_refuses_startup() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(state_dir.join("revocations.json"), b"{ not json").unwrap();
+
+    let state = test_state();
+    let policy = free_engine();
+    let err = store::restore_persisted_bundle(&PolicyStore::new(&state_dir), &state, &policy)
+        .expect_err("corrupt revocations file must abort startup");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("parse") || text.contains("repair or remove"),
+        "recovery guidance missing: {text}"
+    );
+    assert!(text.contains("revocations"), "{text}");
+}
+
+#[tokio::test]
+async fn expired_revocations_are_swept_and_not_resurrected() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let now = meshly_core_common::admin::now_secs();
+    let raw = serde_json::json!({
+        "entries": [
+            {"kind": "token", "target": "jti-expired", "reason": "old", "expires_at": 1, "revoked_at": 1},
+            {"kind": "token", "target": "jti-active", "reason": "live", "expires_at": now + 3600, "revoked_at": now}
+        ]
+    });
+    std::fs::write(
+        state_dir.join("revocations.json"),
+        serde_json::to_vec(&raw).unwrap(),
+    )
+    .unwrap();
+
+    let restored_state = test_state();
+    let restored_policy = free_engine();
+    assert_eq!(
+        store::restore_persisted_bundle(
+            &PolicyStore::new(&state_dir),
+            &restored_state,
+            &restored_policy
+        )
+        .unwrap(),
+        None
+    );
+    assert!(!restored_state.is_token_revoked("jti-expired"));
+    assert!(restored_state.is_token_revoked("jti-active"));
+    let file = std::fs::read_to_string(state_dir.join("revocations.json")).unwrap();
+    assert!(!file.contains("jti-expired"), "{file}");
+    assert!(file.contains("jti-active"), "{file}");
+
+    // A second restore cannot resurrect the swept entry.
+    let second_state = test_state();
+    let second_policy = free_engine();
+    store::restore_persisted_bundle(&PolicyStore::new(&state_dir), &second_state, &second_policy)
+        .unwrap();
+    assert!(!second_state.is_token_revoked("jti-expired"));
+    assert!(second_state.is_token_revoked("jti-active"));
+}
+
+#[tokio::test]
+async fn failed_revocation_write_leaves_live_state_unchanged() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    // Making the revocations path a directory forces read/write failure.
+    std::fs::create_dir_all(state_dir.join("revocations.json")).unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let store = test_store(dir.path());
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        store.clone(),
+    ))
+    .await;
+
+    let body = serde_json::to_vec(&RevocationRequest {
+        kind: RevocationKind::Token,
+        target: "jti-blocked".into(),
+        reason: Some("test".into()),
+        expires_at: None,
+    })
+    .unwrap();
+    let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
+    assert_eq!(status, 500, "{value}");
+    assert!(!state.is_token_revoked("jti-blocked"));
+
+    let now = meshly_core_common::admin::now_secs();
+    let mut bundle = policy_bundle(1);
+    bundle.revoked_jtis = vec![RevokedJtiEntry {
+        jti: "jti-bundle-blocked".into(),
+        expires_at: (now + 3600) as u64,
+    }];
+    let (status, value) = http(
+        addr,
+        "POST",
+        "/admin/v1/policy",
+        Some(&serde_json::to_vec(&bundle).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 500, "{value}");
+    assert_eq!(policy.current().rev, 0);
+    assert!(store.load().unwrap().is_none());
+    assert!(!state.is_token_revoked("jti-bundle-blocked"));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn bundle_with_many_revoked_jtis_kicks_matching_sessions_in_one_pass() {
+    let state = test_state();
+    let policy = free_engine();
+    let now = meshly_core_common::admin::now_secs();
+    state.upsert_managed_group(SCOPE_A, "home").unwrap();
+
+    let mut matching = Vec::new();
+    for i in 0..3 {
+        let node = SecretKey::generate().public();
+        let lease = state
+            .accept_session_with_auth(
+                SCOPE_A,
+                node,
+                format!("node-{i}"),
+                policy.session_caps(),
+                Some(auth_session(
+                    &format!("jti-{i}"),
+                    policy.session_caps(),
+                    now + 3600,
+                )),
+                false,
+                &policy,
+            )
+            .unwrap();
+        matching.push(lease.cancel);
+    }
+    let survivor_node = SecretKey::generate().public();
+    let survivor = state
+        .accept_session_with_auth(
+            SCOPE_A,
+            survivor_node,
+            "survivor".into(),
+            policy.session_caps(),
+            Some(auth_session(
+                "jti-survivor",
+                policy.session_caps(),
+                now + 3600,
+            )),
+            false,
+            &policy,
+        )
+        .unwrap()
+        .cancel;
+    assert_eq!(state.session_count(), 4);
+
+    let mut bundle = policy_bundle(1);
+    bundle.groups = None;
+    bundle.revoked_jtis = (0..5_000)
+        .map(|i| RevokedJtiEntry {
+            jti: format!("jti-{i}"),
+            expires_at: (now + 3600) as u64,
+        })
+        .collect();
+    store::apply_bundle(&state, &policy, &bundle).unwrap();
+
+    for token in &matching {
+        assert!(token.is_cancelled(), "matching jti session cancelled");
+    }
+    assert!(!survivor.is_cancelled(), "unrelated session survives");
+    assert_eq!(state.session_count(), 1);
+    assert!(state.is_token_revoked("jti-0"));
+    assert!(state.is_token_revoked("jti-4999"));
+}
+
+#[tokio::test]
+async fn token_revocation_target_matching_scope_and_jti_counts_once() {
+    let dir = tempdir().unwrap();
+    let state = test_state();
+    let policy = free_engine();
+    let (addr, cancel) = start_http(server(
+        state.clone(),
+        policy.clone(),
+        audit::AuditLog::new(),
+        test_store(dir.path()),
+    ))
+    .await;
+    let now = meshly_core_common::admin::now_secs();
+    state.upsert_managed_group(SCOPE_A, "home").unwrap();
+    let node = SecretKey::generate().public();
+    let token = state
+        .accept_session_with_auth(
+            SCOPE_A,
+            node,
+            "node".into(),
+            policy.session_caps(),
+            Some(auth_session(SCOPE_A, policy.session_caps(), now + 3600)),
+            false,
+            &policy,
+        )
+        .unwrap()
+        .cancel;
+
+    let body = serde_json::to_vec(&RevocationRequest {
+        kind: RevocationKind::Token,
+        target: SCOPE_A.into(),
+        reason: Some("test".into()),
+        expires_at: None,
+    })
+    .unwrap();
+    let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["kicked"], 1);
+    assert!(token.is_cancelled());
+    assert_eq!(state.session_count(), 0);
     cancel.cancel();
 }
 

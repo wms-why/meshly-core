@@ -13,6 +13,7 @@
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use meshly_core_common::admin::BUNDLE_FEATURES;
 use meshly_core_common::canonical_node_id;
 use meshly_core_common::config::HttpConfig;
 use meshly_core_common::license::LicenseState;
@@ -226,14 +227,7 @@ pub fn admin_snapshot(
     policy: &PolicyEngine,
     audit: &AuditLog,
 ) -> Value {
-    let mut base = build(
-        state,
-        node_id,
-        http,
-        policy,
-        audit,
-        &RuntimeInfo::live(),
-    );
+    let mut base = build(state, node_id, http, policy, audit, &RuntimeInfo::live());
     let current = policy.current();
     if let Value::Object(map) = &mut base {
         map.insert("rev".into(), json!(current.rev));
@@ -247,8 +241,34 @@ pub fn admin_snapshot(
                     .collect::<Vec<_>>()
             ),
         );
+        // Additive bundle fields this server understands; the web control
+        // plane gates new fields on this list so an older server never
+        // receives an unknown field and 400s every policy push.
+        map.insert("bundle_features".into(), json!(BUNDLE_FEATURES));
         map.insert("audit_latest_seq".into(), json!(audit.latest_seq()));
         map.insert("audit_retained".into(), json!(audit.retained()));
     }
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshly_core_common::config::GroupsPolicyConfig;
+    use meshly_core_common::license::LicenseState;
+    use meshly_core_common::policy::Policy;
+
+    #[test]
+    fn admin_snapshot_advertises_bundle_features() {
+        let state = ServerState::new(&[], &GroupsPolicyConfig::default(), &[]);
+        let policy =
+            PolicyEngine::new_with_explicit_caps(Policy::default_free(), LicenseState::None, false);
+        let audit = AuditLog::new();
+        let snapshot = admin_snapshot(&state, &"0".repeat(64), None, &policy, &audit);
+        assert_eq!(
+            snapshot["bundle_features"],
+            json!(["revoked_jtis", "groups_declarative"])
+        );
+        assert!(snapshot["supported_capabilities"].is_array());
+    }
 }

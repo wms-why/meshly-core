@@ -20,6 +20,7 @@ pub mod policy;
 pub mod pool;
 pub mod registry;
 pub mod relay;
+pub mod revocations;
 pub mod self_update;
 pub mod status;
 pub mod store;

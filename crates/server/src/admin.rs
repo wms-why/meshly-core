@@ -28,7 +28,7 @@ use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
 use meshly_core_common::admin::{
     ADMIN_REPLAY_WINDOW_SECS, AdminCommandRequest, AdminPolicyBundle, RevocationKind,
-    RevocationRequest, UpsertGroupRequest, verify_request_signature,
+    RevocationRequest, UpsertGroupRequest, now_secs, verify_request_signature,
 };
 use meshly_core_common::canonical_node_id;
 use meshly_core_common::config::HttpConfig;
@@ -39,7 +39,8 @@ use tracing::{debug, info, warn};
 
 use crate::audit::AuditLog;
 use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
-use crate::registry::ServerState;
+use crate::registry::{GroupKind, ServerState};
+use crate::revocations::{self, RevocationStore, StoredRevocation};
 use crate::store::{self, PolicyStore};
 
 /// Hard cap on an admin request body (the web sends small JSON documents).
@@ -109,6 +110,8 @@ pub struct AdminServer {
     pub policy: Arc<PolicyEngine>,
     pub audit: Arc<AuditLog>,
     pub store: Arc<PolicyStore>,
+    /// Durable, add-only revocation table parallel to the policy store.
+    pub revocations: Arc<RevocationStore>,
     pub http: Option<HttpConfig>,
     pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
     /// Verifying key for the managed remote binding, when configured.
@@ -137,12 +140,14 @@ impl AdminServer {
         trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
         remote_key: Option<ed25519_dalek::VerifyingKey>,
     ) -> Arc<Self> {
+        let revocations = Arc::new(RevocationStore::new(store.state_dir()));
         Arc::new(Self {
             node_id,
             state,
             policy,
             audit,
             store,
+            revocations,
             http,
             trusted_proxies,
             remote_key,
@@ -597,22 +602,37 @@ impl AdminServer {
         }
         let rev = bundle.policy.rev;
 
+        // Persist revocations first (add-only, unioned with what is already
+        // recorded): a bundle that omits an earlier revocation must not erase
+        // it, and a failed write leaves live state untouched.
+        if let Err(e) = revocations::persist_bundle(&self.revocations, &bundle) {
+            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+            return Err(revocation_persist_error(&e));
+        }
+
         // Persist first: if the disk write fails, live state is untouched and
         // memory cannot diverge from the file that survives a restart.
         if let Err(e) = self.store.save(&bundle) {
             warn!(err = %e, "admin: policy bundle persistence failed; live state unchanged");
             return Err(ApiError::internal("persist_failed"));
         }
-        if let Err(e) = store::apply_bundle(&self.state, &self.policy, &bundle) {
-            // Validation passed and the file is written, so this is a bug or
-            // a lock failure; make it loud but do not pretend it applied.
-            warn!(err = %e, "admin: validated bundle failed to apply");
-            return Err(ApiError::internal("apply_failed"));
-        }
+        let report = match store::apply_bundle(&self.state, &self.policy, &bundle) {
+            Ok(report) => report,
+            Err(e) => {
+                // Validation passed and the file is written, so this is a bug or
+                // a lock failure; make it loud but do not pretend it applied.
+                warn!(err = %e, "admin: validated bundle failed to apply");
+                return Err(ApiError::internal("apply_failed"));
+            }
+        };
         info!(rev, "admin: policy bundle persisted and applied");
         Ok(json_response(
             StatusCode::OK,
-            json!({"ok": true, "rev": rev}),
+            json!({
+                "ok": true,
+                "rev": rev,
+                "pruned_group_prefixes": report.pruned_group_prefixes,
+            }),
         ))
     }
 
@@ -678,6 +698,36 @@ impl AdminServer {
                 display_name,
                 reason,
             } => {
+                if !meshly_core_common::is_derived_scope_key(&new_scope_key) {
+                    return Err(ApiError::bad_request(
+                        "new_scope_key must be a derived g1:<64 hex> key",
+                    ));
+                }
+                if old_scope_key == new_scope_key {
+                    return Err(ApiError::bad_request(
+                        "old_scope_key and new_scope_key must differ",
+                    ));
+                }
+                let now = now_secs();
+                // Persist the revocation *before* rotating live state: if the
+                // rotate below fails (400), the old scope stays durably
+                // revoked even though the group may still exist and use it.
+                // The next `POST /admin/v1/policy` converges the group.
+                let entry = StoredRevocation {
+                    kind: RevocationKind::Scope,
+                    target: old_scope_key.clone(),
+                    reason: reason
+                        .as_deref()
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("group token rotated")
+                        .to_string(),
+                    expires_at: None,
+                    revoked_at: now,
+                };
+                self.revocations.append(&[entry], now).map_err(|e| {
+                    warn!(err = %e, "admin: revocation persistence failed; group unchanged");
+                    revocation_persist_error(&e)
+                })?;
                 let group = self
                     .state
                     .rotate_group_scope(
@@ -752,6 +802,30 @@ impl AdminServer {
             .and_then(|q| query_param(q, "reason"))
             .map(|raw| percent_decode(&raw))
             .unwrap_or_default();
+        if revoke {
+            let Some(group) = self.state.group_by_scope_key(&scope) else {
+                return Err(ApiError::not_found("managed group not found"));
+            };
+            if group.kind() != GroupKind::Managed {
+                return Err(ApiError::not_found("managed group not found"));
+            }
+            let now = now_secs();
+            let entry = StoredRevocation {
+                kind: RevocationKind::Scope,
+                target: scope.clone(),
+                reason: if reason.is_empty() {
+                    "deleted by admin".into()
+                } else {
+                    reason.clone()
+                },
+                expires_at: None,
+                revoked_at: now,
+            };
+            self.revocations.append(&[entry], now).map_err(|e| {
+                warn!(err = %e, "admin: revocation persistence failed; group unchanged");
+                revocation_persist_error(&e)
+            })?;
+        }
         let removed = self.state.delete_managed_group(&scope, revoke, &reason);
         if !removed {
             return Err(ApiError::not_found("managed group not found"));
@@ -771,6 +845,42 @@ impl AdminServer {
         let req: RevocationRequest = serde_json::from_slice(body)
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
         let reason = req.reason.as_deref().unwrap_or("revoked by admin");
+        let now = now_secs();
+
+        // Validate node targets before writing anything durable.
+        let node = if req.kind == RevocationKind::Node {
+            Some(
+                meshly_core_common::parse_endpoint_id(&req.target)
+                    .ok_or_else(|| ApiError::bad_request("invalid node_id"))?,
+            )
+        } else {
+            None
+        };
+        let target = match req.kind {
+            RevocationKind::Node => {
+                meshly_core_common::canonical_node_id(node.as_ref().expect("validated node target"))
+            }
+            RevocationKind::Scope | RevocationKind::Token => req.target.clone(),
+        };
+        let expires_at = match req.kind {
+            RevocationKind::Scope => None,
+            RevocationKind::Token | RevocationKind::Node => req.expires_at,
+        };
+        let entry = StoredRevocation {
+            kind: req.kind,
+            target,
+            reason: reason.to_string(),
+            expires_at,
+            revoked_at: now,
+        };
+
+        // Persist before applying: a failed write leaves live state unchanged
+        // and returns an error instead of pretending the revocation is active.
+        self.revocations.append(&[entry], now).map_err(|e| {
+            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+            revocation_persist_error(&e)
+        })?;
+
         match req.kind {
             RevocationKind::Scope => {
                 self.state.revoke_scope(&req.target, reason);
@@ -782,15 +892,21 @@ impl AdminServer {
             }
             RevocationKind::Token => {
                 self.state.revoke_token(&req.target, reason, req.expires_at);
-                let kicked = self.state.kick_scope(&req.target);
+                // A `jti` targets verified sessions; a legacy token target is
+                // a scope key, so kick both shapes in one pass without
+                // double-counting.
+                let mut jtis = std::collections::HashSet::new();
+                let mut scopes = std::collections::HashSet::new();
+                jtis.insert(req.target.as_str());
+                scopes.insert(req.target.as_str());
+                let kicked = self.state.kick_tokens_and_scopes(&jtis, &scopes);
                 Ok(json_response(
                     StatusCode::OK,
                     json!({"ok": true, "kicked": kicked}),
                 ))
             }
             RevocationKind::Node => {
-                let node = meshly_core_common::parse_endpoint_id(&req.target)
-                    .ok_or_else(|| ApiError::bad_request("invalid node_id"))?;
+                let node = node.expect("validated node target");
                 self.state.revoke_node(node, reason, req.expires_at);
                 let kicked = self.state.kick_node(node, None);
                 Ok(json_response(
@@ -799,6 +915,18 @@ impl AdminServer {
                 ))
             }
         }
+    }
+}
+
+/// Map a durable-store write failure to a fixed API error code: an over-cap
+/// table is `revocation_store_full`, any other I/O/parse failure is
+/// `persist_failed`.
+fn revocation_persist_error(e: &anyhow::Error) -> ApiError {
+    let text = format!("{e:#}");
+    if text.contains("maximum") || text.contains("exceed") {
+        ApiError::internal("revocation_store_full")
+    } else {
+        ApiError::internal("persist_failed")
     }
 }
 

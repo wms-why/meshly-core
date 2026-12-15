@@ -628,16 +628,19 @@ impl HttpConfig {
 
 /// Server-side: one row of the per-endpoint limit table (`[[publish]]`).
 ///
-/// v1 does not use these rows as an allow-list — any group member may publish
-/// its own service. They exist so an operator can clamp a specific endpoint
-/// once its uuid is known.
+/// Under `publish_admission = "open"` these rows only clamp per-endpoint
+/// limits; under `"allowlist"` they are also the admission key, so a uuid is
+/// publishable only when listed here (and, when `provider` is set, only from
+/// that NodeID).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishPolicyConfig {
     /// Public uuid (canonical lowercase v4, 36 chars).
     pub uuid: String,
-    /// Provider NodeID this row was written for. Parsed and validated, but
-    /// v1 does not gate the publish on it.
+    /// Provider NodeID this row is bound to. When set, `Publish` is admitted
+    /// only if the caller's NodeID matches exactly under
+    /// `publish_admission = "allowlist"`; `None` allows any provider in the
+    /// group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Concurrent in-flight requests for this uuid.
@@ -1523,8 +1526,14 @@ group_token = "tok"
                 "expose",
                 "[[expose]]\nname = \"web\"\nlocal_addr = \"127.0.0.1:8080\"",
             ),
-            ("static", "[[static]]\nname = \"files\"\nroot_dir = \"/tmp\""),
-            ("ssh", "[[ssh]]\nname = \"home\"\nlocal_addr = \"127.0.0.1:22\""),
+            (
+                "static",
+                "[[static]]\nname = \"files\"\nroot_dir = \"/tmp\"",
+            ),
+            (
+                "ssh",
+                "[[ssh]]\nname = \"home\"\nlocal_addr = \"127.0.0.1:22\"",
+            ),
             (
                 "consume",
                 "[[consume]]\nname = \"db\"\nlocal_bind = \"127.0.0.1:3307\"",
@@ -1597,7 +1606,6 @@ group_token = "legacy-token-must-not-leak"
         let cfg = ServerConfig::load_from_str(POLICY_SERVER).unwrap();
         assert!(format!("{cfg:?}").contains("PolicyConfig"));
     }
-
 
     // -- public HTTP ingress and `[[publish]]` -----------------------------
 
@@ -1806,8 +1814,11 @@ discovery_payload_path = "{}"
 
         // A payload that is not a v1 document is rejected at load time, before
         // any client can be handed an unusable document.
-        std::fs::write(&path, br#"{"version":2,"generated_at":1,"default_server_id":"a","servers":[]}"#)
-            .unwrap();
+        std::fs::write(
+            &path,
+            br#"{"version":2,"generated_at":1,"default_server_id":"a","servers":[]}"#,
+        )
+        .unwrap();
         let err = ServerConfig::load_from_str(&body("")).unwrap_err();
         assert!(err.to_string().contains("discovery_payload_path"), "{err}");
 
@@ -2366,8 +2377,6 @@ capabilities = ["mesh"]
         }
     }
 
-
-
     // -- offline licence ---------------------------------------------------
 
     #[test]
@@ -2448,8 +2457,8 @@ mode = "managed"
 
     #[test]
     fn admin_defaults_apply_without_an_admin_section() {
-        let cfg =
-            ServerConfig::load_from_str("[[group]]\nname = \"home\"\ngroup_token = \"t\"\n").unwrap();
+        let cfg = ServerConfig::load_from_str("[[group]]\nname = \"home\"\ngroup_token = \"t\"\n")
+            .unwrap();
         assert!(cfg.admin.is_none());
         let default = AdminConfig::default();
         assert!(default.local_enabled());
@@ -2461,8 +2470,9 @@ mode = "managed"
 
     #[test]
     fn admin_local_listen_must_be_loopback() {
-        let err = ServerConfig::load_from_str(&server_with_admin("local_listen = \"0.0.0.0:9000\""))
-            .unwrap_err();
+        let err =
+            ServerConfig::load_from_str(&server_with_admin("local_listen = \"0.0.0.0:9000\""))
+                .unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("loopback"), "msg: {s}"),
             other => panic!("unexpected {other:?}"),
@@ -2514,8 +2524,9 @@ mode = "managed"
 
     #[test]
     fn admin_trusted_cidrs_are_validated() {
-        let err = ServerConfig::load_from_str(&server_with_admin("trusted_cidrs = [\"not-a-cidr\"]"))
-            .unwrap_err();
+        let err =
+            ServerConfig::load_from_str(&server_with_admin("trusted_cidrs = [\"not-a-cidr\"]"))
+                .unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("trusted_cidrs"), "msg: {s}"),
             other => panic!("unexpected {other:?}"),
