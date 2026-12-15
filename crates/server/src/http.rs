@@ -1572,10 +1572,42 @@ const HOP_BY_HOP: [&str; 7] = [
 ];
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    // RFC 7230 §6.1: `Connection` names additional hop-by-hop headers for
+    // this hop. Collect them before removing `Connection` itself; names are
+    // case-insensitive and may be split across several `Connection` values.
+    let mut dynamic = Vec::new();
+    for value in headers.get_all(CONNECTION) {
+        let Ok(text) = value.to_str() else { continue };
+        for token in text.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(token.to_ascii_lowercase().as_bytes()) {
+                dynamic.push(name);
+            }
+        }
+    }
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
     headers.remove("upgrade");
+    for name in dynamic {
+        headers.remove(name);
+    }
+}
+
+/// All comma-separated tokens from every value of `name`, in wire order.
+fn comma_separated_header_tokens(headers: &HeaderMap, name: &str) -> Vec<String> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn set_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
@@ -1600,24 +1632,23 @@ fn rewrite_upstream_headers(
 ) {
     strip_hop_by_hop(headers);
 
-    // X-Forwarded-For: append, preserving any chain an upstream proxy set.
-    // The visitor can spoof this; `source_ip` itself comes from
-    // `CF-Connecting-IP` or the TCP peer, so a backend that trusts the last
-    // entry gets the honest value.
-    let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        Some(existing) if !existing.is_empty() => format!("{existing}, {source_ip}"),
-        _ => source_ip.to_string(),
-    };
-    set_header(headers, "x-forwarded-for", &xff);
-    // `x-forwarded-proto`: keep the trusted proxy's value (it is the only
-    // party that saw the visitor's TLS), overwrite anything else. A plaintext
-    // loopback hop would otherwise rewrite `https` to `http` and break
-    // backends that build absolute URLs from this header.
-    let inbound_proto_present = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| !v.trim().is_empty());
-    if !(trusted_proxy && inbound_proto_present) {
+    // X-Forwarded-For: merge every value the upstream sent (header lists may
+    // arrive as several lines), then append. The visitor can spoof the prefix;
+    // `source_ip` itself comes from `CF-Connecting-IP` or the TCP peer, so a
+    // backend that trusts the last entry gets the honest value.
+    let mut xff_tokens = comma_separated_header_tokens(headers, "x-forwarded-for");
+    xff_tokens.push(source_ip.to_string());
+    set_header(headers, "x-forwarded-for", &xff_tokens.join(", "));
+    // `x-forwarded-proto`: a trusted proxy is the only party that saw the
+    // visitor's TLS, and its own value is the last one in the chain. Take the
+    // last token across every line; an untrusted peer could only be spoofing,
+    // so it always gets the listener's scheme. A plaintext loopback hop would
+    // otherwise rewrite `https` to `http` and break backends that build
+    // absolute URLs from this header.
+    let proto_tokens = comma_separated_header_tokens(headers, "x-forwarded-proto");
+    if trusted_proxy && let Some(last) = proto_tokens.last() {
+        set_header(headers, "x-forwarded-proto", last);
+    } else {
         set_header(headers, "x-forwarded-proto", scheme);
     }
     set_header(headers, "x-forwarded-host", public_host);
@@ -1835,6 +1866,71 @@ mod tests {
         assert!(headers.get(CONNECTION).is_none());
         assert!(headers.get("keep-alive").is_none());
         assert_eq!(headers["x-custom"], "ok");
+    }
+
+    #[test]
+    fn connection_listed_headers_are_stripped_case_insensitively() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Foo, x-bar"),
+        );
+        headers.append(CONNECTION, HeaderValue::from_static("X-Baz"));
+        headers.insert("x-foo", HeaderValue::from_static("drop me"));
+        headers.insert("x-bar", HeaderValue::from_static("drop me too"));
+        headers.insert("x-baz", HeaderValue::from_static("drop me as well"));
+        headers.insert("x-keep", HeaderValue::from_static("ok"));
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get(CONNECTION).is_none());
+        assert!(headers.get("x-foo").is_none());
+        assert!(headers.get("x-bar").is_none());
+        assert!(headers.get("x-baz").is_none());
+        assert_eq!(headers["x-keep"], "ok");
+    }
+
+    #[test]
+    fn multi_valued_forwarded_headers_are_merged() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.6"));
+        headers.append("x-forwarded-proto", HeaderValue::from_static("http"));
+        headers.append(
+            "x-forwarded-proto",
+            HeaderValue::from_static("https, http"),
+        );
+        rewrite_upstream_headers(
+            &mut headers,
+            "192.0.2.40".parse().unwrap(),
+            "http",
+            "public.example",
+            true,
+        );
+        assert_eq!(headers.get_all("x-forwarded-for").iter().count(), 1);
+        assert_eq!(
+            headers["x-forwarded-for"],
+            "203.0.113.9, 198.51.100.6, 192.0.2.40"
+        );
+        assert_eq!(headers.get_all("x-forwarded-proto").iter().count(), 1);
+        assert_eq!(
+            headers["x-forwarded-proto"], "http",
+            "a trusted proxy's last proto token wins"
+        );
+    }
+
+    #[test]
+    fn multi_valued_forwarded_proto_from_untrusted_peer_is_replaced() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
+        rewrite_upstream_headers(
+            &mut headers,
+            "192.0.2.40".parse().unwrap(),
+            "http",
+            "public.example",
+            false,
+        );
+        assert_eq!(headers.get_all("x-forwarded-proto").iter().count(), 1);
+        assert_eq!(headers["x-forwarded-proto"], "http");
     }
 
     #[test]

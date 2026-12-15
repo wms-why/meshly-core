@@ -697,6 +697,66 @@ async fn shutdown_engine(
     endpoint.close().await;
 }
 
+/// How the endpoint reaches peers: the public n0 mesh, or an isolated custom
+/// relay with none of n0's DNS/pkarr discovery.
+///
+/// An explicit custom relay (`[server].relay_url`, or one supplied by the
+/// control-plane document) is the operator saying "this mesh lives on that
+/// relay". Installing `presets::N0` anyway would still publish to and resolve
+/// through `iroh.link` and contact n0's production DERP servers, which breaks
+/// air-gapped and intranet deployments and leaks metadata. The default path
+/// (no custom relay) keeps `presets::N0` unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndpointNetworkMode {
+    PublicN0,
+    CustomRelay(iroh::RelayUrl),
+}
+
+impl EndpointNetworkMode {
+    fn for_relay(relay_url: Option<&str>) -> Result<Self> {
+        match relay_url {
+            None => Ok(Self::PublicN0),
+            Some(raw) => {
+                let relay: iroh::RelayUrl = raw
+                    .parse()
+                    .with_context(|| format!("parse custom relay URL {raw:?}"))?;
+                Ok(Self::CustomRelay(relay))
+            }
+        }
+    }
+
+    fn uses_n0_preset(&self) -> bool {
+        matches!(self, Self::PublicN0)
+    }
+
+    /// The relay mode this network config installs, `None` when the n0
+    /// preset's own default mode applies.
+    fn relay_mode(&self) -> Option<iroh::RelayMode> {
+        match self {
+            Self::PublicN0 => None,
+            Self::CustomRelay(relay) => Some(iroh::RelayMode::Custom(iroh::RelayMap::from(
+                relay.clone(),
+            ))),
+        }
+    }
+
+    fn endpoint_builder(&self, secret_key: iroh::SecretKey) -> iroh::endpoint::Builder {
+        // `Minimal` sets only the crypto provider: no pkarr publisher/resolver
+        // and no n0 DNS lookup. `relay_mode` then installs the single
+        // configured relay.
+        let builder = if self.uses_n0_preset() {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal)
+        };
+        let builder = match self.relay_mode() {
+            Some(mode) => builder.relay_mode(mode),
+            None => builder,
+        };
+        builder.secret_key(secret_key)
+    }
+}
+
 async fn run_inner(
     config: ClientConfig,
     auth: crate::auth::AuthCredential,
@@ -750,7 +810,12 @@ async fn run_inner(
         })
         .await;
 
-    let mut endpoint_builder = Endpoint::builder(presets::N0).secret_key(secret_key);
+    let network_mode = EndpointNetworkMode::for_relay(control_plane.relay_url.as_deref())?;
+    info!(
+        isolated_relay = !network_mode.uses_n0_preset(),
+        "endpoint discovery mode configured"
+    );
+    let mut endpoint_builder = network_mode.endpoint_builder(secret_key);
     if let Some(lookup) = address_lookup {
         endpoint_builder = endpoint_builder.address_lookup(lookup);
     }
@@ -1262,4 +1327,35 @@ mod tests {
             "status must report the refreshed source"
         );
     }
+    #[test]
+    fn explicit_relay_uses_an_isolated_custom_relay_mode() {
+        let mode = EndpointNetworkMode::for_relay(Some("https://relay.example.com"))
+            .expect("parse custom relay");
+        assert!(!mode.uses_n0_preset(), "must not install presets::N0");
+        assert!(matches!(mode, EndpointNetworkMode::CustomRelay(_)));
+        let relay_mode = mode.relay_mode().expect("custom relay mode");
+        match relay_mode {
+            iroh::RelayMode::Custom(map) => {
+                let urls = map.urls::<Vec<iroh::RelayUrl>>();
+                assert_eq!(urls.len(), 1);
+                assert_eq!(urls[0].as_str(), "https://relay.example.com/");
+                assert!(!map.is_empty());
+            }
+            other => panic!("expected RelayMode::Custom, got {other:?}"),
+        }
+        // The builder path must actually select Minimal + custom mode.
+        let builder = mode.endpoint_builder(iroh::SecretKey::from_bytes(&[9u8; 32]));
+        let rendered = format!("{builder:?}");
+        assert!(rendered.contains("relay.example.com"), "{rendered}");
+        assert!(!rendered.contains("iroh.link"), "{rendered}");
+    }
+
+    #[test]
+    fn default_endpoint_keeps_the_n0_preset() {
+        let mode = EndpointNetworkMode::for_relay(None).expect("default mode");
+        assert!(mode.uses_n0_preset(), "default path keeps presets::N0");
+        assert!(matches!(mode, EndpointNetworkMode::PublicN0));
+        assert!(mode.relay_mode().is_none());
+    }
+
 }

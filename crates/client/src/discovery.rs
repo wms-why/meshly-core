@@ -120,7 +120,8 @@ impl ResolvedControlPlane {
     /// A server without hints dials exactly as before (identity only, resolved
     /// through n0's DNS/pkarr); the hints are purely an accelerator for a
     /// self-hosted server that is reachable by IP before its relay/DNS view
-    /// converges.
+    /// converges. A custom relay URL also switches the endpoint to an isolated
+    /// `RelayMode::Custom` with no n0 DNS/pkarr discovery.
     pub fn endpoint_addr(&self) -> Result<iroh::EndpointAddr> {
         use iroh::TransportAddr;
         let id = self.endpoint_id()?;
@@ -263,7 +264,9 @@ async fn resolve_via_http(
                 } else {
                     selection.addrs
                 },
-                relay_url: selection.relay_url.or_else(|| target.relay_url.clone()),
+                // An operator-configured relay is authoritative: discovery must
+                // not redirect an isolated client to a relay it was not told to trust.
+                relay_url: target.relay_url.clone().or_else(|| selection.relay_url.clone()),
                 region: target.region.clone(),
             });
         }
@@ -326,7 +329,9 @@ async fn resolve_via_http(
         } else {
             selection.addrs
         },
-        relay_url: selection.relay_url.or_else(|| target.relay_url.clone()),
+        // An operator-configured relay is authoritative: discovery must
+        // not redirect an isolated client to a relay it was not told to trust.
+        relay_url: target.relay_url.clone().or_else(|| selection.relay_url.clone()),
         region: target.region.clone(),
     })
 }
@@ -663,6 +668,30 @@ mod tests {
             Some("https://relay.example.com")
         );
         assert_eq!(resolved.trust, TrustStatus::TofuMatched);
+    }
+
+    #[cfg(feature = "discovery")]
+    #[tokio::test]
+    async fn an_explicit_config_relay_wins_over_the_discovery_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join(SERVER_CACHE_FILE);
+        let server = node_id(4);
+
+        let mut cache = ServerCache::default();
+        cache.record("http://127.0.0.1:1", cached_entry(&server, Some("\"abc\"")));
+        cache.save(&cache_path).unwrap();
+
+        let mut target = unreachable_target();
+        target.relay_url = Some("https://configured-relay.example.com".into());
+        let resolved = resolve_with(&target, &options(&cache_path))
+            .await
+            .expect("cached fallback");
+        assert_eq!(
+            resolved.relay_url.as_deref(),
+            Some("https://configured-relay.example.com"),
+            "the configured relay must win over the document's relay"
+        );
+        assert_eq!(resolved.endpoint_addr().unwrap().addrs.len(), 2);
     }
 
     #[cfg(feature = "discovery")]

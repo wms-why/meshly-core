@@ -284,6 +284,9 @@ pub struct DiscoveryServerEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addrs: Vec<SocketAddr>,
     /// Optional custom iroh relay URL.
+    ///
+    /// When set, clients use only this relay (`RelayMode::Custom`) and disable
+    /// n0's public DNS/pkarr discovery and DERP serving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
 }

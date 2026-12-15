@@ -1,0 +1,115 @@
+//! Regression checks for the architectural gate script (`scripts/check-arch.sh`).
+//!
+//! The gate must scan `deploy/`, `examples/` and `scripts/` for phase tags and
+//! hardcoded default origins, while staying quiet on legitimate 64-char hex
+//! NodeID test data. Each case runs the real script in an isolated fixture
+//! repository so the behaviour is verified rather than grepped.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("locate repository root")
+}
+
+fn fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    for sub in ["crates", "docs", "deploy", "examples", "scripts"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    fs::write(root.join("Cargo.lock"), "").unwrap();
+    fs::write(root.join("AGENTS.md"), "").unwrap();
+    fs::copy(
+        repo_root().join("scripts/check-arch.sh"),
+        root.join("scripts/check-arch.sh"),
+    )
+    .unwrap();
+    // Legitimate 64-char hex test vectors in every scanned directory: the
+    // phase-tag and default-origin gates must not fire on them.
+    let node_id = "0123456789abcdef".repeat(4);
+    assert_eq!(node_id.len(), 64);
+    fs::write(
+        root.join("deploy/node-id.toml"),
+        format!("node_id = \"{node_id}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("examples/node-id.toml"),
+        format!("node_id = \"{node_id}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/fixture.sh"),
+        format!("# node_id={node_id}\n"),
+    )
+    .unwrap();
+    (dir, root)
+}
+
+fn run_gate(root: &Path) -> Output {
+    Command::new("bash")
+        .arg(root.join("scripts/check-arch.sh"))
+        .current_dir(root)
+        .output()
+        .expect("run check-arch.sh")
+}
+
+fn combined(out: &Output) -> String {
+    format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn clean_fixture_with_64_hex_node_ids_passes() {
+    let (_dir, root) = fixture();
+    let out = run_gate(&root);
+    assert!(out.status.success(), "{}", combined(&out));
+}
+
+#[test]
+fn phase_tags_are_rejected_in_deploy_examples_and_scripts() {
+    for dir in ["deploy", "examples", "scripts"] {
+        let (_dir, root) = fixture();
+        let bad = root.join(dir).join("phase-tag.txt");
+        // Build the tag dynamically so this test file itself stays clean
+        // under R2 while the fixture exercises the gate.
+        fs::write(&bad, format!("old phase {}{} marker\n", 'P', 3)).unwrap();
+        let out = run_gate(&root);
+        assert!(
+            !out.status.success(),
+            "a phase tag under {dir}/ must fail the gate:\n{}",
+            combined(&out)
+        );
+        let rendered = combined(&out);
+        assert!(rendered.contains("R2"), "{dir}: {rendered}");
+    }
+}
+
+#[test]
+fn hardcoded_default_origin_is_rejected_in_deploy_examples_and_scripts() {
+    for dir in ["deploy", "examples", "scripts"] {
+        for origin in ["meshly.invalid", "meshly-server.invalid"] {
+            let (_dir, root) = fixture();
+            let bad = root.join(dir).join("default-origin.toml");
+            fs::write(&bad, format!("url = \"https://{origin}\"\n")).unwrap();
+            let out = run_gate(&root);
+            assert!(
+                !out.status.success(),
+                "a hardcoded default origin under {dir}/ must fail the gate:\n{}",
+                combined(&out)
+            );
+            let rendered = combined(&out);
+            assert!(rendered.contains("R6"), "{dir}/{origin}: {rendered}");
+        }
+    }
+}
