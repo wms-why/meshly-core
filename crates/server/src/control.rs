@@ -47,7 +47,7 @@ pub struct ControlConfig {
     /// listener terminates TLS — see `HttpConfig::public_url_scheme`.
     pub public_scheme: &'static str,
     /// Base domain of the public ingress, e.g.
-    /// `meshly-server.invalid`. `None` when the server has no `[http]`
+    /// `mesh.example.com`. `None` when the server has no `[http]`
     /// section: `Publish` is then refused with a `ControlError`, which is
     /// exactly the degradation an old server shows a new client.
     pub public_base_domain: Option<String>,

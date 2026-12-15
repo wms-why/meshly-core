@@ -1,5 +1,8 @@
 name: ci
 
+# Architectural gates live in `.github/workflows/arch-check.yml`, which has no
+# `paths-ignore` so doc-only changes still enforce R2. This workflow skips the
+# heavy Rust builds for doc-only changes (see docs/development.md §2).
 on:
   push:
     branches: [main]
@@ -27,10 +30,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # Architectural gates (AGENTS.md R1-R3). Runs before the slow jobs so a
-      # stray ALPN literal or phase tag fails in seconds instead of minutes.
-      - name: architectural gates
-        run: ./scripts/check-arch.sh
       - run: cargo test --workspace --locked
       # R5: embedders build these crates with `default-features = false`, so the
       # non-default feature sets have to compile on their own — including every
@@ -48,6 +47,8 @@ jobs:
           cargo check --locked -p meshly-core-client --no-default-features --all-targets
           cargo check --locked -p meshly-core-client --no-default-features --features pair-image --all-targets
           cargo check --locked -p meshly-core-client --no-default-features --features cli --all-targets
+          # The reduced-feature common set is clippy-clean too, not just check-clean.
+          cargo clippy --locked -p meshly-core-common --no-default-features --all-targets -- -D warnings
       # R4: every target — unit tests, integration tests, benches and the
       # binaries — must be clippy-clean. `--all-targets` is what keeps test
       # scaffolding from rotting behind a green `cargo test`.
@@ -60,17 +61,23 @@ jobs:
   # broken Windows zip extractor once shipped a red v0.1.1 release run. Checking
   # the other targets on every push is cheap next to that.
   check-windows:
-    name: check (windows)
+    name: clippy & test (windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --workspace --all-targets
+        with:
+          components: clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked -p meshly-core-common -p meshly-core-client
 
   check-macos:
-    name: check (macos)
+    name: clippy & test (macos)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --workspace --all-targets
+        with:
+          components: clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked -p meshly-core-common -p meshly-core-client

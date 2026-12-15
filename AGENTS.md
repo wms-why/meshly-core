@@ -24,13 +24,15 @@ so an accidental default change breaks a test instead of a deployment.)
 cargo build --workspace
 cargo test  --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-./scripts/check-arch.sh            # R1-R3 gates (CI runs this first)
+./scripts/check-arch.sh            # R1-R3, R6, R7 gates (arch-check workflow runs on every push)
 ```
 
-CI (`.github/workflows/ci.yml`) runs `check-arch.sh`, `cargo test`, the R5
-feature matrix and `cargo clippy --all-targets` on Linux, plus `cargo check
---all-targets` on Windows and macOS — keep the cross-target jobs, because a
-`#[cfg(windows)]` path is invisible on Linux.
+CI runs `check-arch.sh` in `.github/workflows/arch-check.yml` on every push
+(no `paths-ignore`, so doc-only changes still enforce R2).
+`.github/workflows/ci.yml` runs `cargo test`, the R5 feature matrix and `cargo
+clippy --all-targets` on Linux, plus clippy and the fast library tests on
+Windows and macOS — keep the cross-target jobs, because a `#[cfg(windows)]`
+path is invisible on Linux.
 
 ## Version lines
 
@@ -75,7 +77,7 @@ on any occurrence. Tests use library targets instead: `meshly_core_server`,
 (development-phase numbering) means nothing to a reader or a future agent. Write
 the domain term — "node groups", "local policy", "offline licence", "admin
 control plane", "managed auth". `check-arch.sh` fails on any occurrence in
-`crates/`, `AGENTS.md` or `docs/`.
+`crates/`, `AGENTS.md`, `docs/`, `deploy/`, `examples/` or `scripts/`.
 
 **R3 — ALPN bytes have one source of truth.** `crates/common/src/alpn.rs` is the
 only place a `meshly-core/` ALPN is constructed. Everywhere else calls
@@ -89,6 +91,18 @@ A hardcoded literal is a CI error. Do not change the bytes themselves.
 `--no-default-features` on `meshly-core-common`, each `common` feature alone,
 and `meshly-core-client` with `pair-image`/`cli` — plus clippy on that set;
 embedders take `default-features = false`, new deps go behind their feature.
+
+**R6 — default origins have one source.** `meshly.invalid` and
+`meshly-server.invalid` may only be spelled in
+`crates/common/src/defaults.rs` (and integration tests under
+`crates/*/tests/`). Everywhere else — including `deploy/`, `examples/` and
+`scripts/` — uses `DEFAULT_SERVER_URL` / `DEFAULT_WEB_URL`, an env override, or
+a generic placeholder such as `mesh.example.com`.
+
+**R7 — pure-Rust `ring` TLS crypto.** `Cargo.lock` must not contain
+`aws-lc-rs` or `aws-lc-sys`. Depend on `rustls` / `tokio-rustls` with
+`default-features = false` and the `ring` feature, so the musl and cross
+release matrix stays free of the C/CMake TLS stack.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's

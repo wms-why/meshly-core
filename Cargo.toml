@@ -76,11 +76,12 @@ bytes = "1"
 # backend-facing HTTP/1.1; `hyper-util` supplies the tokio adapter and timer
 # the timeout knobs need. `tokio-rustls` is only an async adapter over the
 # **same** `rustls`+`ring` stack iroh already builds — not a second TLS
-# implementation. Keep `aws-lc-rs` out (see `common/src/update.rs`).
+# implementation. Its default features enable `aws-lc-rs`, so opt into `ring`
+# explicitly and keep `aws-lc-rs` out (see `common/src/update.rs`).
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
 
 # Self-update (crates/common/src/update.rs)

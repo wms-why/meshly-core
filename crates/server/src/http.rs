@@ -1560,7 +1560,7 @@ fn simple(status: StatusCode, text: &'static str) -> Response<RespBody> {
 mod tests {
     use super::*;
 
-    const BASE: &str = "meshly-server.invalid";
+    const BASE: &str = "mesh.example.com";
     const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
 
     #[test]

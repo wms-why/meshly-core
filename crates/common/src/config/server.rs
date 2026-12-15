@@ -442,7 +442,7 @@ pub struct RelayRateOverride {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
-    /// Public base domain, e.g. `meshly-server.invalid`. The uuid is the
+    /// Public base domain, e.g. `mesh.example.com`. The uuid is the
     /// leftmost DNS label: `https://{uuid}.{base_domain}`.
     pub base_domain: String,
     /// Address the ingress listens on, e.g. `0.0.0.0:443`.
@@ -1623,7 +1623,7 @@ group_token = "tok"
         let cfg_str = server_with(&format!(
             r#"
 [http]
-base_domain = "meshly-server.invalid"
+base_domain = "mesh.example.com"
 listen = "0.0.0.0:443"
 tls_cert = "/etc/meshly/origin.crt"
 tls_key = "/etc/meshly/origin.key"
@@ -1639,7 +1639,7 @@ idle_timeout_secs = 30
         ));
         let cfg = ServerConfig::load_from_str(&cfg_str).unwrap();
         let http = cfg.http.as_ref().expect("[http] present");
-        assert_eq!(http.base_domain, "meshly-server.invalid");
+        assert_eq!(http.base_domain, "mesh.example.com");
         assert!(http.tls_enabled());
         assert_eq!(http.scheme(), "https");
         assert_eq!(cfg.publish.len(), 1);

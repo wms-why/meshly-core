@@ -1,0 +1,21 @@
+name: arch-check
+
+# Fast, always-on architectural gates (AGENTS.md R1-R3, R6, R7). Deliberately
+# has no `paths-ignore`: doc-only PRs skip the heavy Rust builds in ci.yml, but
+# still enforce R2 (no project phase tags) on AGENTS.md, docs/ and friends.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch-check:
+    name: architectural gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: architectural gates
+        run: ./scripts/check-arch.sh

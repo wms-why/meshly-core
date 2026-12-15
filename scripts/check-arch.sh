@@ -3,10 +3,12 @@
 # Architectural gates for meshly-core. See AGENTS.md ("Architectural rules").
 #
 #   R1  no `#[path = "..."]` source includes in crates/
-#   R2  no project phase tags in crates/, AGENTS.md or docs/
+#   R2  no project phase tags in crates/, AGENTS.md, docs/, deploy/, examples/ or scripts/
 #   R3  ALPN bytes constructed only in crates/common/src/alpn.rs
+#   R6  default origins written only in crates/common/src/defaults.rs (tests excepted)
+#   R7  no aws-lc-rs / aws-lc-sys in Cargo.lock (ring-only TLS crypto)
 #
-# All three are hard gates: any hit exits non-zero.
+# These are hard gates: any hit exits non-zero.
 #
 # Works on macOS (BSD userland) and Ubuntu. Uses ripgrep when present and falls
 # back to `grep -Enr`; both are driven by the same POSIX ERE patterns.
@@ -18,7 +20,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -46,8 +48,12 @@ cd "$(dirname "$0")/.."
 PAT_R1='#\[path[[:space:]]*='
 # R2: `P` + one digit, delimited by non-identifier characters.
 PAT_PHASE='(^|[^A-Za-z0-9_])P[1-9]([^A-Za-z0-9_]|$)'
-# R3: a hardcoded ALPN byte-string literal.
-PAT_ALPN='b"meshly-core/'
+# R3: a hardcoded ALPN byte-string or string literal.
+PAT_ALPN='b"meshly-core/|"meshly-core/'
+# R6: one of the provisional default origins.
+PAT_DEFAULT_ORIGIN='meshly(-server)?\.mysoul\.fun'
+# R7: a forbidden C/CMake TLS crypto package in the dependency lock.
+PAT_AWSLC='name = "aws-lc-(rs|sys)"'
 
 have_rg=0
 if command -v rg >/dev/null 2>&1; then
@@ -99,20 +105,27 @@ fi
 
 # --- R2: no project phase tags --------------------------------------------
 
-r2_hits="$(search "$PAT_PHASE" crates AGENTS.md docs)"
+r2_hits="$(search "$PAT_PHASE" crates AGENTS.md docs deploy examples scripts)"
 r2_count="$(count_records "$r2_hits")"
 
 if [ "$r2_count" -gt 0 ]; then
     printf '%s\n' "$r2_hits" >&2
-    report_failure "FAIL: R2 found $r2_count project phase tag(s) in crates/, AGENTS.md or docs/ — use domain terms instead"
+    report_failure "FAIL: R2 found $r2_count project phase tag(s) in crates/, AGENTS.md, docs/, deploy/, examples/ or scripts/ — use domain terms instead"
 else
     printf 'ok: R2 no project phase tags\n'
 fi
 
 # --- R3: ALPN single source of truth --------------------------------------
 
+# Everything outside alpn.rs must call alpn_control() / alpn_data() /
+# alpn_for_service(). Comment lines and the unrelated config-directory paths
+# (`meshly-core/state`, `meshly-core/license.json`) are not ALPN literals.
 r3_all="$(search "$PAT_ALPN" crates)"
-r3_hits="$(printf '%s\n' "$r3_all" | grep -v '^crates/common/src/alpn\.rs:' || true)"
+r3_hits="$(printf '%s\n' "$r3_all" \
+    | grep -v '^crates/common/src/alpn\.rs:' \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
+    | grep -vE 'meshly-core/(state|license\.json|auth\.json|identity\.key)' \
+    || true)"
 r3_count="$(count_records "$r3_hits")"
 
 if [ "$r3_count" -gt 0 ]; then
@@ -120,6 +133,37 @@ if [ "$r3_count" -gt 0 ]; then
     report_failure "FAIL: R3 found $r3_count hardcoded meshly-core ALPN literal(s) outside crates/common/src/alpn.rs — use alpn_control() / alpn_data() / alpn_for_service()"
 else
     printf 'ok: R3 ALPN bytes come from crates/common/src/alpn.rs only\n'
+fi
+
+# --- R6: default origins have one source ----------------------------------
+
+# The provisional defaults may only be spelled in `common::defaults` (and in
+# integration tests under `crates/*/tests/`). Everything else goes through
+# DEFAULT_SERVER_URL / DEFAULT_WEB_URL (or the env overrides).
+r6_all="$(search "$PAT_DEFAULT_ORIGIN" crates deploy examples scripts)"
+r6_hits="$(printf '%s\n' "$r6_all" \
+    | grep -v '^crates/common/src/defaults\.rs:' \
+    | grep -vE '^crates/[^/]+/tests/' \
+    || true)"
+r6_count="$(count_records "$r6_hits")"
+
+if [ "$r6_count" -gt 0 ]; then
+    printf '%s\n' "$r6_hits" >&2
+    report_failure "FAIL: R6 found $r6_count hardcoded default origin(s) — use common::defaults::{DEFAULT_SERVER_URL, DEFAULT_WEB_URL} or a placeholder"
+else
+    printf 'ok: R6 default origins live in crates/common/src/defaults.rs only\n'
+fi
+
+# --- R7: pure-Rust ring TLS crypto ----------------------------------------
+
+r7_hits="$(search "$PAT_AWSLC" Cargo.lock)"
+r7_count="$(count_records "$r7_hits")"
+
+if [ "$r7_count" -gt 0 ]; then
+    printf '%s\n' "$r7_hits" >&2
+    report_failure "FAIL: R7 found $r7_count aws-lc package entry(ies) in Cargo.lock — keep TLS on the pure-Rust ring provider"
+else
+    printf 'ok: R7 no aws-lc-rs / aws-lc-sys in Cargo.lock\n'
 fi
 
 # --- verdict --------------------------------------------------------------

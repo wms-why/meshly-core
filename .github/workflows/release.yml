@@ -216,9 +216,10 @@ jobs:
 
       # Signs the manifest, not the archives: one signature authenticates every
       # hash in it, and `meshly update` verifies the signature before it trusts
-      # any hash. Skipped cleanly when the secret is absent so forks and older
-      # repositories keep publishing (clients then fall back to integrity-only
-      # verification and say so loudly).
+      # any hash. On the canonical repository a tag push fails closed when the
+      # signing secret is missing — official binaries reject unsigned manifests,
+      # so publishing an unsigned release would be worse than not publishing.
+      # Forks and workflow_dispatch keep the warning-only behaviour.
       - name: Sign checksums.txt (minisign)
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
@@ -226,6 +227,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${MINISIGN_PRIVATE_KEY:-}" ]; then
+            if [ "${GITHUB_REPOSITORY:-}" = "wms-why/meshly-core" ] && [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::MINISIGN_PRIVATE_KEY is not set; refusing to publish an unsigned release from the canonical repository on a tag push"
+              exit 1
+            fi
             echo "::warning::MINISIGN_PRIVATE_KEY is not set; checksums.txt is unsigned. Clients will fall back to integrity-only verification (sha256, no authenticity)."
             exit 0
           fi

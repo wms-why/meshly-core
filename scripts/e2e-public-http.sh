@@ -28,7 +28,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/debug"
 WORK="${1:-$(mktemp -d -t meshly-e2e-XXXXXX)}"
-BASE_DOMAIN="meshly-server.invalid"
+BASE_DOMAIN="mesh.example.com"
 UUID="3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
 UUID2="9c2e6f8b-1d3a-4a10-8b1d-3a5c703f2a1c"
 TLS_UUID="5c703f2a-1c9e-4b4d-8a10-9c2e6f8b1d3a"
