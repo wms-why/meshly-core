@@ -3,6 +3,10 @@
 //! Each accepted Connection runs the following sequence:
 //!
 //! 1. Read `Hello { group_token, client_info }`. Verify the token.
+//!    Authentication placement rule: a valid, non-revoked entitlement token
+//!    puts the session in the automatic account group derived from its `sub`,
+//!    ignoring `hello.group_token`; only unauthenticated nodes use the manual
+//!    `g1:` / legacy token path.
 //! 2. Reply `HelloOk { session_id }`.
 //! 3. Loop on inbound frames until the client disconnects:
 //!    - `Register { service }`  -> reply `RegisterOk` or `ControlError`
@@ -22,6 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::auth::verify_entitlement_token;
+use meshly_core_common::group::{account_group_scope, has_account_scope_prefix};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
@@ -111,6 +116,27 @@ impl ControlHandler {
             .clone()
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| hello.client_info.clone());
+
+        // The `u1:` namespace is reserved for automatic account groups and
+        // must never be accepted as a client-supplied manual `group_token`,
+        // authenticated or not.
+        if has_account_scope_prefix(&hello.group_token) {
+            warn!(
+                remote = %remote.fmt_short(),
+                "control hello rejected: account group scope is reserved"
+            );
+            let _ = Frame::ControlError {
+                code: meshly_core_common::protocol::CONTROL_ERR_UNKNOWN_GROUP,
+                reason: "account group scope is reserved".into(),
+            }
+            .write_to(&mut send)
+            .await;
+            let _ = send.shutdown().await;
+            let mut buf = [0u8; 1];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), recv.read(&mut buf)).await;
+            return Ok(());
+        }
         // Gate 1: admit the session with the current capability snapshot.
         // `accept_session` runs `PolicyEngine::decide` under its write lock,
         // so the session quota is atomic with the insert. Capabilities never
@@ -165,6 +191,15 @@ impl ControlHandler {
         };
         let authenticated = session_auth.is_some();
 
+        // Placement: an authenticated session belongs to its account group
+        // (derived from the verified `sub`, ignoring any manual group token);
+        // an unauthenticated session keeps the manual `g1:` / legacy token
+        // path. An empty `group_token` is therefore fine when auth succeeds.
+        let group_scope = match &session_auth {
+            Some(auth) => account_group_scope(&auth.user_id),
+            None => hello.group_token.clone(),
+        };
+
         // Provider capability negotiation: a client that serves many data
         // streams on one QUIC connection says so in `Hello`; a legacy client
         // omits the field and the server keeps dialing one connection per
@@ -175,7 +210,7 @@ impl ControlHandler {
             .any(|c| c == CAPABILITY_MULTI_STREAM);
 
         let lease = match self.state.accept_session_with_auth(
-            &hello.group_token,
+            &group_scope,
             remote,
             node_label.clone(),
             caps,
@@ -191,7 +226,7 @@ impl ControlHandler {
                     self.audit.record_denial(
                         DenialEntry::new("session_denied", reason)
                             .node(&node)
-                            .scope(&hello.group_token)
+                            .scope(&group_scope)
                             .detail(&reject.reason),
                     );
                 }
@@ -303,7 +338,7 @@ impl ControlHandler {
                         .await?;
                 }
                 Frame::Subscribe(sub) => {
-                    Self::handle_subscribe(group.as_ref(), &sub, &mut s).await?;
+                    Self::handle_subscribe(&self.state, group.as_ref(), &sub, &mut s).await?;
                 }
                 Frame::Heartbeat => {
                     group.record_heartbeat(remote);
@@ -570,11 +605,12 @@ impl ControlHandler {
     }
 
     async fn handle_subscribe(
+        state: &Arc<ServerState>,
         group: &Group,
         sub: &Subscribe,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match group.lookup_service(&sub.service) {
+        match state.resolve_service(&sub.service, &group.scope_key) {
             Some(provider) => {
                 let provider_str = meshly_core_common::canonical_node_id(&provider);
                 info!(service = %sub.service, provider = %provider_str,
@@ -601,10 +637,12 @@ impl ControlHandler {
         Ok(())
     }
 
-    /// `Discover`: answer with this group's online peers and their services.
+    /// `Discover`: answer with the session group's online peers and their
+    /// services (the group directory).
     ///
-    /// Only the session's own group is consulted; a peer never learns about
-    /// any other group, public uuid, or password.
+    /// For an account group membership is automatic; for a manual group any
+    /// holder of the same scope key sees the same directory. No other group,
+    /// public uuid, or password ever leaks through it.
     async fn handle_discover(
         state: &Arc<ServerState>,
         group: &Group,

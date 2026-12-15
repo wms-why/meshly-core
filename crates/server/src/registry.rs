@@ -12,6 +12,9 @@
 //! - `Adhoc` — created on the first `Hello` for an unknown `scope_key` when
 //!   `[groups].allow_adhoc = true`, and atomically reclaimed when its last
 //!   session drops.
+//! - `Account` — created on demand for a verified entitlement `sub`'s derived
+//!   `u1:` scope key, and atomically reclaimed like an ad-hoc group when its
+//!   last session drops.
 //!
 //! Admission and reclamation both take the **same write lock**, which is what
 //! makes "create if absent" and "reclaim when empty" race-free: a `Hello`
@@ -31,7 +34,10 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use iroh::{EndpointId, SecretKey};
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
-use meshly_core_common::group::{is_derived_scope_key, redact_scope_key};
+use meshly_core_common::group::{
+    account_group_scope, has_account_scope_prefix, is_account_scope_key, is_derived_scope_key,
+    redact_scope_key,
+};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{Capability, CapabilitySet, Decision, DenyReason};
 use meshly_core_common::protocol::{
@@ -52,6 +58,8 @@ use crate::pool::ProviderConnPool;
 /// effectively unguessable `scope_key`. Logs and `--status` show
 /// `adhoc:<first 10 chars>` instead of the full key.
 const ADHOC_DISPLAY_PREFIX: &str = "adhoc:";
+/// Display prefix used for automatic account groups.
+const ACCOUNT_DISPLAY_PREFIX: &str = "account:";
 
 /// Declared capacity of one group's service table. A `Register` for a new
 /// service at the cap is refused (fail closed) instead of growing the map.
@@ -170,6 +178,8 @@ pub enum GroupKind {
     Static,
     /// Created on demand for an unknown `scope_key`.
     Adhoc,
+    /// Created on demand from a verified entitlement account `sub`.
+    Account,
 }
 
 impl GroupKind {
@@ -178,6 +188,7 @@ impl GroupKind {
         match self {
             GroupKind::Static => "static",
             GroupKind::Adhoc => "adhoc",
+            GroupKind::Account => "account",
         }
     }
 }
@@ -597,6 +608,24 @@ impl ServerState {
             });
         }
 
+        // The `u1:` namespace is reserved for account groups. The only way
+        // to enter one is a verified entitlement whose `sub` derives exactly
+        // that scope; a raw `group_token` is rejected by `control.rs` and an
+        // internal caller cannot forge one here.
+        let is_account = is_account_scope_key(scope_key);
+        if has_account_scope_prefix(scope_key) {
+            let matches_auth = auth
+                .as_ref()
+                .is_some_and(|a| account_group_scope(&a.user_id) == scope_key);
+            if !is_account || !matches_auth {
+                return Err(SessionReject {
+                    code: CONTROL_ERR_UNKNOWN_GROUP,
+                    reason: "account group scope is reserved".into(),
+                    deny_reason: None,
+                });
+            }
+        }
+
         if let Some(group) = inner.groups.get(scope_key) {
             let is_new_session = !group.sessions.contains_key(&node);
             if is_new_session {
@@ -606,6 +635,31 @@ impl ServerState {
                 group.install_session(node, node_label, caps, auth, supports_multi_stream);
             return Ok(SessionLease {
                 group: group.clone(),
+                session_id,
+                cancel,
+            });
+        }
+
+        // Account groups are created on demand from a verified entitlement,
+        // independent of the client-controlled ad-hoc policy. They are not
+        // static and not admin-managed, and are reclaimed when their last
+        // session ends just like ad-hoc groups.
+        if is_account {
+            decide_new_session(policy, &inner, scope_key, node, &caps)?;
+            let group = Group::new(
+                scope_key.to_string(),
+                account_display_name(scope_key),
+                GroupKind::Account,
+            );
+            let (session_id, cancel) =
+                group.install_session(node, node_label, caps, auth, supports_multi_stream);
+            inner.groups.insert(scope_key.to_string(), group.clone());
+            tracing::info!(
+                group = %group.display_name(),
+                "account group created on first authenticated hello"
+            );
+            return Ok(SessionLease {
+                group,
                 session_id,
                 cancel,
             });
@@ -678,26 +732,67 @@ impl ServerState {
             .unwrap_or(0)
     }
 
+    /// Number of live account groups (for status and tests).
+    pub fn account_group_count(&self) -> usize {
+        self.inner
+            .read()
+            .map(|i| {
+                i.groups
+                    .values()
+                    .filter(|g| g.kind() == GroupKind::Account)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// Resolve a service name within a group, returning the provider's
     /// endpoint id (None if the service is not currently registered).
     ///
-    /// Production subscribe goes through [`Group::lookup_service`] on the
-    /// already-authenticated group; this keyed form is for tooling/tests.
+    /// Production subscribe goes through [`ServerState::resolve_service`],
+    /// which searches all groups; this keyed form is for tooling/tests.
     #[allow(dead_code)]
     pub fn lookup_service(&self, group_key: &str, service: &str) -> Option<EndpointId> {
         self.group(group_key)?.lookup_service(service)
     }
 
+    /// Resolve `service` across **all** groups (exposure is not bound to a
+    /// group). Deterministic rule: prefer the caller's `preferred_scope_key`
+    /// group when it holds a live provider for the service, otherwise scan
+    /// the remaining groups in ascending `scope_key` order and pick the first
+    /// live provider.
+    ///
+    /// Only a provider with a live control session in the owning group is
+    /// eligible; orphaned service records are ignored.
+    pub fn resolve_service(&self, service: &str, preferred_scope_key: &str) -> Option<EndpointId> {
+        let inner = self.inner.read().ok()?;
+        if let Some(group) = inner.groups.get(preferred_scope_key)
+            && let Some(provider) = live_service_provider(group, service)
+        {
+            return Some(provider);
+        }
+        let mut others: Vec<(&String, &Arc<Group>)> = inner
+            .groups
+            .iter()
+            .filter(|(key, _)| key.as_str() != preferred_scope_key)
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(b.0));
+        others
+            .into_iter()
+            .find_map(|(_, group)| live_service_provider(group, service))
+    }
+
     /// Resolve a relay target safely.
     ///
-    /// Returns the shared `scope_key` only when **both** hold in one group:
-    /// the consumer has an active control session there, and `service` is
-    /// registered there by exactly `provider`.
+    /// Exposure is not bound to a group (decision G1): the consumer needs a
+    /// live control session in **any** group, and the requested provider must
+    /// own a live service named `service` in **any** group. Node revocation
+    /// still refuses both ends.
     ///
-    /// This replaces the old "first service with this name in any group"
-    /// lookup, which (a) routed to the wrong provider when two groups used
-    /// the same service name and (b) let a consumer reach a provider in a
-    /// group it had not joined.
+    /// The returned `scope_key` is the consumer's session group, because the
+    /// relay policy gate (capabilities/auth/cancellation) belongs to that
+    /// session. When the consumer has sessions in several groups, a group
+    /// that also holds the provider's service is preferred; otherwise the
+    /// smallest `scope_key` wins so the choice is deterministic.
     pub fn verify_relay_target(
         &self,
         consumer: EndpointId,
@@ -709,19 +804,34 @@ impl ServerState {
             return None;
         }
         let inner = self.inner.read().ok()?;
-        for (scope_key, group) in inner.groups.iter() {
-            if !group.sessions.contains_key(&consumer) {
-                continue;
-            }
-            if group
-                .services
-                .get(service)
-                .is_some_and(|r| r.provider_id == provider)
+        let mut groups: Vec<(&String, &Arc<Group>)> = inner.groups.iter().collect();
+        groups.sort_by(|a, b| a.0.cmp(b.0));
+        let mut consumer_scopes: Vec<String> = groups
+            .iter()
+            .filter(|(_, group)| group.sessions.contains_key(&consumer))
+            .map(|(scope, _)| (*scope).clone())
+            .collect();
+        if consumer_scopes.is_empty() {
+            return None;
+        }
+
+        // Prefer a consumer session in the same group as the provider's
+        // service; otherwise return the first consumer session scope.
+        for scope in &consumer_scopes {
+            if let Some(group) = inner.groups.get(scope)
+                && provider_owns_service(group, provider, service)
             {
-                return Some(scope_key.clone());
+                return Some(scope.clone());
             }
         }
-        None
+        let provider_has_service = groups
+            .iter()
+            .any(|(_, group)| provider_owns_service(group, provider, service));
+        if provider_has_service {
+            Some(consumer_scopes.remove(0))
+        } else {
+            None
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1222,7 +1332,7 @@ impl ServerState {
         // expiry, which funnels through here.
         self.evict_pool_if_offline(client_id);
 
-        if group.kind() != GroupKind::Adhoc {
+        if !matches!(group.kind(), GroupKind::Adhoc | GroupKind::Account) {
             return;
         }
         // Reclaim only while holding the write lock, and only if the group is
@@ -1243,7 +1353,7 @@ impl ServerState {
             inner.groups.remove(&group.scope_key);
             tracing::info!(
                 group = %group.display_name(),
-                "ad-hoc group reclaimed: last session dropped"
+                "ephemeral group reclaimed: last session dropped"
             );
         }
     }
@@ -1504,6 +1614,31 @@ impl ServerState {
 /// `adhoc:` plus the redacted form of a scope key.
 fn adhoc_display_name(scope_key: &str) -> String {
     format!("{ADHOC_DISPLAY_PREFIX}{}", scope_key_prefix(scope_key))
+}
+
+/// `account:` plus the redacted form of an account scope key.
+fn account_display_name(scope_key: &str) -> String {
+    format!("{ACCOUNT_DISPLAY_PREFIX}{}", scope_key_prefix(scope_key))
+}
+
+/// The provider for `service` in `group`, only when that provider still has a
+/// live session in the group.
+fn live_service_provider(group: &Group, service: &str) -> Option<EndpointId> {
+    let record = group.services.get(service)?;
+    let provider = record.provider_id;
+    drop(record);
+    group
+        .sessions
+        .contains_key(&provider)
+        .then_some(provider)
+}
+
+/// Whether `provider` owns `service` in `group`.
+fn provider_owns_service(group: &Group, provider: EndpointId, service: &str) -> bool {
+    group
+        .services
+        .get(service)
+        .is_some_and(|record| record.provider_id == provider)
 }
 
 /// Redacted prefix of a `scope_key`, safe for logs and `--status`.

@@ -160,9 +160,11 @@ Request body is the bundle (also the on-disk `policy.json` shape):
 - `revoked_jtis` rejects duplicates, control characters, non-`i64` expiries and
   expiries more than ten years ahead.
 - The control plane does not manage groups and does not persist membership: a
-  group is either a static TOML `[[group]]` or an ad-hoc group created on
-  demand from a client's derived scope key. Service access is not authorized
-  by group, and scope revocation does not exist.
+  group is either a static TOML `[[group]]`, an ad-hoc manual group created on
+  demand from a client's derived scope key, or the automatic account group of
+  an authenticated user `sub` (created on demand and reclaimed when its last
+  session ends). Service access is not authorized by group, and scope
+  revocation does not exist.
 - A legacy `policy.json` carrying `groups`, `revoked_scopes` or
   `groups_declarative` is refused at startup by `deny_unknown_fields`; delete
   the file (there are no existing users and no migration).
@@ -379,7 +381,7 @@ Control-plane tags (`0x10..=0x1F`):
 | `0x18` | `CONTROL_PUBLISH_OK` | accepted, carries the public URL |
 | `0x19` | `CONTROL_UNPUBLISH` | revoke one published service |
 | `0x1A` | `CONTROL_UNPUBLISH_OK` | revoke accepted |
-| `0x1B` | `CONTROL_DISCOVER` | this group's online peers and their services |
+| `0x1B` | `CONTROL_DISCOVER` | this group's online peers and their services (group directory) |
 | `0x1C` | `CONTROL_DISCOVER_OK` | the group snapshot answering a `Discover` |
 | `0x1F` | `CONTROL_ERROR` | `{ code, message }` |
 
@@ -470,8 +472,55 @@ the connection stays open for the other consumers sharing it.
 | `7` | `AUTH_ERR_AUTH_REQUIRED` | the session must authenticate first (managed auth) |
 | `8` | `AUTH_ERR_CAPABILITY_DENIED` | policy does not grant the capability |
 
+### Group model on the QUIC control plane
+
+Only two kinds of groups remain (decisions G1/G2):
+
+- **Account group (automatic).** Every session admitted with a valid,
+  non-revoked entitlement token is placed in the group derived from its `sub`
+  (`session_auth.user_id`), never from client-supplied data. The scope key is
+  `account_group_scope(sub)` = `u1:` + lowercase hex of
+  `SHA-256(b"meshly-account-group\0" || sub)`. The server creates the account
+  group on demand on the first authenticated `Hello` and reclaims it when its
+  last session ends (it is not static, not admin-managed, not persisted, and
+  not counted against `[groups]` ad-hoc limits). When auth succeeds,
+  `Hello.group_token` is ignored for placement, so an empty `group_token` is
+  valid with an authenticated session. A revoked or expired token leaves the
+  session unauthenticated and falls back to the manual `group_token` path, as
+  before.
+- **Manual group.** An unauthenticated session sends a derived `g1:<64 hex>`
+  scope key or a static/legacy `group_token` in `Hello.group_token`. An
+  unknown derived key becomes an ad-hoc group when `[groups].allow_adhoc = true`
+  (bounded by `max_adhoc_groups`); a legacy token must be pre-registered in
+  `[[group]]`. This is the anonymous/cross-user sharing path.
+
+The `u1:` prefix is reserved for account groups and is **never** accepted from
+`Hello.group_token`: a client sending any `u1:` value (valid key or not,
+authenticated or not) is rejected with `CONTROL_ERROR` code `1`
+(`CONTROL_ERR_UNKNOWN_GROUP`, reason `account group scope is reserved`).
+
+**`Discover` is the group directory.** It returns the session group's live
+peers (`PeerInfo`: canonical NodeID, label, registered services). For an
+account group the directory is automatic for every node with the same verified
+`sub`; for a manual group any holder of the same scope key sees the same
+directory (the “same-group members learn each other's NodeID through the
+server” rule, G5). A different group, a public uuid, or a password never appears
+in the response. No extra frame is needed.
+
+**Exposure is not bound to a group (G1).** `Subscribe` resolves a service name
+across **all** groups and returns a provider with a live session: the
+consumer's own group is preferred, then other groups are scanned in ascending
+`scope_key` order (deterministic). The relay (`verify_relay_target`) accepts a
+stream when the consumer has a live control session in any group and the
+requested provider owns a live registered service with that name in any group;
+the relay policy gate uses the consumer's own session group. Node revocation
+and token revocation still refuse the relay, and the public HTTP ingress stays
+uuid-gated. `ExposeConfig.groups` fields remain in the config schema for wire
+compatibility but no longer gate access on the server.
+
 Control-plane errors use `CONTROL_ERROR` with a `u16` code (`6` auth required,
 `7` capability denied, `8` quota exceeded, `9` credentials revoked (node/token),
-`10` ad-hoc/group rejected); see `crates/common/src/protocol.rs` for the full list and
+`10` ad-hoc/group rejected; `1` unknown group or reserved account scope); see
+`crates/common/src/protocol.rs` for the full list and
 [`policy-and-licensing.md`](policy-and-licensing.md) for which gate produces
 which.

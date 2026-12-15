@@ -460,7 +460,7 @@ async fn same_name_different_password_is_two_isolated_groups() {
 }
 
 #[tokio::test]
-async fn relay_is_only_allowed_within_one_shared_group() {
+async fn relay_is_allowed_across_groups_but_denies_strangers_and_revoked() {
     let home = derive_scope_key("home", "home-pw").unwrap();
     let work = derive_scope_key("work", "work-pw").unwrap();
     let state = make_state(
@@ -505,7 +505,7 @@ async fn relay_is_only_allowed_within_one_shared_group() {
         .register_service(&work_group, "ssh", work_provider, Some("ssh"), false)
         .unwrap();
 
-    // Same group: authorised, and the answer names that group.
+    // Same group: the consumer's own group is returned.
     assert_eq!(
         state.verify_relay_target(home_consumer, home_provider, "ssh"),
         Some(home.clone())
@@ -515,27 +515,83 @@ async fn relay_is_only_allowed_within_one_shared_group() {
         Some(work.clone())
     );
 
-    // Cross-group attempts are refused: the work consumer must not reach the
-    // home provider just because both groups registered "ssh".
+    // Exposure is not bound to a group (G1): a consumer in one group may
+    // reach a provider in another group. The returned scope is the consumer
+    // session's group, because that is where its capabilities/auth live.
     assert_eq!(
         state.verify_relay_target(work_consumer, home_provider, "ssh"),
-        None
+        Some(work.clone())
     );
     assert_eq!(
         state.verify_relay_target(home_consumer, work_provider, "ssh"),
-        None
+        Some(home.clone())
     );
-    // A consumer with no session at all is refused too.
+
+    // A consumer with no session at all is refused.
     let stranger: EndpointId = SecretKey::generate().public();
     assert_eq!(
         state.verify_relay_target(stranger, home_provider, "ssh"),
         None
     );
-    // A provider mismatch within the right group is refused.
+    // A provider that does not own the requested service is refused.
+    let other_provider: EndpointId = SecretKey::generate().public();
     assert_eq!(
-        state.verify_relay_target(home_consumer, work_provider, "ssh"),
+        state.verify_relay_target(home_consumer, other_provider, "ssh"),
         None
     );
+    assert_eq!(
+        state.verify_relay_target(home_consumer, home_provider, "web"),
+        None
+    );
+
+    // Node revocation still refuses both ends.
+    state.revoke_node(home_provider, "test provider revocation", i64::MAX);
+    assert_eq!(
+        state.verify_relay_target(work_consumer, home_provider, "ssh"),
+        None,
+        "revoked provider must not relay"
+    );
+    state.revoke_node(work_consumer, "test consumer revocation", i64::MAX);
+    assert_eq!(
+        state.verify_relay_target(work_consumer, work_provider, "ssh"),
+        None,
+        "revoked consumer must not relay"
+    );
+}
+
+#[tokio::test]
+async fn subscribe_resolves_a_service_from_another_group() {
+    let home = derive_scope_key("home", "home-pw").unwrap();
+    let work = derive_scope_key("work", "work-pw").unwrap();
+    let state = make_state(
+        &[
+            password_group("home", "home-pw"),
+            password_group("work", "work-pw"),
+        ],
+        policy(false, 0),
+    );
+    let (server, router) = spawn_server(state.clone()).await;
+
+    let provider = make_client().await;
+    let provider_conn = expect_hello(&provider, &server, &home, "home-provider").await;
+    register(&provider_conn, "nas", "tcp", false).await;
+
+    let consumer = make_client().await;
+    let consumer_conn = expect_hello(&consumer, &server, &work, "work-consumer").await;
+    assert_eq!(
+        subscribe(&consumer_conn, "nas").await,
+        Some(provider.id()),
+        "a consumer in another group can subscribe to the exposed service"
+    );
+    assert_eq!(
+        subscribe(&consumer_conn, "missing").await,
+        None,
+        "an unregistered service still resolves to nothing"
+    );
+
+    drop(consumer_conn);
+    drop(provider_conn);
+    router.shutdown().await.ok();
 }
 
 #[tokio::test]

@@ -228,9 +228,11 @@ revocation's `expires_at` is clock-checked. `/admin/v1/snapshot` advertises
 `bundle_features: ["revoked_jtis"]`.
 
 The control plane does not manage groups and does not persist membership: a
-group is either a static TOML `[[group]]` or an ad-hoc group created on demand
-from a client's derived scope key. Service access is not authorized by group,
-and scope revocation does not exist. A legacy `policy.json` carrying `groups`,
+group is either a static TOML `[[group]]`, an ad-hoc manual group created on
+demand from a client's derived scope key, or the automatic account group of a
+verified entitlement `sub` (`u1:` scope, created on demand and reclaimed with
+its last session). Service access is not authorized by group, and scope
+revocation does not exist. A legacy `policy.json` carrying `groups`,
 `revoked_scopes` or `groups_declarative` is refused at startup by
 `deny_unknown_fields`; delete the file (there are no existing users and no
 migration).
@@ -263,9 +265,17 @@ stopped, or rebuild with a raised cap).
 
 ### Dynamic registry
 
-- Groups are either static `[[group]]` rows or ad-hoc groups created on demand
-  from a derived scope key when `allow_adhoc = true`; there is no managed
-  group kind, no admin group CRUD, and no scope revocation.
+- Groups are static `[[group]]` rows, ad-hoc manual groups created on demand
+  from a derived scope key when `allow_adhoc = true`, or automatic account
+  groups derived from a verified entitlement `sub` (`u1:` scope, created on
+  demand and reclaimed when empty). There is no managed group kind, no admin
+  group CRUD, and no scope revocation.
+- Exposure is not bound to a group: `Subscribe` resolves across all groups
+  (own group first, then ascending `scope_key`), and `verify_relay_target`
+  accepts a relay when the consumer has any live session and the provider owns
+  a live service with that name, still denying revoked nodes/tokens. The
+  public HTTP ingress remains uuid-gated. `ExposeConfig.groups` stays in the
+  config schema for wire compatibility but no longer gates server access.
 - `unpublish_by_uuid` resolves the owner via `PublishedEndpoint.scope_key`,
   never the display name.
 - `revoked_nodes` / `revoked_tokens` are checked in `accept_session` (node

@@ -38,14 +38,27 @@
 //! `scope_key` always starts with [`SCOPE_KEY_PREFIX`] (`"g1:"`) so the two
 //! can never be confused: configuration validators reject a legacy
 //! `group_token` that starts with that prefix.
+//!
+//! ## Account groups
+//!
+//! An authenticated node belongs to the automatic group of its account
+//! (`sub`). Its scope key is derived by [`account_group_scope`] under a
+//! separate reserved [`ACCOUNT_SCOPE_PREFIX`] (`"u1:"`), so a client-supplied
+//! `group_token` can never collide with an account group.
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Prefix on every derived scope key. Legacy `group_token` values must not
 /// start with this, and [`is_derived_scope_key`] enforces the exact shape.
 pub const SCOPE_KEY_PREFIX: &str = "g1:";
+
+/// Prefix on every automatic account-group scope key. Reserved: a client
+/// `group_token` must never start with this.
+pub const ACCOUNT_SCOPE_PREFIX: &str = "u1:";
+/// Domain-separation prefix for [`account_group_scope`].
+pub const ACCOUNT_SCOPE_DOMAIN: &[u8] = b"meshly-account-group\0";
 
 /// Domain-separation key for [`derive_scope_key`].
 pub const SCOPE_DOMAIN: &[u8] = b"meshly/group-scope-v1";
@@ -132,6 +145,20 @@ pub fn derive_scope_key(name: &str, password: &str) -> Result<String, GroupError
     Ok(format!("{SCOPE_KEY_PREFIX}{}", hex::encode(raw)))
 }
 
+/// Derive the account group's control-plane scope key from a verified
+/// entitlement `sub` (user id): `"u1:"` plus 64 lowercase hex characters.
+///
+/// The hash is domain-separated (`ACCOUNT_SCOPE_DOMAIN || user_id`) and the
+/// `u1:` prefix is reserved, so a client-chosen manual `group_token` can never
+/// collide with an account group.
+pub fn account_group_scope(user_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ACCOUNT_SCOPE_DOMAIN);
+    hasher.update(user_id.as_bytes());
+    let raw = hasher.finalize();
+    format!("{ACCOUNT_SCOPE_PREFIX}{}", hex::encode(raw))
+}
+
 /// Derive the group's `data_key`: the default HMAC secret every member of
 /// the group uses on the P2P data plane.
 ///
@@ -172,14 +199,31 @@ pub fn has_derived_scope_prefix(s: &str) -> bool {
     s.starts_with(SCOPE_KEY_PREFIX)
 }
 
+/// Whether `s` is exactly an account-group scope key: `"u1:"` followed by
+/// 64 lowercase hex characters.
+pub fn is_account_scope_key(s: &str) -> bool {
+    let Some(hex_part) = s.strip_prefix(ACCOUNT_SCOPE_PREFIX) else {
+        return false;
+    };
+    hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `s` claims the reserved account-group namespace, valid or not.
+pub fn has_account_scope_prefix(s: &str) -> bool {
+    s.starts_with(ACCOUNT_SCOPE_PREFIX)
+}
+
 /// Redacted substitute for a `scope_key` in a log line or `--status`.
 ///
-/// A derived key (`g1:<64 hex>`) shows only its first 10 characters: enough
-/// to correlate log lines, far too little to help an attacker. A legacy
-/// `group_token` is a shared secret in its own right, so it is redacted
-/// completely — never print a prefix of it.
+/// A derived key (`g1:<64 hex>` or `u1:<64 hex>`) shows only its first 10
+/// characters: enough to correlate log lines, far too little to help an
+/// attacker. A legacy `group_token` is a shared secret in its own right, so
+/// it is redacted completely — never print a prefix of it.
 pub fn redact_scope_key(scope_key: &str) -> String {
-    if is_derived_scope_key(scope_key) {
+    if is_derived_scope_key(scope_key) || is_account_scope_key(scope_key) {
         scope_key.chars().take(10).collect()
     } else {
         "<redacted>".to_string()
@@ -371,5 +415,43 @@ mod tests {
     fn derivation_rejects_invalid_inputs() {
         assert_eq!(derive_scope_key("", "pw"), Err(GroupError::EmptyName));
         assert_eq!(derive_data_key("home", ""), Err(GroupError::EmptyPassword));
+    }
+
+    #[test]
+    fn account_group_scope_is_domain_separated_and_reserved() {
+        let scope = account_group_scope("user-1");
+        assert_eq!(
+            scope,
+            "u1:d17874a884195a382f61c62c109dd681457f6037b9c393622ea0d67a0c5981d9"
+        );
+        assert_eq!(scope.len(), 67);
+        assert!(is_account_scope_key(&scope));
+        assert!(has_account_scope_prefix(&scope));
+        assert!(!is_derived_scope_key(&scope));
+        assert!(!has_derived_scope_prefix(&scope));
+
+        // Different users get different scopes; the same user is stable.
+        assert_eq!(scope, account_group_scope("user-1"));
+        assert_ne!(scope, account_group_scope("user-2"));
+        assert_ne!(scope, account_group_scope(""));
+
+        // The account namespace is disjoint from a manual derived key even
+        // when the password happens to equal the user id.
+        let manual = derive_scope_key("home", "user-1").unwrap();
+        assert_ne!(scope, manual);
+
+        // Uppercase hex / wrong length / wrong prefix are not account keys,
+        // but a claimed `u1:` prefix still belongs to the reserved namespace.
+        assert!(!is_account_scope_key(&format!("u1:{}", "A".repeat(64))));
+        assert!(!is_account_scope_key(&format!("u1:{}", "a".repeat(63))));
+        assert!(!is_account_scope_key(&format!("g1:{}", "a".repeat(64))));
+        assert!(has_account_scope_prefix("u1:not-hex"));
+        assert!(!has_account_scope_prefix("plain-legacy-token"));
+
+        // Redaction shows only the namespace prefix, never the full key.
+        let redacted = redact_scope_key(&scope);
+        assert_eq!(redacted.len(), 10);
+        assert!(is_prefix(&redacted, &scope));
+        assert!(!redacted.contains(&scope[10..]));
     }
 }

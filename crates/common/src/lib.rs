@@ -50,8 +50,9 @@ pub use discovery::{
 };
 pub use endpoint::parse_endpoint_id;
 pub use group::{
-    GroupError, SCOPE_KEY_PREFIX, canonical_message, derive_data_key, derive_scope_key,
-    has_derived_scope_prefix, is_derived_scope_key, redact_scope_key, validate_group_name,
+    ACCOUNT_SCOPE_PREFIX, GroupError, SCOPE_KEY_PREFIX, account_group_scope, canonical_message,
+    derive_data_key, derive_scope_key, has_account_scope_prefix, has_derived_scope_prefix,
+    is_account_scope_key, is_derived_scope_key, redact_scope_key, validate_group_name,
     validate_group_password,
 };
 pub use handshake::{

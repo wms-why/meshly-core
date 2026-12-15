@@ -255,7 +255,9 @@ pub struct UnpublishOk {
 /// `group_token` carries a derived `scope_key` (`"g1:<64 hex>"`) from a
 /// group-aware client, or the legacy operator-chosen token from an old one.
 /// The server indexes both in the same hash map, and the `g1:` prefix keeps
-/// the namespaces apart.
+/// the namespaces apart. A valid `auth_token` places the session in the
+/// automatic account group derived from its verified `sub` (`u1:` namespace),
+/// ignoring this field; `u1:` values are reserved and always rejected here.
 ///
 /// `node_label` is an optional human-readable node name (usually the
 /// hostname) shown in `Discover` results. Old servers ignore it, and an old

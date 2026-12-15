@@ -194,11 +194,11 @@ impl RelayHandler {
                 continue;
             }
 
-            // Authorise against the *consumer's own* group: the consumer
-            // must have an active session there, and the service must be
-            // registered there by exactly the requested provider. This
-            // replaces the old "first service with this name in any group"
-            // lookup, which could route to another group's provider.
+            // Exposure is not bound to a group (decision G1): the consumer
+            // needs a live session in any group, and the requested provider
+            // must own a live service with this name in any group. The
+            // returned scope key is the consumer's session group, which owns
+            // the relay policy gate (capabilities/auth/cancellation).
             let scope_key = match self.state.verify_relay_target(
                 consumer_node_id,
                 target_provider,
@@ -207,8 +207,8 @@ impl RelayHandler {
                 Some(scope_key) => {
                     debug!(
                         remote = %remote_str, service = %target_service,
-                        group_scope = %scope_key_prefix(&scope_key),
-                        "relay: target verified within one group"
+                        consumer_scope = %scope_key_prefix(&scope_key),
+                        "relay: target verified"
                     );
                     scope_key
                 }
@@ -216,7 +216,7 @@ impl RelayHandler {
                     warn!(
                         remote = %remote_str, service = %target_service,
                         requested = %target_provider.fmt_short(),
-                        "relay: rejected; consumer and provider share no group for this service"
+                        "relay: rejected; consumer has no session or provider owns no such service"
                     );
                     let _ = consumer_send.shutdown().await;
                     continue;
