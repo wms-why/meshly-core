@@ -84,6 +84,16 @@ pub const CONTROL_DISCOVER: u8 = 0x1B;
 pub const CONTROL_DISCOVER_OK: u8 = 0x1C;
 /// Control-plane tag: error.
 pub const CONTROL_ERROR: u8 = 0x1F;
+/// Control-plane tag: initiator → server remote exposure-config edit.
+pub const CONTROL_CONFIG_EDIT: u8 = 0x20;
+/// Control-plane tag: server → target forwarded edit request.
+pub const CONTROL_CONFIG_EDIT_REQUEST: u8 = 0x21;
+/// Control-plane tag: target → server edit response.
+pub const CONTROL_CONFIG_EDIT_RESPONSE: u8 = 0x22;
+/// Control-plane tag: server → initiator edit result.
+pub const CONTROL_CONFIG_EDIT_RESULT: u8 = 0x23;
+/// Control-plane tag: target → server editable/revision advertisement.
+pub const CONTROL_CONFIG_EDIT_STATE: u8 = 0x24;
 
 // ---------------------------------------------------------------------------
 // Auth outcome codes
@@ -328,6 +338,11 @@ pub const CAPABILITY_DISCOVER: &str = "discover";
 /// provider expects.
 pub const CAPABILITY_MULTI_STREAM: &str = "multi-stream";
 
+pub use crate::config_edit::{
+    CAPABILITY_CONFIG_EDIT, ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest,
+    ConfigEditResponse, ConfigEditResult, ConfigEditState,
+};
+
 /// Register (control plane): client → server.
 ///
 /// `kind` (`"tcp"` / `"static"` / `"ssh"`) and `requires_service_secret` are
@@ -355,6 +370,15 @@ pub struct PeerInfo {
     pub label: String,
     #[serde(default)]
     pub services: Vec<PeerServiceInfo>,
+    /// True only for an eligible authenticated account-group target that
+    /// advertised `config-edit` and reported `editable: true`. Omitted when
+    /// false so old/uneditable peer bytes stay unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_editable: bool,
+    /// Target's last reported exposure revision; present only when
+    /// `config_editable` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
 }
 
 /// One service registered by a peer, as reported by `DiscoverOk`.
@@ -469,6 +493,16 @@ pub enum Frame {
     Discover(Discover),
     /// DiscoverOk (control plane): the group snapshot.
     DiscoverOk(DiscoverOk),
+    /// ConfigEdit (control plane): initiator → server.
+    ConfigEdit(ConfigEdit),
+    /// ConfigEditRequest (control plane): server → target.
+    ConfigEditRequest(ConfigEditRequest),
+    /// ConfigEditResponse (control plane): target → server.
+    ConfigEditResponse(ConfigEditResponse),
+    /// ConfigEditResult (control plane): server → initiator.
+    ConfigEditResult(ConfigEditResult),
+    /// ConfigEditState (control plane): target → server.
+    ConfigEditState(ConfigEditState),
 }
 
 impl Frame {
@@ -496,6 +530,11 @@ impl Frame {
             Frame::UnpublishOk(_) => CONTROL_UNPUBLISH_OK,
             Frame::Discover(_) => CONTROL_DISCOVER,
             Frame::DiscoverOk(_) => CONTROL_DISCOVER_OK,
+            Frame::ConfigEdit(_) => CONTROL_CONFIG_EDIT,
+            Frame::ConfigEditRequest(_) => CONTROL_CONFIG_EDIT_REQUEST,
+            Frame::ConfigEditResponse(_) => CONTROL_CONFIG_EDIT_RESPONSE,
+            Frame::ConfigEditResult(_) => CONTROL_CONFIG_EDIT_RESULT,
+            Frame::ConfigEditState(_) => CONTROL_CONFIG_EDIT_STATE,
         }
     }
 
@@ -555,6 +594,14 @@ impl Frame {
             Frame::UnpublishOk(u) => write_json(u, &mut out)?,
             Frame::Discover(d) => write_json(d, &mut out)?,
             Frame::DiscoverOk(d) => write_json(d, &mut out)?,
+            Frame::ConfigEdit(e) => write_json(e, &mut out)?,
+            Frame::ConfigEditRequest(e) => write_json(e, &mut out)?,
+            Frame::ConfigEditResponse(e) => write_json(e, &mut out)?,
+            Frame::ConfigEditResult(e) => write_json(e, &mut out)?,
+            Frame::ConfigEditState(e) => write_json(e, &mut out)?,
+        }
+        if out.len() > MAX_FRAME_PAYLOAD {
+            return Err(FrameError::TooLong(out.len(), MAX_FRAME_PAYLOAD));
         }
         Ok(out.to_vec())
     }
@@ -629,6 +676,11 @@ impl Frame {
             CONTROL_UNPUBLISH_OK => Frame::UnpublishOk(read_json(payload)?),
             CONTROL_DISCOVER => Frame::Discover(read_json(payload)?),
             CONTROL_DISCOVER_OK => Frame::DiscoverOk(read_json(payload)?),
+            CONTROL_CONFIG_EDIT => Frame::ConfigEdit(read_json(payload)?),
+            CONTROL_CONFIG_EDIT_REQUEST => Frame::ConfigEditRequest(read_json(payload)?),
+            CONTROL_CONFIG_EDIT_RESPONSE => Frame::ConfigEditResponse(read_json(payload)?),
+            CONTROL_CONFIG_EDIT_RESULT => Frame::ConfigEditResult(read_json(payload)?),
+            CONTROL_CONFIG_EDIT_STATE => Frame::ConfigEditState(read_json(payload)?),
             CONTROL_ERROR => {
                 let mut cur = PayloadCursor::new(payload);
                 let code = cur.read_u16_le()?;
@@ -1134,7 +1186,58 @@ mod tests {
                         kind: "ssh".into(),
                         requires_service_secret: false,
                     }],
+                    config_editable: false,
+                    config_revision: None,
                 }],
+            }),
+            Frame::ConfigEdit(ConfigEdit {
+                target_node_id: "a".repeat(64),
+                request_id: "req-1".into(),
+                base_revision: 7,
+                payload: serde_json::json!({
+                    "schemaVersion": 1,
+                    "ops": [{"op": "delete", "table": "ssh", "name": "old-ssh"}]
+                }),
+            }),
+            Frame::ConfigEditRequest(ConfigEditRequest {
+                from_node_id: "b".repeat(64),
+                request_id: "req-1".into(),
+                base_revision: 7,
+                payload: serde_json::json!({
+                    "schemaVersion": 1,
+                    "ops": [{"op": "delete", "table": "ssh", "name": "old-ssh"}]
+                }),
+            }),
+            Frame::ConfigEditResponse(ConfigEditResponse {
+                request_id: "req-1".into(),
+                ok: true,
+                new_revision: Some(8),
+                error: None,
+            }),
+            Frame::ConfigEditResponse(ConfigEditResponse {
+                request_id: "req-1".into(),
+                ok: false,
+                new_revision: None,
+                error: Some(ConfigEditError::stale_revision(7)),
+            }),
+            Frame::ConfigEditResult(ConfigEditResult {
+                request_id: "req-1".into(),
+                ok: true,
+                new_revision: Some(8),
+                error: None,
+            }),
+            Frame::ConfigEditResult(ConfigEditResult {
+                request_id: "req-1".into(),
+                ok: false,
+                new_revision: None,
+                error: Some(ConfigEditError::new(
+                    ConfigEditErrorKind::NotAuthorized,
+                    "same-account verification required",
+                )),
+            }),
+            Frame::ConfigEditState(ConfigEditState {
+                editable: true,
+                revision: 7,
             }),
         ];
 
@@ -1243,6 +1346,37 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    /// Optional config-edit fields on `PeerInfo` default to false/None and
+    /// are omitted when unset, keeping non-editable peer bytes unchanged.
+    #[test]
+    fn peer_info_config_edit_fields_are_additive_and_omitted_when_default() {
+        let legacy = r#"{"node_id":"a","label":"host","services":[]}"#;
+        let peer: PeerInfo = serde_json::from_str(legacy).unwrap();
+        assert!(!peer.config_editable);
+        assert_eq!(peer.config_revision, None);
+        let encoded = serde_json::to_string(&peer).unwrap();
+        assert_eq!(encoded, legacy);
+
+        let editable = PeerInfo {
+            node_id: "a".repeat(64),
+            label: "host".into(),
+            services: Vec::new(),
+            config_editable: true,
+            config_revision: Some(7),
+        };
+        let value: serde_json::Value = serde_json::to_value(&editable).unwrap();
+        assert_eq!(value["config_editable"], true);
+        assert_eq!(value["config_revision"], 7);
+
+        let legacy_discover = r#"{"peers":[{"node_id":"n","label":"l","services":[]}]}"#;
+        let Frame::DiscoverOk(ok) = Frame::decode(CONTROL_DISCOVER_OK, legacy_discover.as_bytes()).unwrap()
+        else {
+            panic!("expected DiscoverOk");
+        };
+        assert!(!ok.peers[0].config_editable);
+        assert_eq!(ok.peers[0].config_revision, None);
     }
 
     /// An old client's `Register` has only `service`.

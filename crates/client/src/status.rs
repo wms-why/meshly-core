@@ -115,6 +115,13 @@ pub struct PeerStatus {
     pub node_id: String,
     pub label: String,
     pub services: Vec<PeerServiceStatus>,
+    /// True only for a same-account target that advertised config-edit and
+    /// reported editable. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_editable: bool,
+    /// Target's last reported exposure revision; present only when editable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
 }
 
 /// One service published by a discovered peer.
@@ -557,6 +564,12 @@ pub fn peer_status(peer: &PeerInfo) -> PeerStatus {
                 requires_service_secret: s.requires_service_secret,
             })
             .collect(),
+        config_editable: peer.config_editable,
+        config_revision: if peer.config_editable {
+            peer.config_revision
+        } else {
+            None
+        },
     }
 }
 
@@ -1194,6 +1207,8 @@ mod tests {
                             kind: "ssh".to_string(),
                             requires_service_secret: true,
                         }],
+                        config_editable: false,
+                        config_revision: None,
                     }],
                 },
             )]

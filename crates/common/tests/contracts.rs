@@ -6,7 +6,16 @@
 
 use std::path::Path;
 
+use meshly_core_common::config_edit::{
+    CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_FORWARD_TIMEOUT_MS, CONFIG_EDIT_MAX_OPS,
+    CONFIG_EDIT_MAX_PAYLOAD_BYTES, CONFIG_EDIT_MAX_REQUEST_ID_LEN, CONFIG_EDIT_RATE_LIMIT_REQUESTS,
+    CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS, CONFIG_EDIT_SCHEMA_VERSION, ConfigEditErrorKind,
+};
 use meshly_core_common::keyset::{KeyId, MAX_KEY_ID_LEN, MIN_KEY_ID_LEN};
+use meshly_core_common::protocol::{
+    CONTROL_CONFIG_EDIT, CONTROL_CONFIG_EDIT_REQUEST, CONTROL_CONFIG_EDIT_RESPONSE,
+    CONTROL_CONFIG_EDIT_RESULT, CONTROL_CONFIG_EDIT_STATE,
+};
 use meshly_core_common::{RESERVED_SERVICE_NAMES, normalize_node_id, validate_service_name};
 use serde_json::Value;
 
@@ -142,4 +151,90 @@ fn key_rotation_contract_fixture() {
     }
     assert!(KeyId::new(&"a".repeat(MAX_KEY_ID_LEN)).is_ok());
     assert!(KeyId::new(&"a".repeat(MAX_KEY_ID_LEN + 1)).is_err());
+}
+
+
+#[test]
+fn config_edit_contract_fixture() {
+    let doc = fixture("config-edit.json");
+    assert_eq!(doc["schemaVersion"], 1);
+    assert_eq!(doc["capability"], CAPABILITY_CONFIG_EDIT);
+    assert_eq!(doc["payload"]["fields"]["schemaVersion"]["const"], CONFIG_EDIT_SCHEMA_VERSION);
+    assert_eq!(
+        doc["transport"]["maxPayloadBytes"].as_u64().unwrap() as usize,
+        CONFIG_EDIT_MAX_PAYLOAD_BYTES
+    );
+    assert_eq!(
+        doc["transport"]["requestId"]["maxLength"].as_u64().unwrap() as usize,
+        CONFIG_EDIT_MAX_REQUEST_ID_LEN
+    );
+    assert_eq!(
+        doc["ops"]["limits"]["maxOpsPerRequest"].as_u64().unwrap() as usize,
+        CONFIG_EDIT_MAX_OPS
+    );
+    assert_eq!(
+        doc["limits"]["serverForwardTimeoutMs"].as_u64().unwrap(),
+        CONFIG_EDIT_FORWARD_TIMEOUT_MS
+    );
+    assert_eq!(
+        doc["limits"]["serverRequestRateLimit"]["requests"]
+            .as_u64()
+            .unwrap() as usize,
+        CONFIG_EDIT_RATE_LIMIT_REQUESTS
+    );
+    assert_eq!(
+        doc["limits"]["serverRequestRateLimit"]["windowSeconds"]
+            .as_u64()
+            .unwrap(),
+        CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS
+    );
+
+    let frames = doc["frames"].as_object().expect("frames");
+    for (name, tag, constant) in [
+        ("ConfigEdit", CONTROL_CONFIG_EDIT, "CONTROL_CONFIG_EDIT"),
+        (
+            "ConfigEditRequest",
+            CONTROL_CONFIG_EDIT_REQUEST,
+            "CONTROL_CONFIG_EDIT_REQUEST",
+        ),
+        (
+            "ConfigEditResponse",
+            CONTROL_CONFIG_EDIT_RESPONSE,
+            "CONTROL_CONFIG_EDIT_RESPONSE",
+        ),
+        (
+            "ConfigEditResult",
+            CONTROL_CONFIG_EDIT_RESULT,
+            "CONTROL_CONFIG_EDIT_RESULT",
+        ),
+        (
+            "ConfigEditState",
+            CONTROL_CONFIG_EDIT_STATE,
+            "CONTROL_CONFIG_EDIT_STATE",
+        ),
+    ] {
+        assert_eq!(frames[name]["tag"].as_u64().unwrap() as u8, tag, "{name}");
+        assert_eq!(frames[name]["constant"], constant, "{name}");
+    }
+
+    let errors = doc["errors"].as_object().expect("errors");
+    let known: std::collections::BTreeSet<&str> = [
+        ConfigEditErrorKind::NotAuthorized,
+        ConfigEditErrorKind::TargetOffline,
+        ConfigEditErrorKind::CapabilityUnsupported,
+        ConfigEditErrorKind::Disabled,
+        ConfigEditErrorKind::StaleRevision,
+        ConfigEditErrorKind::InvalidPayload,
+        ConfigEditErrorKind::InvalidConfig,
+        ConfigEditErrorKind::TooLarge,
+        ConfigEditErrorKind::PersistFailed,
+        ConfigEditErrorKind::RateLimited,
+        ConfigEditErrorKind::InternalError,
+    ]
+    .into_iter()
+    .map(ConfigEditErrorKind::as_str)
+    .collect();
+    let fixture_kinds: std::collections::BTreeSet<&str> =
+        errors.keys().map(String::as_str).collect();
+    assert_eq!(known, fixture_kinds);
 }

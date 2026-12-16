@@ -9,6 +9,7 @@ pub mod admin;
 pub mod alpn;
 pub mod auth;
 pub mod config;
+pub mod config_edit;
 pub mod defaults;
 pub mod discovery;
 pub mod endpoint;
@@ -35,6 +36,14 @@ pub use alpn::{
 pub use config::{
     ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, LoggingConfig, ReconnectConfig,
     ResolvedServerTarget, ServerTargetConfig, ServerTargetMode,
+};
+pub use config_edit::{
+    CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN, CONFIG_EDIT_MAX_OPS,
+    CONFIG_EDIT_MAX_PAYLOAD_BYTES, CONFIG_EDIT_MAX_REQUEST_ID_LEN, CONFIG_EDIT_SCHEMA_VERSION,
+    ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
+    ConfigEditResult, ConfigEditState, validate_node_id as validate_config_edit_node_id,
+    validate_payload_envelope, validate_payload_object_and_size,
+    validate_request_id as validate_config_edit_request_id,
 };
 #[cfg(feature = "server-config")]
 pub use config::{GroupConfig, ServerConfig};
@@ -91,7 +100,9 @@ pub use policy::{
 pub use protocol::{
     AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_BAD_PROOF, AUTH_ERR_CAPABILITY_DENIED, AUTH_ERR_NO_NONCE,
     AUTH_ERR_OK, AUTH_ERR_QUOTA_EXCEEDED, AUTH_ERR_RELAY_DENIED, AUTH_ERR_TIMEOUT, AuthErr,
-    AuthNonce, AuthOk, AuthProof, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_DISCOVER,
+    AuthNonce, AuthOk, AuthProof, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM,
+    CONTROL_CONFIG_EDIT, CONTROL_CONFIG_EDIT_REQUEST, CONTROL_CONFIG_EDIT_RESPONSE,
+    CONTROL_CONFIG_EDIT_RESULT, CONTROL_CONFIG_EDIT_STATE, CONTROL_DISCOVER,
     CONTROL_DISCOVER_OK, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_AUTH_REQUIRED,
     CONTROL_ERR_CAPABILITY_DENIED, CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED,
     CONTROL_ERR_QUOTA_EXCEEDED, CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_SCOPE_REVOKED,

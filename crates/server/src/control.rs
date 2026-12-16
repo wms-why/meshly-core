@@ -30,10 +30,16 @@ use meshly_core_common::group::{account_group_scope, has_account_scope_prefix};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
+use meshly_core_common::config_edit::{
+    CONFIG_EDIT_FORWARD_TIMEOUT_MS, CONFIG_EDIT_RATE_LIMIT_REQUESTS,
+    CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS,
+};
 use meshly_core_common::protocol::{
-    CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_HELLO_ALREADY_RECEIVED,
-    CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED, CONTROL_ERR_UNPUBLISH_FAILED,
-    DiscoverOk, Frame, HelloOk, Publish, Register, Subscribe, Unpublish,
+    CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM,
+    CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED,
+    CONTROL_ERR_UNPUBLISH_FAILED, ConfigEdit, ConfigEditError, ConfigEditErrorKind,
+    ConfigEditRequest, ConfigEditResult, ConfigEditState, DiscoverOk, Frame, HelloOk, Publish,
+    Register, Subscribe, Unpublish,
 };
 use meshly_core_common::uuid::redact_public_uuid;
 
@@ -205,6 +211,10 @@ impl ControlHandler {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_MULTI_STREAM);
+        let supports_config_edit = hello
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_CONFIG_EDIT);
 
         let lease = match self.state.accept_session_with_auth(
             &group_scope,
@@ -251,16 +261,28 @@ impl ControlHandler {
         let group = lease.group;
         let session_id = lease.session_id;
         let cancel = lease.cancel;
+        // Keep the live connection and target capability on the exact session
+        // id installed by `Hello`; config-edit state/forwarding is scoped to it.
+        self.state.attach_session_connection(
+            &group,
+            remote,
+            session_id,
+            conn.clone(),
+            supports_config_edit,
+        );
 
         info!(remote = %remote.fmt_short(), group = %group.display_name(),
             info = %hello.client_info, label = %node_label,
             "client hello accepted");
 
         // 2. Send HelloOk. The capability list is how a new client learns
-        //    that `Discover` is safe to send at all.
+        //    that `Discover` and `ConfigEdit` are safe to send at all.
         Frame::HelloOk(HelloOk {
             session_id,
-            capabilities: vec![CAPABILITY_DISCOVER.to_string()],
+            capabilities: vec![
+                CAPABILITY_DISCOVER.to_string(),
+                CAPABILITY_CONFIG_EDIT.to_string(),
+            ],
             authenticated: Some(authenticated),
         })
         .write_to(&mut send)
@@ -324,7 +346,14 @@ impl ControlHandler {
                         .await?;
                 }
                 Frame::Discover(_) => {
-                    Self::handle_discover(&self.state, group.as_ref(), &mut s).await?;
+                    self.handle_discover(group.as_ref(), &mut s).await?;
+                }
+                Frame::ConfigEdit(edit) => {
+                    self.handle_config_edit(&group, remote, session_id, &edit, &mut s)
+                        .await?;
+                }
+                Frame::ConfigEditState(state) => {
+                    self.handle_config_edit_state(&group, remote, session_id, state);
                 }
                 Frame::Publish(pubreq) => {
                     self.handle_publish(&group.scope_key, remote, &pubreq, &mut s)
@@ -641,11 +670,15 @@ impl ControlHandler {
     /// holder of the same scope key sees the same directory. No other group,
     /// public uuid, or password ever leaks through it.
     async fn handle_discover(
-        state: &Arc<ServerState>,
+        &self,
         group: &Group,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        let peers = state.discover(group);
+        let peers = self.state.discover_at(
+            group,
+            self.policy.now_secs(),
+            self.policy.auth_config().clock_skew_secs,
+        );
         debug!(
             group = %group.display_name(),
             peers = peers.len(),
@@ -655,6 +688,246 @@ impl ControlHandler {
             .write_to(send)
             .await?;
         Ok(())
+    }
+
+    /// Validate and update a target session's advertised config-edit state.
+    /// Non-account/unauthenticated or non-capable sessions are ignored safely.
+    fn handle_config_edit_state(
+        &self,
+        group: &Group,
+        remote: EndpointId,
+        session_id: u64,
+        state: ConfigEditState,
+    ) {
+        let now = self.policy.now_secs();
+        let skew = self.policy.auth_config().clock_skew_secs;
+        let updated = self
+            .state
+            .update_config_edit_state(group, remote, session_id, state, now, skew);
+        debug!(
+            remote = %remote.fmt_short(),
+            updated,
+            editable = state.editable,
+            revision = state.revision,
+            "config-edit state frame processed"
+        );
+    }
+
+    async fn handle_config_edit(
+        &self,
+        group: &Arc<Group>,
+        remote: EndpointId,
+        session_id: u64,
+        edit: &ConfigEdit,
+        send: &mut iroh::endpoint::SendStream,
+    ) -> anyhow::Result<()> {
+        if let Some(result) = self.process_config_edit(group, remote, session_id, edit).await {
+            Frame::ConfigEditResult(result).write_to(send).await?;
+        }
+        Ok(())
+    }
+
+    async fn process_config_edit(
+        &self,
+        group: &Arc<Group>,
+        remote: EndpointId,
+        session_id: u64,
+        edit: &ConfigEdit,
+    ) -> Option<ConfigEditResult> {
+        // Without a valid request_id there is nothing safe to echo back; close
+        // just this bi-stream without mutating server state.
+        if meshly_core_common::config_edit::validate_request_id(&edit.request_id).is_err() {
+            debug!(remote = %remote.fmt_short(), "config-edit rejected: invalid request_id");
+            return None;
+        }
+        let fail = |kind: ConfigEditErrorKind, message: &str| {
+            config_edit_failure(&edit.request_id, kind, message)
+        };
+
+        // Server checks only the outer frame fields, object shape and compact
+        // payload size; payload ops/fields stay opaque to the server.
+        if let Err(err) = edit.validate_outer() {
+            return Some(ConfigEditResult {
+                request_id: edit.request_id.clone(),
+                ok: false,
+                new_revision: None,
+                error: Some(err),
+            });
+        }
+
+        let now = self.policy.now_secs();
+        let skew = self.policy.auth_config().clock_skew_secs;
+        if !self
+            .state
+            .config_edit_authorized(group, remote, session_id, now, skew)
+        {
+            return Some(fail(
+                ConfigEditErrorKind::NotAuthorized,
+                "initiator is not an authenticated same-account session",
+            ));
+        }
+
+        let Some(target_id) = meshly_core_common::parse_endpoint_id(&edit.target_node_id) else {
+            return Some(fail(
+                ConfigEditErrorKind::InvalidPayload,
+                "invalid target_node_id",
+            ));
+        };
+        let Some(target) = self
+            .state
+            .config_edit_target_session(group, target_id, now, skew)
+        else {
+            return Some(fail(
+                ConfigEditErrorKind::TargetOffline,
+                "target has no live session in this account group",
+            ));
+        };
+        if !target.authorized {
+            return Some(fail(
+                ConfigEditErrorKind::NotAuthorized,
+                "target is not an authenticated same-account session",
+            ));
+        }
+        if !target.supports_config_edit {
+            return Some(fail(
+                ConfigEditErrorKind::CapabilityUnsupported,
+                "target did not advertise config-edit",
+            ));
+        }
+        if !target.state.is_some_and(|state| state.editable) {
+            return Some(fail(
+                ConfigEditErrorKind::Disabled,
+                "target disabled remote config edits",
+            ));
+        }
+        if !self.state.config_edit_rate_limit_ok(
+            group,
+            remote,
+            session_id,
+            CONFIG_EDIT_RATE_LIMIT_REQUESTS,
+            Duration::from_secs(CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS),
+        ) {
+            return Some(fail(
+                ConfigEditErrorKind::RateLimited,
+                "config-edit request rate limit exceeded",
+            ));
+        }
+        let Some(target_conn) = target.connection else {
+            return Some(fail(
+                ConfigEditErrorKind::TargetOffline,
+                "target session has no live connection",
+            ));
+        };
+
+        let request = ConfigEditRequest {
+            from_node_id: canonical_node_id(&remote),
+            request_id: edit.request_id.clone(),
+            base_revision: edit.base_revision,
+            payload: edit.payload.clone(),
+        };
+        let forward_timeout = Duration::from_millis(CONFIG_EDIT_FORWARD_TIMEOUT_MS);
+        let forwarded = tokio::time::timeout(forward_timeout, async {
+            let (mut send, mut recv) = target_conn.open_bi().await.map_err(|_| ())?;
+            Frame::ConfigEditRequest(request)
+                .write_to(&mut send)
+                .await
+                .map_err(|_| ())?;
+            let _ = send.shutdown().await;
+            Frame::read_from(&mut recv).await.map_err(|_| ())
+        })
+        .await;
+
+        let response = match forwarded {
+            Ok(Ok(Frame::ConfigEditResponse(response))) => response,
+            _ => {
+                debug!(
+                    request_id = %edit.request_id,
+                    target = %target_id.fmt_short(),
+                    "config-edit forward failed or timed out"
+                );
+                return Some(fail(
+                    ConfigEditErrorKind::TargetOffline,
+                    "target did not answer the forwarded request",
+                ));
+            }
+        };
+        if response.request_id != edit.request_id || response.validate().is_err() {
+            debug!(
+                request_id = %edit.request_id,
+                target = %target_id.fmt_short(),
+                "target returned an invalid config-edit response"
+            );
+            return Some(fail(
+                ConfigEditErrorKind::TargetOffline,
+                "target returned an invalid response",
+            ));
+        }
+
+        if response.ok {
+            let Some(new_revision) = response.new_revision else {
+                return Some(fail(
+                    ConfigEditErrorKind::TargetOffline,
+                    "target returned an invalid revision",
+                ));
+            };
+            if edit.base_revision.checked_add(1) != Some(new_revision) {
+                return Some(fail(
+                    ConfigEditErrorKind::TargetOffline,
+                    "target returned an invalid revision",
+                ));
+            }
+            self.state.note_config_edit_revision(
+                group,
+                target_id,
+                target.session_id,
+                new_revision,
+            );
+            debug!(
+                request_id = %edit.request_id,
+                from = %remote.fmt_short(),
+                target = %target_id.fmt_short(),
+                new_revision,
+                "config-edit applied"
+            );
+            Some(ConfigEditResult {
+                request_id: edit.request_id.clone(),
+                ok: true,
+                new_revision: Some(new_revision),
+                error: None,
+            })
+        } else {
+            debug!(
+                request_id = %edit.request_id,
+                from = %remote.fmt_short(),
+                target = %target_id.fmt_short(),
+                kind = %response
+                    .error
+                    .as_ref()
+                    .map(|e| e.kind.as_str())
+                    .unwrap_or("invalid"),
+                "config-edit rejected by target"
+            );
+            Some(ConfigEditResult {
+                request_id: edit.request_id.clone(),
+                ok: false,
+                new_revision: None,
+                error: response.error,
+            })
+        }
+    }
+}
+
+/// Build a server-side failed `ConfigEditResult` with a sanitized message.
+fn config_edit_failure(
+    request_id: &str,
+    kind: ConfigEditErrorKind,
+    message: &str,
+) -> ConfigEditResult {
+    ConfigEditResult {
+        request_id: request_id.to_string(),
+        ok: false,
+        new_revision: None,
+        error: Some(ConfigEditError::new(kind, message)),
     }
 }
 

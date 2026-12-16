@@ -29,8 +29,10 @@ use tracing::{debug, info, warn};
 use meshly_core_common::alpn::alpn_control;
 use meshly_core_common::auth::decode_unverified_claims;
 use meshly_core_common::protocol::{
-    CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, Discover, DiscoverOk, Frame, Hello, HelloOk,
-    PeerInfo, Register, RegisterOk, Subscribe, SubscribeOk,
+    CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_CAPABILITY_DENIED,
+    ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
+    ConfigEditResult, ConfigEditState, Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo,
+    Register, RegisterOk, Subscribe, SubscribeOk,
 };
 use meshly_core_common::uuid::{redact_public_uuid, redact_public_uuid_in_url};
 
@@ -72,6 +74,325 @@ const CONTROL_RECONNECT_MAX_MS: u64 = 60_000;
 /// Consecutive transport-level `Publish` failures tolerated before
 /// publishing is disabled for the process.
 const MAX_PUBLISH_TRANSPORT_FAILURES: u32 = 3;
+
+/// Upper bound on a config-edit target handler call. Shorter than the
+/// server's 15 s forward timeout so a response still makes it back.
+pub const CLIENT_CONFIG_EDIT_HANDLER_TIMEOUT: Duration = Duration::from_secs(12);
+/// Upper bound on waiting for the server to answer a forwarded request.
+pub const CLIENT_CONFIG_EDIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long `ConfigEditState` waits for the server to close the stream.
+const CONFIG_EDIT_STATE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Target-side hook called for a server-forwarded `ConfigEditRequest`.
+///
+/// `state` is the local advertisement (opt-in + exposure revision); `handle`
+/// returns the response to send on the same bi-stream. Both are invoked off
+/// the control read loop, and `handle` is bounded by the endpoint timeout.
+pub trait ConfigEditHandler: Send + Sync + 'static {
+    fn state(&self) -> ConfigEditState;
+    fn handle(&self, request: ConfigEditRequest) -> ConfigEditResponse;
+}
+
+/// Handle for pushing a target's updated `ConfigEditState` into the client
+/// engine. A change wakes the live control session and sends a fresh frame
+/// immediately.
+#[derive(Clone)]
+pub struct ConfigEditStateHandle {
+    tx: tokio::sync::watch::Sender<ConfigEditState>,
+}
+
+impl ConfigEditStateHandle {
+    pub fn set(&self, state: ConfigEditState) {
+        self.tx.send_replace(state);
+    }
+
+    pub fn set_state(&self, editable: bool, revision: u64) {
+        self.tx.send_replace(ConfigEditState {
+            editable,
+            revision,
+        });
+    }
+
+    pub fn current(&self) -> ConfigEditState {
+        *self.tx.borrow()
+    }
+}
+
+/// Optional config-edit target endpoint for the client engine.
+pub struct ConfigEditEndpoint {
+    handler: Arc<dyn ConfigEditHandler>,
+    state_rx: tokio::sync::watch::Receiver<ConfigEditState>,
+    handler_timeout: Duration,
+}
+
+impl ConfigEditEndpoint {
+    /// Build an endpoint from a handler using the default 12 s timeout.
+    pub fn new<H: ConfigEditHandler>(handler: H) -> (Arc<Self>, ConfigEditStateHandle) {
+        Self::with_timeout(handler, CLIENT_CONFIG_EDIT_HANDLER_TIMEOUT)
+    }
+
+    /// Build from an `Arc` handler.
+    pub fn from_arc(
+        handler: Arc<dyn ConfigEditHandler>,
+    ) -> (Arc<Self>, ConfigEditStateHandle) {
+        let initial = handler.state();
+        let (tx, state_rx) = tokio::sync::watch::channel(initial);
+        (
+            Arc::new(Self {
+                handler,
+                state_rx,
+                handler_timeout: CLIENT_CONFIG_EDIT_HANDLER_TIMEOUT,
+            }),
+            ConfigEditStateHandle { tx },
+        )
+    }
+
+    /// Build with an explicit handler timeout (tests / embedders with tighter
+    /// local bounds).
+    pub fn with_timeout<H: ConfigEditHandler>(
+        handler: H,
+        handler_timeout: Duration,
+    ) -> (Arc<Self>, ConfigEditStateHandle) {
+        let initial = handler.state();
+        let (tx, state_rx) = tokio::sync::watch::channel(initial);
+        (
+            Arc::new(Self {
+                handler: Arc::new(handler),
+                state_rx,
+                handler_timeout,
+            }),
+            ConfigEditStateHandle { tx },
+        )
+    }
+
+    pub fn state(&self) -> ConfigEditState {
+        *self.state_rx.borrow()
+    }
+
+    /// State to advertise after a fresh `HelloOk`: prefer a watch update that
+    /// the embedder already pushed, otherwise ask the handler for its current
+    /// state as required by the target hook contract.
+    pub(crate) fn state_after_hello(&self) -> ConfigEditState {
+        if self.state_rx.has_changed().unwrap_or(false) {
+            *self.state_rx.borrow()
+        } else {
+            self.handler.state()
+        }
+    }
+
+    pub fn state_receiver(&self) -> tokio::sync::watch::Receiver<ConfigEditState> {
+        self.state_rx.clone()
+    }
+
+    async fn handle_bounded(
+        &self,
+        request: ConfigEditRequest,
+        request_id: String,
+    ) -> ConfigEditResponse {
+        let handler = self.handler.clone();
+        let panic_request_id = request_id.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.handle(request)))
+            {
+                Ok(response) => response,
+                Err(_) => ConfigEditResponse {
+                    request_id: panic_request_id,
+                    ok: false,
+                    new_revision: None,
+                    error: Some(ConfigEditError::new(
+                        ConfigEditErrorKind::InternalError,
+                        "config-edit handler failed",
+                    )),
+                },
+            }
+        });
+        match tokio::time::timeout(self.handler_timeout, joined).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => ConfigEditResponse {
+                request_id,
+                ok: false,
+                new_revision: None,
+                error: Some(ConfigEditError::new(
+                    ConfigEditErrorKind::InternalError,
+                    "config-edit handler failed",
+                )),
+            },
+            Err(_) => ConfigEditResponse {
+                request_id,
+                ok: false,
+                new_revision: None,
+                error: Some(ConfigEditError::new(
+                    ConfigEditErrorKind::InternalError,
+                    "config-edit handler timed out",
+                )),
+            },
+        }
+    }
+}
+
+impl std::fmt::Debug for ConfigEditEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigEditEndpoint")
+            .field("state", &self.state())
+            .field("handler_timeout", &self.handler_timeout)
+            .finish()
+    }
+}
+
+/// Validate an incoming request and run the target handler (if installed),
+/// returning `None` only when there is no valid request id to answer.
+async fn dispatch_config_edit(
+    endpoint: Option<&ConfigEditEndpoint>,
+    request: ConfigEditRequest,
+) -> Option<ConfigEditResponse> {
+    let request_id = request.request_id.clone();
+    if meshly_core_common::config_edit::validate_request_id(&request_id).is_err() {
+        return None;
+    }
+    if let Err(error) = request.validate() {
+        return Some(ConfigEditResponse {
+            request_id,
+            ok: false,
+            new_revision: None,
+            error: Some(error),
+        });
+    }
+    let Some(endpoint) = endpoint else {
+        return Some(ConfigEditResponse {
+            request_id,
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(
+                ConfigEditErrorKind::CapabilityUnsupported,
+                "no config-edit target handler installed",
+            )),
+        });
+    };
+    let base_revision = request.base_revision;
+    let response = endpoint
+        .handle_bounded(request, request_id.clone())
+        .await;
+    let revision_ok = !response.ok
+        || response.new_revision == base_revision.checked_add(1);
+    if response.request_id != request_id || response.validate().is_err() || !revision_ok {
+        return Some(ConfigEditResponse {
+            request_id,
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(
+                ConfigEditErrorKind::InternalError,
+                "config-edit handler returned an invalid response",
+            )),
+        });
+    }
+    Some(response)
+}
+
+/// Send the target's current `ConfigEditState` on a target-opened control
+/// bi-stream. Callers MUST gate this on the server advertising `"config-edit"`.
+pub async fn send_config_edit_state(conn: &Connection, state: ConfigEditState) -> Result<()> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    Frame::ConfigEditState(state).write_to(&mut send).await?;
+    let _ = send.shutdown().await;
+    // The server closes its write side without a response frame; waiting
+    // briefly makes the update ordering visible to the next Discover.
+    let _ = wait_for_stream_end(&mut recv, CONFIG_EDIT_STATE_ACK_TIMEOUT).await;
+    Ok(())
+}
+
+/// Send a `ConfigEdit` to a target through the server and await the
+/// `ConfigEditResult`. Callers MUST gate this on the server advertising
+/// `"config-edit"`; use [`config_edit_with_capabilities`] or
+/// [`ControlSession::config_edit`] for the gated path.
+pub async fn config_edit(
+    conn: &Connection,
+    target_node_id: &str,
+    request_id: &str,
+    base_revision: u64,
+    payload: serde_json::Value,
+) -> Result<ConfigEditResult> {
+    let request = ConfigEdit {
+        target_node_id: target_node_id.to_string(),
+        request_id: request_id.to_string(),
+        base_revision,
+        payload,
+    };
+    if let Err(error) = request.validate() {
+        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
+            anyhow::bail!("invalid config-edit request: {error:?}");
+        }
+        return Ok(ConfigEditResult {
+            request_id: request_id.to_string(),
+            ok: false,
+            new_revision: None,
+            error: Some(error),
+        });
+    }
+
+    let (mut send, mut recv) = conn.open_bi().await?;
+    Frame::ConfigEdit(request).write_to(&mut send).await?;
+    let _ = send.shutdown().await;
+    let frame = tokio::time::timeout(CLIENT_CONFIG_EDIT_TIMEOUT, Frame::read_from(&mut recv))
+        .await
+        .map_err(|_| anyhow::anyhow!("config-edit timed out waiting for result"))??;
+    match frame {
+        Frame::ConfigEditResult(result) => {
+            if result.request_id != request_id {
+                anyhow::bail!("config-edit result request_id mismatch");
+            }
+            result
+                .validate()
+                .map_err(|error| anyhow::anyhow!("invalid config-edit result: {}", error.kind))?;
+            Ok(result)
+        }
+        Frame::ControlError { code, reason } => {
+            if code == CONTROL_ERR_CAPABILITY_DENIED {
+                return Ok(ConfigEditResult {
+                    request_id: request_id.to_string(),
+                    ok: false,
+                    new_revision: None,
+                    error: Some(ConfigEditError::new(
+                        ConfigEditErrorKind::CapabilityUnsupported,
+                        "server denied config-edit capability",
+                    )),
+                });
+            }
+            anyhow::bail!("config-edit rejected: code={code} reason={reason}")
+        }
+        other => anyhow::bail!(
+            "unexpected frame after config-edit: tag=0x{:02x}",
+            other.tag()
+        ),
+    }
+}
+
+/// Gated initiator call: if the server did not advertise `"config-edit"` in
+/// `HelloOk.capabilities`, return a typed `capability_unsupported` result
+/// without opening a stream or sending any new frame.
+pub async fn config_edit_with_capabilities(
+    conn: &Connection,
+    capabilities: &[String],
+    target_node_id: &str,
+    request_id: &str,
+    base_revision: u64,
+    payload: serde_json::Value,
+) -> Result<ConfigEditResult> {
+    if !capabilities.iter().any(|c| c == CAPABILITY_CONFIG_EDIT) {
+        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
+            anyhow::bail!("invalid config-edit request: invalid request_id");
+        }
+        return Ok(ConfigEditResult {
+            request_id: request_id.to_string(),
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(
+                ConfigEditErrorKind::CapabilityUnsupported,
+                "server does not advertise config-edit",
+            )),
+        });
+    }
+    config_edit(conn, target_node_id, request_id, base_revision, payload).await
+}
 
 /// Protocol handler for incoming control connections on the client side.
 ///
@@ -162,6 +483,34 @@ impl ControlSession {
     pub fn supports(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| c == capability)
     }
+
+    /// Gated `ConfigEditState` send; no frame is sent to an old server.
+    pub async fn send_config_edit_state(&self, state: ConfigEditState) -> Result<()> {
+        if !self.supports(CAPABILITY_CONFIG_EDIT) {
+            anyhow::bail!("server does not advertise config-edit");
+        }
+        send_config_edit_state(&self.conn, state).await
+    }
+
+    /// Gated initiator call; returns typed `capability_unsupported` without
+    /// sending if this server did not advertise `"config-edit"`.
+    pub async fn config_edit(
+        &self,
+        target_node_id: &str,
+        request_id: &str,
+        base_revision: u64,
+        payload: serde_json::Value,
+    ) -> Result<ConfigEditResult> {
+        config_edit_with_capabilities(
+            &self.conn,
+            &self.capabilities,
+            target_node_id,
+            request_id,
+            base_revision,
+            payload,
+        )
+        .await
+    }
 }
 
 /// Open a control connection to the server, send `Hello`, register the
@@ -186,6 +535,35 @@ pub async fn register_with_server(
     registration: &Registration,
     auth_token: Option<&str>,
 ) -> Result<ControlSession> {
+    register_with_server_inner(endpoint, server, registration, auth_token, false).await
+}
+
+/// [`register_with_server`] with an explicit choice of whether to advertise
+/// the `"config-edit"` target capability in `Hello.capabilities`.
+pub async fn register_with_server_with_config_edit(
+    endpoint: &Endpoint,
+    server: impl Into<EndpointAddr>,
+    registration: &Registration,
+    auth_token: Option<&str>,
+    advertise_config_edit: bool,
+) -> Result<ControlSession> {
+    register_with_server_inner(
+        endpoint,
+        server,
+        registration,
+        auth_token,
+        advertise_config_edit,
+    )
+    .await
+}
+
+async fn register_with_server_inner(
+    endpoint: &Endpoint,
+    server: impl Into<EndpointAddr>,
+    registration: &Registration,
+    auth_token: Option<&str>,
+    advertise_config_edit: bool,
+) -> Result<ControlSession> {
     let alpn = alpn_control();
     let conn = endpoint
         .connect(server.into(), &alpn)
@@ -196,12 +574,16 @@ pub async fn register_with_server(
     //    many data streams per QUIC connection, so the server may pool the
     //    connection instead of dialing one per relayed stream.
     let (mut send, mut recv) = conn.open_bi().await?;
+    let mut capabilities = vec![CAPABILITY_MULTI_STREAM.to_string()];
+    if advertise_config_edit {
+        capabilities.push(CAPABILITY_CONFIG_EDIT.to_string());
+    }
     Frame::Hello(Hello {
         group_token: registration.scope_key.clone(),
         client_info: registration.client_info.clone(),
         node_label: registration.node_label.clone(),
         auth_token: auth_token.map(str::to_string),
-        capabilities: vec![CAPABILITY_MULTI_STREAM.to_string()],
+        capabilities,
     })
     .write_to(&mut send)
     .await?;
@@ -350,6 +732,7 @@ pub struct GroupControl {
     /// `scope_key` / legacy token presented in `Hello`. Never logged in full.
     pub scope_key: String,
     conn: tokio::sync::Mutex<Option<Connection>>,
+    capabilities: tokio::sync::RwLock<Vec<String>>,
     ready: tokio::sync::Notify,
 }
 
@@ -371,15 +754,88 @@ impl GroupControl {
             name: name.to_string(),
             scope_key: scope_key.to_string(),
             conn: tokio::sync::Mutex::new(None),
+            capabilities: tokio::sync::RwLock::new(Vec::new()),
             ready: tokio::sync::Notify::new(),
         })
     }
 
     /// Install (or clear) the live control connection.
     pub async fn set_connection(&self, conn: Option<Connection>) {
+        if conn.is_none() {
+            self.capabilities.write().await.clear();
+        }
         *self.conn.lock().await = conn;
         // Wake every waiting consumer; each re-reads the slot.
         self.ready.notify_waiters();
+    }
+
+    /// Install (or clear) the live control connection plus the `HelloOk`
+    /// capability snapshot for that session. Capabilities are published
+    /// before the connection so a reader that observes the connection also
+    /// observes its capability set.
+    pub async fn set_connection_with_capabilities(
+        &self,
+        conn: Option<Connection>,
+        capabilities: Vec<String>,
+    ) {
+        *self.capabilities.write().await = capabilities;
+        *self.conn.lock().await = conn;
+        self.ready.notify_waiters();
+    }
+
+    /// The live session's advertised server capabilities (empty when offline).
+    pub async fn capabilities(&self) -> Vec<String> {
+        self.capabilities.read().await.clone()
+    }
+
+    /// Whether the current live session's server advertised `capability`.
+    pub async fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .read()
+            .await
+            .iter()
+            .any(|c| c == capability)
+    }
+
+    /// Gated initiator API: send a `ConfigEdit` through this group's live
+    /// session and await the `ConfigEditResult`.
+    pub async fn config_edit(
+        &self,
+        target_node_id: &str,
+        request_id: &str,
+        base_revision: u64,
+        payload: serde_json::Value,
+    ) -> Result<ConfigEditResult> {
+        let conn = self
+            .wait_connection(ControlWait::TIMEOUT)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("group {:?} has no live control session yet", self.name)
+            })?;
+        let capabilities = self.capabilities.read().await.clone();
+        config_edit_with_capabilities(
+            &conn,
+            &capabilities,
+            target_node_id,
+            request_id,
+            base_revision,
+            payload,
+        )
+        .await
+    }
+
+    /// Gated target state update through this group's live session.
+    pub async fn send_config_edit_state(&self, state: ConfigEditState) -> Result<()> {
+        let conn = self
+            .wait_connection(ControlWait::TIMEOUT)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("group {:?} has no live control session yet", self.name)
+            })?;
+        if !self.supports(CAPABILITY_CONFIG_EDIT).await {
+            anyhow::bail!("server does not advertise config-edit");
+        }
+        send_config_edit_state(&conn, state).await
     }
 
     /// Wait up to `timeout` for a live control connection.
@@ -614,6 +1070,7 @@ pub(crate) struct ControlContext {
     pub(crate) events: tokio::sync::mpsc::Sender<ClientEvent>,
     pub(crate) cancel: crate::CancellationToken,
     pub(crate) auth: crate::auth::AuthCredential,
+    pub(crate) config_edit: Option<Arc<ConfigEditEndpoint>>,
 }
 
 /// Register once, then keep one group's session alive; reconnect on failure.
@@ -681,11 +1138,12 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
         let registered = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return,
-            r = register_with_server(
+            r = register_with_server_inner(
                 &ctx.endpoint,
                 server_addr,
                 &registration,
                 auth_token.as_deref(),
+                ctx.config_edit.is_some(),
             ) => r,
         };
 
@@ -693,9 +1151,30 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
             Ok(session) => {
                 backoff.reset();
                 let conn = session.conn.clone();
+                let supports_config_edit = session.supports(CAPABILITY_CONFIG_EDIT);
                 // Consumers can only subscribe once the session is live.
-                ctx.control.set_connection(Some(conn.clone())).await;
+                ctx.control
+                    .set_connection_with_capabilities(
+                        Some(conn.clone()),
+                        session.capabilities.clone(),
+                    )
+                    .await;
                 info!(group = %ctx.group_name, "registered with server");
+                // Advertise the target's initial state after HelloOk, but only
+                // when the server advertised the capability (old servers must
+                // never see a new tag).
+                if supports_config_edit
+                    && let Some(config_edit) = ctx.config_edit.as_ref()
+                {
+                    let state = config_edit.state_after_hello();
+                    if let Err(e) = send_config_edit_state(&conn, state).await {
+                        debug!(
+                            group = %ctx.group_name,
+                            err = %e,
+                            "config-edit state frame failed; continuing session"
+                        );
+                    }
+                }
                 if session.authenticated == Some(false) && auth_token.is_some() {
                     warn!(
                         group = %ctx.group_name,
@@ -759,6 +1238,8 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                     &ctx.status,
                     &published,
                     &ctx.cancel,
+                    ctx.config_edit.clone(),
+                    supports_config_edit,
                 )
                 .await;
                 ctx.control.set_connection(None).await;
@@ -890,6 +1371,7 @@ async fn apply_publish_outcomes(ctx: &ControlContext, outcomes: &[PublishOutcome
 /// pushes heartbeats to us on bi-streams it opens, and we push heartbeats to
 /// it. iroh does not auto-drain incoming streams, so the drain loop has to run
 /// or the server's writer eventually stalls on flow control.
+#[allow(clippy::too_many_arguments)] // signalled inputs for the live control session
 async fn keep_session(
     conn: iroh::endpoint::Connection,
     group_name: &str,
@@ -897,21 +1379,63 @@ async fn keep_session(
     status: &Arc<RuntimeStatus>,
     published: &[String],
     cancel: &crate::CancellationToken,
+    config_edit: Option<Arc<ConfigEditEndpoint>>,
+    supports_config_edit: bool,
 ) {
     // The first snapshot was taken by `control_loop` before it reported
     // `Registered`; only the periodic refreshes happen here.
 
     let mut drain = {
         let conn = conn.clone();
+        let drain_config_edit = if supports_config_edit {
+            config_edit.clone()
+        } else {
+            None
+        };
         tokio::spawn(async move {
             loop {
-                let (_send, mut recv) = match conn.accept_bi().await {
+                let (mut send, mut recv) = match conn.accept_bi().await {
                     Ok(p) => p,
                     Err(_) => return,
                 };
-                let _ = Frame::read_from(&mut recv).await;
+                let frame = match Frame::read_from(&mut recv).await {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        let _ = send.shutdown().await;
+                        continue;
+                    }
+                };
+                if let Frame::ConfigEditRequest(request) = frame
+                    && supports_config_edit
+                {
+                    let endpoint = drain_config_edit.clone();
+                    // Dispatch off the read loop; the handler is bounded
+                    // by its timeout and a panic becomes internal_error.
+                    tokio::spawn(async move {
+                        let response = dispatch_config_edit(endpoint.as_deref(), request).await;
+                        if let Some(response) = response {
+                            let _ = Frame::ConfigEditResponse(response)
+                                .write_to(&mut send)
+                                .await;
+                        }
+                        let _ = send.shutdown().await;
+                        drop(recv);
+                    });
+                    continue;
+                }
+                let _ = send.shutdown().await;
             }
         })
+    };
+
+    let mut state_changes = if supports_config_edit {
+        config_edit.as_ref().map(|endpoint| {
+            let mut rx = endpoint.state_receiver();
+            rx.borrow_and_update();
+            rx
+        })
+    } else {
+        None
     };
 
     let mut discovery_tick = tokio::time::interval(DISCOVER_INTERVAL);
@@ -941,6 +1465,22 @@ async fn keep_session(
                 debug!(group = %group_name, "control connection closed; will reconnect");
                 drain_finished = true;
                 break 'session;
+            }
+            changed = wait_for_state_change(&mut state_changes), if state_changes.is_some() => {
+                if changed {
+                    let state = state_changes
+                        .as_ref()
+                        .map(|rx| *rx.borrow())
+                        .unwrap_or(ConfigEditState {
+                            editable: false,
+                            revision: 0,
+                        });
+                    if let Err(e) = send_config_edit_state(&conn, state).await {
+                        debug!(group = %group_name, err = %e, "config-edit state update failed");
+                    }
+                } else {
+                    state_changes = None;
+                }
             }
             _ = discovery_tick.tick(), if discovery => {
                 refresh_peers(&conn, group_name, status).await;
@@ -989,7 +1529,18 @@ async fn keep_session(
     }
 }
 
-/// Wait until the peer closes its write side, or fail after `timeout`.
+/// Wait for the optional target-state watch receiver to change. `false`
+/// means the sender was dropped and the watch arm should be disabled.
+async fn wait_for_state_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<ConfigEditState>>,
+) -> bool {
+    match rx.as_mut() {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// Wait until the peer closes its write side, or fail after `timeout`./// Wait until the peer closes its write side, or fail after `timeout`.
 ///
 /// Used as the heartbeat acknowledgement: server code reads the Heartbeat and
 /// then shuts down the stream's send side, so EOF means the round trip

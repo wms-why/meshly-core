@@ -59,10 +59,21 @@ pub use consume::{
     ConsumeSpec, ConsumeState, ReconnectConfig, RelayPolicyError, dial_stream,
     is_non_retryable_relay_error,
 };
-pub use control_client::{CLIENT_HEARTBEAT_INTERVAL, GroupControl, PublishOutcome, PublishRequest};
+pub use control_client::{
+    CLIENT_CONFIG_EDIT_HANDLER_TIMEOUT, CLIENT_CONFIG_EDIT_TIMEOUT, CLIENT_HEARTBEAT_INTERVAL,
+    ConfigEditEndpoint, ConfigEditHandler, ConfigEditStateHandle, GroupControl, PublishOutcome,
+    PublishRequest,
+};
 #[doc(hidden)]
 pub use control_client::{
-    Registration, ServiceRegistration, discover, register_with_server, subscribe_on,
+    Registration, ServiceRegistration, config_edit, config_edit_with_capabilities, discover,
+    register_with_server, register_with_server_with_config_edit, send_config_edit_state,
+    subscribe_on,
+};
+pub use meshly_core_common::config_edit::{
+    CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_MAX_OPS, CONFIG_EDIT_MAX_PAYLOAD_BYTES,
+    ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
+    ConfigEditResult, ConfigEditState, validate_payload_envelope,
 };
 pub use pair::{PairError, PairingPayload, decode};
 #[cfg(feature = "pair-image")]
@@ -177,7 +188,24 @@ pub async fn run_with_auth(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, None, None).await
+    run_inner(config, auth, cancel, events, None, None, None, None).await
+}
+
+/// [`run_with_auth`] with an optional config-edit target endpoint.
+///
+/// When `config_edit` is `Some`, the client advertises `"config-edit"` in
+/// `Hello.capabilities`, reports its `ConfigEditState` to a server that
+/// advertises the capability, and dispatches forwarded requests to the
+/// endpoint's handler. When `None`, the client never advertises the
+/// capability and never sends a config-edit frame.
+pub async fn run_with_config_edit(
+    config: ClientConfig,
+    auth: crate::auth::AuthCredential,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+) -> Result<()> {
+    run_inner(config, auth, cancel, events, None, None, None, config_edit).await
 }
 
 /// [`run_with_auth`] that also records where the config came from.
@@ -194,7 +222,7 @@ pub async fn run_with_auth_and_config_path(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, config_path, None).await
+    run_inner(config, auth, cancel, events, None, config_path, None, None).await
 }
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
@@ -218,6 +246,7 @@ pub async fn run_with_address_lookup(
         cancel,
         events,
         Some(lookup),
+        None,
         None,
         None,
     )
@@ -246,6 +275,30 @@ pub async fn run_with_discovery_options(
         Some(lookup),
         None,
         Some(discovery),
+        None,
+    )
+    .await
+}
+
+/// Test-only variant of [`run_with_address_lookup`] with an optional
+/// config-edit target endpoint.
+#[doc(hidden)]
+pub async fn run_with_config_edit_and_address_lookup(
+    config: ClientConfig,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        crate::auth::AuthCredential::None,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        None,
+        config_edit,
     )
     .await
 }
@@ -494,6 +547,7 @@ struct Engine<'a> {
     auth: &'a crate::auth::AuthCredential,
     cancel: &'a CancellationToken,
     events: &'a mpsc::Sender<ClientEvent>,
+    config_edit: Option<&'a Arc<ConfigEditEndpoint>>,
 }
 
 /// Spawn one independent control loop per joined group.
@@ -535,6 +589,7 @@ fn spawn_control_loops(
             events: engine.events.clone(),
             cancel: engine.cancel.clone(),
             auth: engine.auth.clone(),
+            config_edit: engine.config_edit.cloned(),
         }));
     }
     control_tasks
@@ -757,6 +812,7 @@ impl EndpointNetworkMode {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // internal seam; public run_* variants stay small
 async fn run_inner(
     config: ClientConfig,
     auth: crate::auth::AuthCredential,
@@ -767,6 +823,7 @@ async fn run_inner(
     // Embedders and cross-crate tests may point the resolver at a specific
     // cache file / trust roots; `None` uses the platform defaults.
     discovery_options: Option<crate::discovery::DiscoveryOptions>,
+    config_edit: Option<Arc<ConfigEditEndpoint>>,
 ) -> Result<()> {
     let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
@@ -860,6 +917,7 @@ async fn run_inner(
         auth: &auth,
         cancel: &cancel,
         events: &events,
+        config_edit: config_edit.as_ref(),
     };
 
     let mut control_tasks = spawn_control_loops(&engine, &groups, registrations, publishes);

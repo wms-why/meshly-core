@@ -26,12 +26,13 @@
 //! Active relay streams register their rate-limit handles in the
 //! `relay_rates` DashMap under a unique `stream_id`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use iroh::endpoint::Connection;
 use iroh::{EndpointId, SecretKey};
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
 use meshly_core_common::group::{
@@ -41,8 +42,8 @@ use meshly_core_common::group::{
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{Capability, CapabilitySet, Decision, DenyReason};
 use meshly_core_common::protocol::{
-    CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP, PeerInfo,
-    PeerServiceInfo,
+    CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP,
+    ConfigEditState, PeerInfo, PeerServiceInfo,
 };
 use meshly_core_common::uuid::{redact_public_uuid, validate_public_uuid};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -303,6 +304,17 @@ pub struct Session {
     ///
     /// [`CAPABILITY_MULTI_STREAM`]: meshly_core_common::protocol::CAPABILITY_MULTI_STREAM
     pub supports_multi_stream: bool,
+    /// Whether this session advertised `"config-edit"` in `Hello` (it can
+    /// act as a config-edit target).
+    pub supports_config_edit: bool,
+    /// The live control connection, used by the server to open the forwarded
+    /// `ConfigEditRequest` bi-stream to this target. Cleared on teardown.
+    pub connection: Option<Connection>,
+    /// Latest `ConfigEditState` reported by this target session. Cleared when
+    /// the session ends.
+    pub config_edit_state: Option<ConfigEditState>,
+    /// Per-session config-edit request timestamps for the rate limiter.
+    config_edit_requests: Arc<Mutex<VecDeque<Instant>>>,
 }
 
 impl Session {
@@ -320,8 +332,39 @@ impl Session {
             caps,
             cancel: CancellationToken::new(),
             supports_multi_stream,
+            supports_config_edit: false,
+            connection: None,
+            config_edit_state: None,
+            config_edit_requests: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
+
+    fn allow_config_edit_request(&self, now: Instant, limit: usize, window: Duration) -> bool {
+        let Ok(mut requests) = self.config_edit_requests.lock() else {
+            return false;
+        };
+        while let Some(front) = requests.front()
+            && now.duration_since(*front) >= window
+        {
+            requests.pop_front();
+        }
+        if requests.len() >= limit {
+            return false;
+        }
+        requests.push_back(now);
+        true
+    }
+}
+
+/// Snapshot of a candidate config-edit target session, used by the control
+/// handler before forwarding a request.
+#[derive(Debug, Clone)]
+pub struct ConfigEditTargetSession {
+    pub session_id: u64,
+    pub connection: Option<Connection>,
+    pub supports_config_edit: bool,
+    pub state: Option<ConfigEditState>,
+    pub authorized: bool,
 }
 
 /// Result of admitting a control session: the group plus the exact session id
@@ -1099,11 +1142,27 @@ impl ServerState {
     /// or anything else a same-group peer should not see. Offline sessions
     /// and their services are gone from the maps, so they cannot appear here.
     pub fn discover(&self, group: &Group) -> Vec<PeerInfo> {
+        self.discover_at(
+            group,
+            unix_now(),
+            meshly_core_common::auth::DEFAULT_CLOCK_SKEW_SECS,
+        )
+    }
+
+    /// [`ServerState::discover`] against an explicit clock (used by the
+    /// control handler's policy clock/default skew).
+    pub fn discover_at(
+        &self,
+        group: &Group,
+        now: i64,
+        skew: i64,
+    ) -> Vec<PeerInfo> {
         let mut peers: Vec<PeerInfo> = group
             .sessions
             .iter()
             .map(|session| {
                 let node = *session.key();
+                let session = session.value();
                 let mut services: Vec<PeerServiceInfo> = group
                     .services
                     .iter()
@@ -1115,15 +1174,159 @@ impl ServerState {
                     })
                     .collect();
                 services.sort_by(|a, b| a.name.cmp(&b.name));
+                let config_editable = session.supports_config_edit
+                    && session.config_edit_state.is_some_and(|s| s.editable)
+                    && self.session_verified_account(group, &node, session, now, skew);
+                let config_revision = if config_editable {
+                    session.config_edit_state.map(|s| s.revision)
+                } else {
+                    None
+                };
                 PeerInfo {
                     node_id: canonical_node_id(&node),
                     label: session.node_label.clone(),
                     services,
+                    config_editable,
+                    config_revision,
                 }
             })
             .collect();
         peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         peers
+    }
+
+    /// Whether a live session is a verified authenticated account-group
+    /// (`u1:`) session whose entitlement token is currently valid.
+    fn session_verified_account(
+        &self,
+        group: &Group,
+        node: &EndpointId,
+        session: &Session,
+        now: i64,
+        skew: i64,
+    ) -> bool {
+        group.kind() == GroupKind::Account
+            && is_account_scope_key(&group.scope_key)
+            && !self.is_node_revoked(*node)
+            && session.auth.as_ref().is_some_and(|auth| {
+                account_group_scope(&auth.user_id) == group.scope_key
+                    && now <= auth.expires_at.saturating_add(skew)
+                    && !self.is_token_revoked(&auth.jti)
+            })
+    }
+
+    /// Attach the live control connection and advertised `config-edit`
+    /// capability to the exact session id installed by `Hello`.
+    pub fn attach_session_connection(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        session_id: u64,
+        connection: Connection,
+        supports_config_edit: bool,
+    ) {
+        if let Some(mut session) = group.sessions.get_mut(&node)
+            && session.session_id == session_id
+        {
+            session.connection = Some(connection);
+            session.supports_config_edit = supports_config_edit;
+        }
+    }
+
+    /// Whether `session_id` is still the live, verified account-group session
+    /// for `node` (used before forwarding/relaying config-edit frames).
+    pub fn config_edit_authorized(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        session_id: u64,
+        now: i64,
+        skew: i64,
+    ) -> bool {
+        let Some(session) = group.sessions.get(&node) else {
+            return false;
+        };
+        session.session_id == session_id
+            && self.session_verified_account(group, &node, &session, now, skew)
+    }
+
+    /// Snapshot of a candidate config-edit target in the caller's own group.
+    /// Returns `None` when no live session exists; `authorized` is false when
+    /// the session is not a currently valid authenticated account session.
+    pub fn config_edit_target_session(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        now: i64,
+        skew: i64,
+    ) -> Option<ConfigEditTargetSession> {
+        let session = group.sessions.get(&node)?;
+        let authorized = self.session_verified_account(group, &node, &session, now, skew);
+        Some(ConfigEditTargetSession {
+            session_id: session.session_id,
+            connection: session.connection.clone(),
+            supports_config_edit: session.supports_config_edit,
+            state: session.config_edit_state,
+            authorized,
+        })
+    }
+
+    /// Update the target's reported state. Non-account/unauthenticated or
+    /// non-capable sessions are ignored; the server clears state on drop.
+    pub fn update_config_edit_state(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        session_id: u64,
+        state: ConfigEditState,
+        now: i64,
+        skew: i64,
+    ) -> bool {
+        let Some(mut session) = group.sessions.get_mut(&node) else {
+            return false;
+        };
+        if session.session_id != session_id
+            || !session.supports_config_edit
+            || !self.session_verified_account(group, &node, &session, now, skew)
+        {
+            return false;
+        }
+        session.config_edit_state = Some(state);
+        true
+    }
+
+    /// On an applied edit (`ok: true`), update the target session's advertised
+    /// revision so `Discover` cannot lag behind a successful response.
+    pub fn note_config_edit_revision(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        session_id: u64,
+        new_revision: u64,
+    ) {
+        if let Some(mut session) = group.sessions.get_mut(&node)
+            && session.session_id == session_id
+            && let Some(state) = session.config_edit_state.as_mut()
+        {
+            state.revision = new_revision;
+        }
+    }
+
+    /// Charge one config-edit request against the initiator session's sliding
+    /// window. Returns `false` when the limit is exhausted.
+    pub fn config_edit_rate_limit_ok(
+        &self,
+        group: &Group,
+        node: EndpointId,
+        session_id: u64,
+        limit: usize,
+        window: Duration,
+    ) -> bool {
+        let Some(session) = group.sessions.get(&node) else {
+            return false;
+        };
+        session.session_id == session_id
+            && session.allow_config_edit_request(Instant::now(), limit, window)
     }
 
     /// Resolve a public uuid to the endpoint it points at.
