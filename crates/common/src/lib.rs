@@ -75,10 +75,13 @@ pub use keyset::{
 };
 #[cfg(feature = "license")]
 pub use license::{
-    CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEY,
-    LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload, LicenseSnapshot, LicenseState,
-    ServerMode, default_license_path, default_sig_path, install_license, license_ceiling,
-    license_pubkey_b64, load_license_from_disk, now_secs, resolve_license_pubkey, verify_license,
+    CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_PUBKEY_ENV, LICENSE_PUBLIC_KEYS,
+    LICENSE_PUBLIC_KEY, LICENSE_SCHEMA_VERSION, LicenseError, LicenseKeySet, LicensePayload,
+    LicenseSnapshot, LicenseState, ServerMode, default_license_path, default_sig_path,
+    install_license, install_license_with_keys, license_ceiling, license_pubkey_b64,
+    license_pubkeys_b64, load_license_from_disk, load_license_from_disk_with_keys,
+    load_license_with_resolved_keys, now_secs, resolve_license_pubkey, resolve_license_pubkeys,
+    verify_license, verify_license_with_key_set,
 };
 pub use net::{CidrError, IpCidr, parse_ip_cidrs};
 pub use policy::{

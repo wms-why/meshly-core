@@ -93,11 +93,27 @@ A licence is a **detached minisign pair**:
 <config_dir>/meshly-core/license.json.minisig  # minisign -S -m license.json
 ```
 
-- **Two independent keys.** Licences use `LICENSE_PUBLIC_KEY` /
-  `MESHLY_LICENSE_PUBKEY`; releases use `update::MINISIGN_PUBLIC_KEY` /
-  `MESHLY_UPDATE_PUBKEY`. Neither key may authorise the other's documents. The
-  embedded licence key is empty until an offline keypair exists — that is
-  expected.
+- **Two independent keys, with a trusted key set for licences.** Licences
+  verify against the compiled `LICENSE_PUBLIC_KEYS` set (whose default is
+  `LICENSE_PUBLIC_KEY`) or `MESHLY_LICENSE_PUBKEY`. The env value accepts either
+  one base64 minisign public key (legacy single-key behaviour) or a
+  comma-separated list of keys; a non-empty env value replaces the compiled
+  set and an empty value falls back to it. Every key must be a valid minisign
+  public key with a unique minisign key id — empty entries and duplicate key
+  ids fail closed (`LicenseError::InvalidKeySet`). Verification selects the
+  trusted key whose 8-byte minisign key id matches the signature and rejects
+  an unknown key id (`LicenseError::UnknownKeyId`) without trying unrelated
+  keys as fallback. Releases use `update::MINISIGN_PUBLIC_KEY` /
+  `MESHLY_UPDATE_PUBKEY`; neither key (set) may authorise the other's
+  documents. The embedded licence key set is empty until an offline keypair
+  exists — that is expected, and no key still fails closed with
+  `LicenseError::NoPublicKey`.
+- **Rotation sequence.** First ship a release that trusts both the current and
+  the next key (append the incoming key's base64 body to `LICENSE_PUBLIC_KEYS`,
+  or configure both keys comma-separated in `MESHLY_LICENSE_PUBKEY`). Then
+  switch signing to the next key, wait past the longest licence validity so
+  every licence signed by the old key has expired, and only then remove the
+  old key in a later release.
 - **Fail closed.** Unlike `update.rs` (which warns and installs unsigned when no
   key is set), a licence with **no** public key fails with
   `LicenseError::NoPublicKey`. Never make a missing key mean "trust anything".
@@ -138,7 +154,9 @@ A licence is a **detached minisign pair**:
   capability grants change.
 - **Install is verify-before-write.** `install_license` verifies payload +
   signature (and rejects an already-expired licence) before the atomic `0600`
-  write of both files; a bad input leaves the old licence intact.
+  write of both files; a bad input leaves the old licence intact. Errors never
+  log key material; an unknown-key error names only the 16-hex-digit minisign
+  key id.
 
 ### CLI
 

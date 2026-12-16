@@ -12,7 +12,8 @@ use std::time::Duration;
 use meshly_core_common::config::LicenseConfig;
 use meshly_core_common::license::{
     LicenseError, LicenseState, days_remaining, default_license_path, default_sig_path,
-    install_license, load_license_from_disk, now_secs, resolve_license_pubkey,
+    install_license_with_keys, load_license_with_resolved_keys, now_secs,
+    resolve_license_pubkeys,
 };
 use tracing::{info, warn};
 
@@ -63,15 +64,13 @@ pub fn resolve_license_path(config: Option<&LicenseConfig>) -> Result<PathBuf, L
     }
 }
 
-/// Load the licence at `path` with the public key in force.
+/// Load the licence at `path` with the full trusted key set in force.
 ///
-/// With no public key configured, [`resolve_license_pubkey`] fails and this
-/// passes an empty key to [`load_license_from_disk`], which reports
-/// [`LicenseState::Invalid`] for an existing file (fail closed) and
-/// [`LicenseState::None`] when no file is installed.
+/// With no public key configured (or a malformed key list), resolution fails
+/// closed: an existing licence reports [`LicenseState::Invalid`], while no
+/// installed file still reports [`LicenseState::None`].
 pub fn load_path(path: &Path, server_node_id: Option<iroh::EndpointId>) -> LicenseState {
-    let pubkey = resolve_license_pubkey().unwrap_or_default();
-    load_license_from_disk(path, &pubkey, server_node_id, now_secs())
+    load_license_with_resolved_keys(path, server_node_id, now_secs())
 }
 
 /// Load the licence from disk, logging what was found.
@@ -144,16 +143,16 @@ pub fn install_from_cli(
     dst_payload: &Path,
     server_node_id: Option<iroh::EndpointId>,
 ) -> Result<LicenseState, LicenseError> {
-    let pubkey = resolve_license_pubkey()?;
+    let keys = resolve_license_pubkeys()?;
     let sig_path = match src_sig {
         Some(path) => path.to_path_buf(),
         None => default_sig_path(src_payload),
     };
-    install_license(
+    install_license_with_keys(
         src_payload,
         &sig_path,
         dst_payload,
-        &pubkey,
+        &keys,
         server_node_id,
         now_secs(),
     )

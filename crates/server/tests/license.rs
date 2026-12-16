@@ -124,7 +124,7 @@ fn no_public_key_fails_closed_even_for_a_valid_signature() {
 #[test]
 fn update_release_key_cannot_authorise_a_licence() {
     let (bytes, sig) = sign_payload(&payload(NOW, ServerMode::Standalone, pro_caps()));
-    assert_eq!(
+    assert!(matches!(
         verify_license(
             &bytes,
             &sig,
@@ -132,8 +132,8 @@ fn update_release_key_cannot_authorise_a_licence() {
             None,
             NOW
         ),
-        Err(LicenseError::SignatureMismatch)
-    );
+        Err(LicenseError::UnknownKeyId(_))
+    ));
     // Signing with the licence key does not make the document a valid
     // *release* manifest either; the constants are distinct.
     assert_ne!(
@@ -447,15 +447,23 @@ path = "{}"
     config
 }
 
-fn run_cli(config: &std::path::Path, args: &[&str]) -> std::process::Output {
+fn run_cli_with_pubkey(
+    config: &std::path::Path,
+    args: &[&str],
+    pubkey: &str,
+) -> std::process::Output {
     ProcessCommand::new(env!("CARGO_BIN_EXE_meshly-core-server"))
         .arg("--config")
         .arg(config)
         .args(args)
-        .env("MESHLY_LICENSE_PUBKEY", test_pubkey())
+        .env("MESHLY_LICENSE_PUBKEY", pubkey)
         .env_remove("MESHLY_UPDATE_PUBKEY")
         .output()
         .expect("run meshly-core-server")
+}
+
+fn run_cli(config: &std::path::Path, args: &[&str]) -> std::process::Output {
+    run_cli_with_pubkey(config, args, &test_pubkey())
 }
 
 #[test]
@@ -499,7 +507,6 @@ fn cli_installs_and_reports_a_license() {
     assert_eq!(status_json["license"]["state"], "valid");
     assert_eq!(status_json["license"]["plan"], "pro");
     assert_eq!(status_json["license"]["mode"], "standalone");
-
     // `--license-path` alias overrides the configured destination.
     let other_path = dir.path().join("explicit").join("license.json");
     std::fs::copy(&license_path, &other_path).ok();
@@ -540,6 +547,58 @@ fn cli_installs_and_reports_a_license() {
     assert!(out.status.success());
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["license"]["state"], "none");
+}
+
+#[test]
+fn cli_env_list_accepts_a_retiring_key_and_rejects_it_when_removed() {
+    let dir = tempdir().unwrap();
+    let license_path = dir.path().join("retiring-installed").join("license.json");
+    let config = cli_config(dir.path(), &license_path);
+
+    let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let (bytes, _) = sign_payload(&payload(now_secs(), ServerMode::Standalone, pro_caps()));
+    let sig = minisign::sign(None, &retiring.sk, &bytes[..], None, None)
+        .unwrap()
+        .to_string();
+    let src = dir.path().join("retiring.json");
+    std::fs::write(&src, &bytes).unwrap();
+    std::fs::write(default_sig_path(&src), &sig).unwrap();
+
+    let list = format!("{},{}", test_pubkey(), retiring.pk.to_base64());
+    let out = run_cli_with_pubkey(
+        &config,
+        &[
+            "license",
+            "install",
+            src.to_str().unwrap(),
+            "--signature",
+            default_sig_path(&src).to_str().unwrap(),
+        ],
+        &list,
+    );
+    assert!(
+        out.status.success(),
+        "retiring-key install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_cli_with_pubkey(&config, &["license", "status"], &list);
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["license"]["state"], "valid");
+
+    // Removing the retiring key from the trusted set fails closed with an
+    // explicit unknown key id instead of trying another key.
+    let out = run_cli_with_pubkey(&config, &["license", "status"], &test_pubkey());
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["license"]["state"], "invalid");
+    assert!(
+        json["license"]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("unknown key id")),
+        "{json}"
+    );
 }
 
 #[test]

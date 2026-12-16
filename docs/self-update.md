@@ -76,8 +76,9 @@ binaries" rule.
   installable.
 - Key rotation has no key *list*: publish the new key in a release, wait for
   clients to reach it, then rotate the secret.
-- The licence key (`LICENSE_PUBLIC_KEY` / `MESHLY_LICENSE_PUBKEY`) is a
-  **different** key and cannot authorise a release; see
+- The licence keys (`LICENSE_PUBLIC_KEY` / `LICENSE_PUBLIC_KEYS`, overridden by
+  the single key or comma-separated key list in `MESHLY_LICENSE_PUBKEY`) are a
+  **different** key set and cannot authorise a release; see
   [`policy-and-licensing.md`](policy-and-licensing.md).
 
 ## Process behaviour

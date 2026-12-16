@@ -8,10 +8,20 @@
 //! ```
 //!
 //! `minisign -S -m license.json` produces the second file. The payload is a
-//! [`LicensePayload`]; the signature is checked with
-//! [`LICENSE_PUBLIC_KEY`] (or `MESHLY_LICENSE_PUBKEY`), a key that is
-//! **independent** of the release-signing key in [`crate::update`]. Rotating
-//! one must never rotate the other.
+//! [`LicensePayload`]; the signature is checked against a trusted key set
+//! compiled from [`LICENSE_PUBLIC_KEYS`] or overridden by
+//! `MESHLY_LICENSE_PUBKEY` (one key or a comma-separated list). Minisign
+//! signatures carry their own 8-byte key id, so verification selects the
+//! trusted key with the matching key id and never tries unrelated keys as a
+//! fallback. Licence keys are **independent** of the release-signing key in
+//! [`crate::update`]; rotating one must never rotate the other.
+//!
+//! ## Key rotation
+//!
+//! Compile the incoming key into [`LICENSE_PUBLIC_KEYS`] alongside the current
+//! key and ship that release **before** switching the signer. Keep both keys
+//! trusted until every licence signed by the old key has expired, then remove
+//! the old key in a later release.
 //!
 //! ## Fail closed
 //!
@@ -42,11 +52,15 @@
 //! licence expires keeps every established session up and downgrades new
 //! sessions to Free standalone (see `crate::server`'s policy engine).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -72,7 +86,26 @@ pub const CLOCK_SKEW_SECS: i64 = 300;
 /// here when the key exists.
 pub const LICENSE_PUBLIC_KEY: &str = "";
 
-/// Environment override for the licence public key (tests and key rotation).
+/// Compiled trusted licence public-key set (current key plus the incoming key
+/// during a rotation window).
+///
+/// The first entry is [`LICENSE_PUBLIC_KEY`] (the legacy/default key). To
+/// rotate, append the incoming key's base64 body here in a release **before**
+/// switching the signer; keep both until every licence signed by the old key
+/// has expired, then remove the old entry. Empty entries in this compiled
+/// array are treated as unused slots.
+///
+/// Key ids are derived from the minisign public keys themselves; duplicate key
+/// ids in a set are rejected.
+pub const LICENSE_PUBLIC_KEYS: &[&str] = &[
+    LICENSE_PUBLIC_KEY,
+    // Incoming/retiring licence public key (base64 body) goes here.
+];
+
+/// Environment override for the licence public-key set (tests and key
+/// rotation): either one base64 minisign public key (legacy behaviour) or a
+/// comma-separated list of keys. A non-empty value replaces
+/// [`LICENSE_PUBLIC_KEYS`] entirely.
 pub const LICENSE_PUBKEY_ENV: &str = "MESHLY_LICENSE_PUBKEY";
 
 /// How a server is operated.
@@ -304,6 +337,10 @@ pub enum LicenseError {
     NoPublicKey,
     #[error("invalid license public key: {0}")]
     InvalidPublicKey(String),
+    #[error("invalid license public key set: {0}")]
+    InvalidKeySet(String),
+    #[error("license signed by unknown key id {0}")]
+    UnknownKeyId(String),
     #[error("malformed license signature: {0}")]
     InvalidSignature(String),
     #[error("license signature did not verify")]
@@ -382,32 +419,229 @@ pub fn default_license_path() -> Result<PathBuf, LicenseError> {
     Ok(base.join("meshly-core").join("license.json"))
 }
 
-/// The public key in force: `MESHLY_LICENSE_PUBKEY` if set, else
-/// [`LICENSE_PUBLIC_KEY`]. May be empty (callers then fail closed).
-pub fn license_pubkey_b64() -> String {
-    let env = std::env::var(LICENSE_PUBKEY_ENV).unwrap_or_default();
-    if env.trim().is_empty() {
-        LICENSE_PUBLIC_KEY.trim().to_string()
-    } else {
-        env.trim().to_string()
+fn hex_key_id(key_id: &[u8; 8]) -> String {
+    key_id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn minisign_key_id_from_public_b64(key_b64: &str) -> Result<[u8; 8], LicenseError> {
+    let bin = STANDARD
+        .decode(key_b64)
+        .map_err(|e| LicenseError::InvalidPublicKey(e.to_string()))?;
+    if bin.len() != 42 {
+        return Err(LicenseError::InvalidPublicKey(
+            "invalid minisign public key length".into(),
+        ));
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&bin[2..10]);
+    Ok(key_id)
+}
+
+fn minisign_key_id_from_signature(sig_text: &str) -> Result<[u8; 8], LicenseError> {
+    let line = sig_text
+        .lines()
+        .nth(1)
+        .ok_or_else(|| LicenseError::InvalidSignature("missing signature line".into()))?
+        .trim();
+    let bin = STANDARD
+        .decode(line)
+        .map_err(|e| LicenseError::InvalidSignature(e.to_string()))?;
+    if bin.len() != 74 {
+        return Err(LicenseError::InvalidSignature(
+            "invalid minisign signature encoding".into(),
+        ));
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&bin[2..10]);
+    Ok(key_id)
+}
+
+/// A trusted set of minisign licence public keys indexed by their 8-byte
+/// minisign key id.
+///
+/// `Debug` only prints key ids, never key material. Verification selects the
+/// one key whose id matches the signature's id; an unknown id fails closed.
+#[derive(Clone, Default)]
+pub struct LicenseKeySet {
+    keys: BTreeMap<[u8; 8], minisign_verify::PublicKey>,
+}
+
+impl fmt::Debug for LicenseKeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<_> = self.keys.keys().map(hex_key_id).collect();
+        f.debug_struct("LicenseKeySet")
+            .field("key_ids", &ids)
+            .finish()
     }
 }
 
-/// The public key in force, failing closed when none is configured.
-pub fn resolve_license_pubkey() -> Result<String, LicenseError> {
-    let key = license_pubkey_b64();
-    if key.is_empty() {
-        Err(LicenseError::NoPublicKey)
-    } else {
-        Ok(key)
+impl LicenseKeySet {
+    /// An empty key set (verification fails closed with `NoPublicKey`).
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    /// Number of trusted keys in the set.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether the set has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Trusted minisign key ids, rendered as lowercase hex.
+    pub fn key_ids(&self) -> Vec<String> {
+        self.keys.keys().map(hex_key_id).collect()
+    }
+
+    fn insert_b64(&mut self, key_b64: &str) -> Result<(), LicenseError> {
+        let public_key = minisign_verify::PublicKey::from_base64(key_b64)
+            .map_err(|e| LicenseError::InvalidPublicKey(e.to_string()))?;
+        let key_id = minisign_key_id_from_public_b64(key_b64)?;
+        if self.keys.contains_key(&key_id) {
+            return Err(LicenseError::InvalidKeySet(format!(
+                "duplicate minisign key id {}",
+                hex_key_id(&key_id)
+            )));
+        }
+        self.keys.insert(key_id, public_key);
+        Ok(())
+    }
+
+    /// Parse a single base64 minisign public key as a one-element set.
+    pub fn from_single(key_b64: &str) -> Result<Self, LicenseError> {
+        let key = key_b64.trim();
+        if key.is_empty() {
+            return Err(LicenseError::NoPublicKey);
+        }
+        let mut set = Self::new();
+        set.insert_b64(key)?;
+        Ok(set)
+    }
+
+    /// Parse a single key or a comma-separated list of keys. Empty entries,
+    /// malformed keys, and duplicate key ids all fail closed.
+    pub fn parse_list(raw: &str) -> Result<Self, LicenseError> {
+        if raw.trim().is_empty() {
+            return Err(LicenseError::NoPublicKey);
+        }
+        let entries: Vec<String> = raw.split(',').map(|part| part.trim().to_string()).collect();
+        Self::parse_entries(&entries)
+    }
+
+    /// Parse an explicit list of base64 keys. Empty entries, malformed keys,
+    /// and duplicate key ids all fail closed.
+    pub fn parse_entries(entries: &[String]) -> Result<Self, LicenseError> {
+        if entries.is_empty() {
+            return Err(LicenseError::NoPublicKey);
+        }
+        let mut set = Self::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            let key = entry.trim();
+            if key.is_empty() {
+                return Err(LicenseError::InvalidKeySet(format!(
+                    "empty public key entry at index {idx}"
+                )));
+            }
+            set.insert_b64(key)?;
+        }
+        Ok(set)
+    }
+
+    /// Select a key by the signature's minisign key id and verify the detached
+    /// signature. There is no fallback to other keys.
+    pub fn verify_signature(
+        &self,
+        payload_bytes: &[u8],
+        sig_text: &str,
+    ) -> Result<(), LicenseError> {
+        if self.is_empty() {
+            return Err(LicenseError::NoPublicKey);
+        }
+        let signature = minisign_verify::Signature::decode(sig_text)
+            .map_err(|e| LicenseError::InvalidSignature(e.to_string()))?;
+        let key_id = minisign_key_id_from_signature(sig_text)?;
+        let public_key = self
+            .keys
+            .get(&key_id)
+            .ok_or_else(|| LicenseError::UnknownKeyId(hex_key_id(&key_id)))?;
+        public_key
+            .verify(payload_bytes, &signature, false)
+            .map_err(|_| LicenseError::SignatureMismatch)
+    }
+}
+
+/// Effective trusted key entries from `MESHLY_LICENSE_PUBKEY` (if non-empty)
+/// or the compiled [`LICENSE_PUBLIC_KEYS`] set. A non-empty env value replaces
+/// the compiled set entirely; malformed entries are preserved so resolution
+/// can reject them instead of silently skipping them.
+pub fn license_pubkeys_b64() -> Vec<String> {
+    if let Ok(env) = std::env::var(LICENSE_PUBKEY_ENV)
+        && !env.trim().is_empty()
+    {
+        return env
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .collect();
+    }
+    LICENSE_PUBLIC_KEYS
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// Legacy singular view: the first effective key, or empty when none is
+/// configured. Use [`license_pubkeys_b64`] / [`resolve_license_pubkeys`] for
+/// the full trusted set.
+pub fn license_pubkey_b64() -> String {
+    license_pubkeys_b64().into_iter().next().unwrap_or_default()
+}
+
+/// Effective trusted key set, failing closed when none is configured or the
+/// configured list is malformed.
+pub fn resolve_license_pubkeys() -> Result<LicenseKeySet, LicenseError> {
+    LicenseKeySet::parse_entries(&license_pubkeys_b64())
+}
+
+/// Legacy singular resolution: validates the effective set and returns its
+/// first key, failing closed when none is configured or the list is malformed.
+pub fn resolve_license_pubkey() -> Result<String, LicenseError> {
+    let entries = license_pubkeys_b64();
+    let _ = LicenseKeySet::parse_entries(&entries)?;
+    Ok(entries
+        .into_iter()
+        .find(|key| !key.is_empty())
+        .unwrap_or_default())
+}
+
+/// Verify a licence payload against a trusted key set and classify it at
+/// `now_secs`.
+///
+/// This is the single verification path; install and load both use it, so the
+/// install-time and run-time rules cannot drift.
+pub fn verify_license_with_key_set(
+    payload_bytes: &[u8],
+    sig_text: &str,
+    keys: &LicenseKeySet,
+    server_node_id: Option<EndpointId>,
+    now_secs: i64,
+) -> Result<LicenseState, LicenseError> {
+    keys.verify_signature(payload_bytes, sig_text)?;
+
+    let payload: LicensePayload = serde_json::from_slice(payload_bytes)
+        .map_err(|e| LicenseError::ParseJson(e.to_string()))?;
+    validate_payload(&payload, server_node_id, now_secs)?;
+    Ok(classify(payload, now_secs))
 }
 
 /// Verify a licence payload against a detached minisign signature and
 /// classify it at `now_secs`.
 ///
-/// This is the single verification path; install and load both use it, so the
-/// install-time and run-time rules cannot drift.
+/// Single-key compatibility wrapper: wraps `pubkey_b64` in a one-element
+/// [`LicenseKeySet`] and delegates to [`verify_license_with_key_set`].
 pub fn verify_license(
     payload_bytes: &[u8],
     sig_text: &str,
@@ -415,22 +649,8 @@ pub fn verify_license(
     server_node_id: Option<EndpointId>,
     now_secs: i64,
 ) -> Result<LicenseState, LicenseError> {
-    let key_b64 = pubkey_b64.trim();
-    if key_b64.is_empty() {
-        return Err(LicenseError::NoPublicKey);
-    }
-    let public_key = minisign_verify::PublicKey::from_base64(key_b64)
-        .map_err(|e| LicenseError::InvalidPublicKey(e.to_string()))?;
-    let signature = minisign_verify::Signature::decode(sig_text)
-        .map_err(|e| LicenseError::InvalidSignature(e.to_string()))?;
-    public_key
-        .verify(payload_bytes, &signature, false)
-        .map_err(|_| LicenseError::SignatureMismatch)?;
-
-    let payload: LicensePayload = serde_json::from_slice(payload_bytes)
-        .map_err(|e| LicenseError::ParseJson(e.to_string()))?;
-    validate_payload(&payload, server_node_id, now_secs)?;
-    Ok(classify(payload, now_secs))
+    let keys = LicenseKeySet::from_single(pubkey_b64)?;
+    verify_license_with_key_set(payload_bytes, sig_text, &keys, server_node_id, now_secs)
 }
 
 fn validate_payload(
@@ -523,14 +743,15 @@ fn humanize_secs(secs: i64) -> String {
     }
 }
 
-/// Load and verify the licence at `license_path`.
+/// Load and verify the licence at `license_path` against an explicit trusted
+/// key set.
 ///
 /// A missing file is [`LicenseState::None`]; anything else that goes wrong is
 /// [`LicenseState::Invalid`] so the server can keep running on Free and show
 /// the error instead of refusing to start.
-pub fn load_license_from_disk(
+pub fn load_license_from_disk_with_keys(
     license_path: &Path,
-    pubkey_b64: &str,
+    keys: &LicenseKeySet,
     server_node_id: Option<EndpointId>,
     now_secs: i64,
 ) -> LicenseState {
@@ -554,7 +775,7 @@ pub fn load_license_from_disk(
             };
         }
     };
-    match verify_license(&payload, &sig, pubkey_b64, server_node_id, now_secs) {
+    match verify_license_with_key_set(&payload, &sig, keys, server_node_id, now_secs) {
         Ok(state) => state,
         Err(e) => LicenseState::Invalid {
             error: e.to_string(),
@@ -562,17 +783,64 @@ pub fn load_license_from_disk(
     }
 }
 
+/// Load and verify the licence at `license_path` using the effective key set
+/// from `MESHLY_LICENSE_PUBKEY` or [`LICENSE_PUBLIC_KEYS`].
+pub fn load_license_with_resolved_keys(
+    license_path: &Path,
+    server_node_id: Option<EndpointId>,
+    now_secs: i64,
+) -> LicenseState {
+    if !license_path.exists() {
+        return LicenseState::None;
+    }
+    let keys = match resolve_license_pubkeys() {
+        Ok(keys) => keys,
+        Err(e) => {
+            return LicenseState::Invalid {
+                error: e.to_string(),
+            };
+        }
+    };
+    load_license_from_disk_with_keys(license_path, &keys, server_node_id, now_secs)
+}
+
+/// Load and verify the licence at `license_path` against a single key or a
+/// comma-separated key list.
+///
+/// A missing file is [`LicenseState::None`]; anything else that goes wrong is
+/// [`LicenseState::Invalid`] so the server can keep running on Free and show
+/// the error instead of refusing to start.
+pub fn load_license_from_disk(
+    license_path: &Path,
+    pubkey_b64: &str,
+    server_node_id: Option<EndpointId>,
+    now_secs: i64,
+) -> LicenseState {
+    if !license_path.exists() {
+        return LicenseState::None;
+    }
+    let keys = match LicenseKeySet::parse_list(pubkey_b64) {
+        Ok(keys) => keys,
+        Err(e) => {
+            return LicenseState::Invalid {
+                error: e.to_string(),
+            };
+        }
+    };
+    load_license_from_disk_with_keys(license_path, &keys, server_node_id, now_secs)
+}
+
 /// Verify and install a licence pair at `dst_payload` (plus
-/// `<dst_payload>.minisig`).
+/// `<dst_payload>.minisig`) against an explicit trusted key set.
 ///
 /// Verification happens **before** anything is written, so a bad file never
 /// leaves a half-installed licence behind. An already-expired licence is
 /// refused outright: installing it would only downgrade the server.
-pub fn install_license(
+pub fn install_license_with_keys(
     src_payload: &Path,
     src_sig: &Path,
     dst_payload: &Path,
-    pubkey_b64: &str,
+    keys: &LicenseKeySet,
     server_node_id: Option<EndpointId>,
     now_secs: i64,
 ) -> Result<LicenseState, LicenseError> {
@@ -580,7 +848,7 @@ pub fn install_license(
         .map_err(|e| LicenseError::Io(format!("read {}: {e}", src_payload.display())))?;
     let sig = std::fs::read_to_string(src_sig)
         .map_err(|e| LicenseError::Io(format!("read {}: {e}", src_sig.display())))?;
-    let state = verify_license(&payload, &sig, pubkey_b64, server_node_id, now_secs)?;
+    let state = verify_license_with_key_set(&payload, &sig, keys, server_node_id, now_secs)?;
     match &state {
         LicenseState::Expired { .. } => {
             return Err(LicenseError::InvalidField(
@@ -604,6 +872,27 @@ pub fn install_license(
     atomic_write(dst_payload, &payload)?;
     atomic_write(&default_sig_path(dst_payload), sig_text.as_bytes())?;
     Ok(state)
+}
+
+/// Verify and install a licence pair against a single key or a comma-separated
+/// key list.
+pub fn install_license(
+    src_payload: &Path,
+    src_sig: &Path,
+    dst_payload: &Path,
+    pubkey_b64: &str,
+    server_node_id: Option<EndpointId>,
+    now_secs: i64,
+) -> Result<LicenseState, LicenseError> {
+    let keys = LicenseKeySet::parse_list(pubkey_b64)?;
+    install_license_with_keys(
+        src_payload,
+        src_sig,
+        dst_payload,
+        &keys,
+        server_node_id,
+        now_secs,
+    )
 }
 
 /// Write `bytes` to `path` atomically.
@@ -646,7 +935,11 @@ mod tests {
     }
 
     fn sign(bytes: &[u8]) -> String {
-        minisign::sign(None, &TEST_KEY.sk, bytes, None, None)
+        sign_with(&TEST_KEY, bytes)
+    }
+
+    fn sign_with(key: &minisign::KeyPair, bytes: &[u8]) -> String {
+        minisign::sign(None, &key.sk, bytes, None, None)
             .expect("sign")
             .to_string()
     }
@@ -710,16 +1003,21 @@ mod tests {
         let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let bytes = serde_json::to_vec(&payload(NOW + 100)).unwrap();
         let sig = sign(&bytes);
-        assert_eq!(
+        assert!(matches!(
             verify_license(&bytes, &sig, &other.pk.to_base64(), None, NOW),
-            Err(LicenseError::SignatureMismatch)
-        );
+            Err(LicenseError::UnknownKeyId(_))
+        ));
         // The release-signing key is a real but unrelated key.
-        assert_eq!(
-            verify_license(&bytes, &sig, crate::update::MINISIGN_PUBLIC_KEY, None, NOW),
-            Err(LicenseError::SignatureMismatch),
-            "license verification must never accept the release key"
-        );
+        assert!(matches!(
+            verify_license(
+                &bytes,
+                &sig,
+                crate::update::MINISIGN_PUBLIC_KEY,
+                None,
+                NOW
+            ),
+            Err(LicenseError::UnknownKeyId(_))
+        ));
     }
 
     #[test]
@@ -972,7 +1270,7 @@ mod tests {
         // Wrong key: nothing is written.
         let other_dst = dir.path().join("other").join("license.json");
         let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        assert_eq!(
+        assert!(matches!(
             install_license(
                 &src_payload,
                 &src_sig,
@@ -981,8 +1279,8 @@ mod tests {
                 None,
                 NOW
             ),
-            Err(LicenseError::SignatureMismatch)
-        );
+            Err(LicenseError::UnknownKeyId(_))
+        ));
         assert!(!other_dst.exists());
 
         // No key: fail closed, nothing written.
@@ -1024,5 +1322,201 @@ mod tests {
         std::fs::write(default_sig_path(&corrupt), b"garbage").unwrap();
         let loaded = load_license_from_disk(&corrupt, &test_pubkey(), None, NOW);
         assert!(matches!(loaded, LicenseState::Invalid { .. }));
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LicenseEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl LicenseEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(LICENSE_PUBKEY_ENV);
+            // SAFETY: every test that touches the licence env var holds
+            // ENV_LOCK, so no other test reads it concurrently.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(LICENSE_PUBKEY_ENV, value),
+                    None => std::env::remove_var(LICENSE_PUBKEY_ENV),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for LicenseEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same ENV_LOCK contract as `set`.
+            unsafe {
+                match self.previous.take() {
+                    Some(previous) => std::env::set_var(LICENSE_PUBKEY_ENV, previous),
+                    None => std::env::remove_var(LICENSE_PUBKEY_ENV),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_set_selects_by_minisign_key_id_and_accepts_retiring_key() {
+        let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let untrusted = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let bytes = serde_json::to_vec(&payload(NOW + EXPIRY_WARNING_SECS + 100)).unwrap();
+
+        let entries = vec![test_pubkey(), retiring.pk.to_base64()];
+        let keys = LicenseKeySet::parse_entries(&entries).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.key_ids().len(), 2);
+
+        let retiring_sig = sign_with(&retiring, &bytes);
+        assert!(matches!(
+            verify_license_with_key_set(&bytes, &retiring_sig, &keys, None, NOW).unwrap(),
+            LicenseState::Valid { .. }
+        ));
+
+        let current_sig = sign(&bytes);
+        assert!(matches!(
+            verify_license_with_key_set(&bytes, &current_sig, &keys, None, NOW).unwrap(),
+            LicenseState::Valid { .. }
+        ));
+
+        // A set trusting only the current key rejects the retiring signature
+        // with an explicit unknown-key-id error rather than trying another key.
+        let only_current = LicenseKeySet::from_single(&test_pubkey()).unwrap();
+        assert!(matches!(
+            verify_license_with_key_set(&bytes, &retiring_sig, &only_current, None, NOW),
+            Err(LicenseError::UnknownKeyId(_))
+        ));
+
+        // A signature from an untrusted key is rejected even when two other
+        // keys are trusted.
+        let untrusted_sig = sign_with(&untrusted, &bytes);
+        assert!(matches!(
+            verify_license_with_key_set(&bytes, &untrusted_sig, &keys, None, NOW),
+            Err(LicenseError::UnknownKeyId(_))
+        ));
+
+        // Matching key id but tampered payload is still a signature mismatch.
+        let mut tampered = bytes.clone();
+        tampered[10] ^= 0x01;
+        assert_eq!(
+            verify_license_with_key_set(&tampered, &retiring_sig, &keys, None, NOW),
+            Err(LicenseError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn key_set_parse_rejects_empty_duplicate_and_malformed_entries() {
+        let key = test_pubkey();
+        assert!(matches!(
+            LicenseKeySet::parse_list(""),
+            Err(LicenseError::NoPublicKey)
+        ));
+        assert!(matches!(
+            LicenseKeySet::parse_list("  \n "),
+            Err(LicenseError::NoPublicKey)
+        ));
+        assert!(matches!(
+            LicenseKeySet::parse_list("not-a-key"),
+            Err(LicenseError::InvalidPublicKey(_))
+        ));
+        for raw in [
+            format!("{key},"),
+            format!(",{key}"),
+            format!("{key},,{key}"),
+            format!("{key},{key}"),
+        ] {
+            assert!(
+                matches!(
+                    LicenseKeySet::parse_list(&raw),
+                    Err(LicenseError::InvalidKeySet(_))
+                ),
+                "expected InvalidKeySet for {raw:?}"
+            );
+        }
+
+        // Same minisign key id with different key bytes is also a duplicate.
+        let mut same_id = STANDARD.decode(&key).unwrap();
+        *same_id.last_mut().unwrap() ^= 0x01;
+        let same_id_b64 = STANDARD.encode(&same_id);
+        assert!(matches!(
+            LicenseKeySet::parse_list(&format!("{key},{same_id_b64}")),
+            Err(LicenseError::InvalidKeySet(_))
+        ));
+    }
+
+    #[test]
+    fn env_key_list_verifies_retiring_key_and_falls_back_when_empty() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let current_bytes = serde_json::to_vec(&payload(NOW + EXPIRY_WARNING_SECS + 100)).unwrap();
+        let current_path = dir.path().join("current.json");
+        std::fs::write(&current_path, &current_bytes).unwrap();
+        std::fs::write(default_sig_path(&current_path), sign(&current_bytes)).unwrap();
+
+        let retiring_path = dir.path().join("retiring.json");
+        std::fs::write(&retiring_path, &current_bytes).unwrap();
+        std::fs::write(
+            default_sig_path(&retiring_path),
+            sign_with(&retiring, &current_bytes),
+        )
+        .unwrap();
+
+        // Unset env uses the compiled set (currently empty) and fails closed.
+        {
+            let _env = LicenseEnvGuard::set(None);
+            assert!(license_pubkeys_b64().is_empty());
+            assert_eq!(resolve_license_pubkeys().unwrap_err(), LicenseError::NoPublicKey);
+            assert!(matches!(
+                load_license_with_resolved_keys(&retiring_path, None, NOW),
+                LicenseState::Invalid { .. }
+            ));
+        }
+
+        // Legacy single-key env still verifies exactly as before.
+        {
+            let _env = LicenseEnvGuard::set(Some(&test_pubkey()));
+            assert_eq!(resolve_license_pubkey().unwrap(), test_pubkey());
+            let loaded = load_license_with_resolved_keys(&current_path, None, NOW);
+            assert!(matches!(loaded, LicenseState::Valid { .. }), "{loaded:?}");
+        }
+
+        // Comma-separated env list trusts both keys and selects the retiring
+        // key by the signature's minisign key id end to end.
+        {
+            let list = format!("{},{}", test_pubkey(), retiring.pk.to_base64());
+            let _env = LicenseEnvGuard::set(Some(&list));
+            assert_eq!(license_pubkeys_b64().len(), 2);
+            assert_eq!(resolve_license_pubkeys().unwrap().len(), 2);
+            let loaded = load_license_with_resolved_keys(&retiring_path, None, NOW);
+            assert!(matches!(loaded, LicenseState::Valid { .. }), "{loaded:?}");
+            let loaded = load_license_from_disk(&retiring_path, &list, None, NOW);
+            assert!(matches!(loaded, LicenseState::Valid { .. }), "{loaded:?}");
+        }
+
+        // Empty env falls back to compiled behaviour (NoPublicKey today).
+        {
+            let _env = LicenseEnvGuard::set(Some(""));
+            assert!(license_pubkeys_b64().is_empty());
+            assert_eq!(resolve_license_pubkeys().unwrap_err(), LicenseError::NoPublicKey);
+        }
+
+        // Malformed lists fail closed both at resolution and on load.
+        for bad in [
+            format!("{},", test_pubkey()),
+            format!("{},{}", test_pubkey(), test_pubkey()),
+        ] {
+            let _env = LicenseEnvGuard::set(Some(&bad));
+            assert!(matches!(
+                resolve_license_pubkeys(),
+                Err(LicenseError::InvalidKeySet(_))
+            ));
+            assert!(matches!(
+                load_license_with_resolved_keys(&retiring_path, None, NOW),
+                LicenseState::Invalid { .. }
+            ));
+        }
     }
 }

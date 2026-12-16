@@ -325,9 +325,11 @@ impl AdminConfig {
 
 /// Server-side: `[license]`.
 ///
-/// Only the file location is configurable. `mode`, capabilities and quotas are
-/// strictly what the signed payload says — a TOML `mode` key is rejected by
-/// `deny_unknown_fields` on purpose.
+/// Only the file location is configurable. Trusted licence public keys are
+/// compiled (`LICENSE_PUBLIC_KEYS`) or supplied through the comma-separated
+/// `MESHLY_LICENSE_PUBKEY` env override, never TOML. `mode`, capabilities and
+/// quotas are strictly what the signed payload says — a TOML `mode` key is
+/// rejected by `deny_unknown_fields` on purpose.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LicenseConfig {
