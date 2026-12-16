@@ -7,21 +7,32 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use clap::Parser;
+#[cfg(unix)]
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
+#[cfg(unix)]
 use meshly_core_common::license::LicenseState;
+#[cfg(unix)]
 use meshly_core_common::policy::Policy;
+#[cfg(unix)]
 use meshly_core_server::admin::AdminServer;
 use meshly_core_server::cli::{Cli, Command};
+#[cfg(unix)]
 use meshly_core_server::policy::PolicyEngine;
+#[cfg(unix)]
 use meshly_core_server::registry::ServerState;
+#[cfg(unix)]
 use meshly_core_server::store::PolicyStore;
+#[cfg(unix)]
 use meshly_core_server::{audit, status};
 use serde_json::Value;
 use tempfile::tempdir;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------
@@ -65,6 +76,7 @@ fn run_binary(cwd: &Path, args: &[&str]) -> std::process::Output {
 }
 
 /// As [`run_binary`], for a test that already sits inside a Tokio runtime.
+#[cfg(unix)]
 async fn run_binary_async(cwd: PathBuf, args: Vec<&str>) -> std::process::Output {
     let args: Vec<String> = args.into_iter().map(str::to_string).collect();
     tokio::task::spawn_blocking(move || {
@@ -75,6 +87,7 @@ async fn run_binary_async(cwd: PathBuf, args: Vec<&str>) -> std::process::Output
     .expect("join status task")
 }
 
+#[cfg(unix)]
 fn test_state() -> Arc<ServerState> {
     ServerState::new(
         &[GroupConfig {
@@ -88,6 +101,7 @@ fn test_state() -> Arc<ServerState> {
 }
 
 /// The production admin router over a state with no sessions.
+#[cfg(unix)]
 fn admin_server(state: Arc<ServerState>, state_dir: &Path) -> Arc<AdminServer> {
     AdminServer::new(
         iroh::SecretKey::generate().public(),
