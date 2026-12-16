@@ -196,3 +196,6 @@ one `ssh … tar` upload → on-host CF CA + rendered `server.toml`, systemd, Ca
 site, then a plaintext self-check). See [`../deployment guide`](../deployment guide)
 for the topology, the templates it installs, and the checks it cannot do for
 you.
+
+The production host `203.0.113.10` uses SSH port **22**; pass
+`--port 22` to `deploy-server.sh` (see the deploy README).
