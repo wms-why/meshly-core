@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::Result;
@@ -353,7 +352,7 @@ async fn happy_path_installs_through_a_symlink_and_keeps_a_backup() {
         // The real file was replaced and the link still points at it.
         assert_eq!(
             std::fs::read_link(dir.path().join("meshly")).expect("readlink"),
-            Path::new("meshly-core-client")
+            std::path::Path::new("meshly-core-client")
         );
         assert_eq!(
             report.installed_path,
