@@ -1559,10 +1559,25 @@ mod tests {
     #[tokio::test]
     async fn directory_listing_escapes_title_and_h1_and_absolutizes_hrefs() {
         let dir = tempfile::tempdir().unwrap();
-        let evil = "<img src=x onerror=alert(1)>";
+        // Windows forbids `<`, `>`, `?`, `*`, `:` in file names; keep an ampersand/space case
+        // there so the HTML-escape and href-encoding assertions still run on every platform.
+        let (evil, escaped_evil, special, special_href) = if cfg!(windows) {
+            (
+                "img src=x & onerror=alert(1)",
+                "img src=x &amp; onerror=alert(1)",
+                "a b#%.txt",
+                "a%20b%23%25.txt",
+            )
+        } else {
+            (
+                "<img src=x onerror=alert(1)>",
+                "&lt;img src=x onerror=alert(1)&gt;",
+                "a b#?%.txt",
+                "a%20b%23%3F%25.txt",
+            )
+        };
         let sub = dir.path().join("sub dir");
         std::fs::create_dir(&sub).unwrap();
-        let special = "a b#?%.txt";
         std::fs::write(sub.join(special), "x").unwrap();
         std::fs::create_dir(sub.join("nested dir")).unwrap();
         let evil_dir = dir.path().join(evil);
@@ -1592,9 +1607,9 @@ mod tests {
             panic!("listing must be an in-memory body");
         };
         let html = String::from_utf8(body).unwrap();
-        assert!(html.contains("<title>Index of /&lt;img src=x onerror=alert(1)&gt;</title>"));
-        assert!(html.contains("<h1>Index of /&lt;img src=x onerror=alert(1)&gt;</h1>"));
-        assert!(!html.contains("<img src=x onerror"), "XSS payload leaked");
+        assert!(html.contains(&format!("<title>Index of /{escaped_evil}</title>")));
+        assert!(html.contains(&format!("<h1>Index of /{escaped_evil}</h1>")));
+        assert!(!html.contains(evil), "raw name leaked without escaping");
 
         let resp = build_response(
             &spec,
@@ -1611,7 +1626,7 @@ mod tests {
         };
         let html = String::from_utf8(body).unwrap();
         assert!(
-            html.contains("href=\"/sub%20dir/a%20b%23%3F%25.txt\""),
+            html.contains(&format!("href=\"/sub%20dir/{special_href}\"")),
             "special filename href missing or not encoded: {html}"
         );
         assert!(html.contains("href=\"/sub%20dir/nested%20dir/\""));
