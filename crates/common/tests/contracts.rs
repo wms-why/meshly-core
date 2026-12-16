@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use meshly_core_common::keyset::{KeyId, MAX_KEY_ID_LEN, MIN_KEY_ID_LEN};
 use meshly_core_common::{RESERVED_SERVICE_NAMES, normalize_node_id, validate_service_name};
 use serde_json::Value;
 
@@ -108,4 +109,37 @@ fn service_name_contract_fixture() {
             "expected invalid service name {value:?}"
         );
     }
+}
+
+#[test]
+fn key_rotation_contract_fixture() {
+    let doc = fixture("key-rotation.json");
+    assert_eq!(doc["schemaVersion"], 1);
+    assert_eq!(doc["algorithm"], "Ed25519");
+    assert_eq!(doc["kid"]["minLength"], MIN_KEY_ID_LEN);
+    assert_eq!(doc["kid"]["maxLength"], MAX_KEY_ID_LEN);
+    assert_eq!(doc["kid"]["pattern"], "^[a-z0-9][a-z0-9._-]{0,31}$");
+    assert_eq!(doc["entitlementToken"]["container"], "compact-jws");
+    assert_eq!(doc["entitlementToken"]["headerField"], "kid");
+    assert_eq!(
+        doc["entitlementToken"]["legacyWithoutKid"],
+        "allowed-only-with-configured-legacy-key"
+    );
+    assert_eq!(doc["adminRequest"]["header"], "X-Meshly-Key-Id");
+    assert_eq!(
+        doc["adminRequest"]["legacyWithoutHeader"],
+        "allowed-only-with-configured-legacy-key"
+    );
+    assert_eq!(doc["adminRequest"]["signedMessageUnchanged"], true);
+    #[cfg(feature = "admin")]
+    assert_eq!(meshly_core_common::admin::HEADER_KEY_ID, "x-meshly-key-id");
+
+    for ok in ["a", "0", "active-2025", "retiring.key_1"] {
+        assert!(KeyId::new(ok).is_ok(), "{ok:?}");
+    }
+    for bad in ["", "UPPER", "has space", "-leading"] {
+        assert!(KeyId::new(bad).is_err(), "{bad:?}");
+    }
+    assert!(KeyId::new(&"a".repeat(MAX_KEY_ID_LEN)).is_ok());
+    assert!(KeyId::new(&"a".repeat(MAX_KEY_ID_LEN + 1)).is_err());
 }

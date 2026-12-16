@@ -27,6 +27,10 @@ pub struct CtlArgs {
     #[arg(long, global = true)]
     pub server_id: Option<String>,
 
+    /// Key id (`kid`) sent as `X-Meshly-Key-Id` for a keyed remote signing key.
+    #[arg(long, global = true)]
+    pub key_id: Option<String>,
+
     /// PEM CA certificate for an HTTPS `--url`.
     #[arg(long, global = true)]
     pub ca_cert: Option<PathBuf>,

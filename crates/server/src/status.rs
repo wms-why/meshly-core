@@ -191,7 +191,7 @@ pub fn build(
                 meshly_core_common::config::AuthMode::Required => "required",
             },
             "issuer": policy.auth_config().issuer,
-            "configured": policy.auth_config().verifying_key.is_some(),
+            "configured": policy.auth_config().key_set.has_any_key(),
         },
         "denials": audit.denials_snapshot(),
         "revoked_nodes": state.revoked_nodes_snapshot().into_iter()

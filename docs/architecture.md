@@ -249,7 +249,8 @@ Features form one acyclic graph: `admin` → `server-config` → base. Nothing
 below `admin` may call into it, which is why the hex Ed25519 key parsers
 (`parse_verifying_key_hex`, `parse_signing_key_hex`, and `Ed25519KeyError`) live
 in the unconditional `auth` module and are merely re-exported from `admin` —
-`ServerConfig::validate` checks `[admin].public_key` without the admin contract.
+`ServerConfig::validate` validates `[admin]`'s `public_key`/`verifying_keys` fields
+without the admin contract.
 Every one of the four `common` features also compiles on its own, with no
 sibling feature forced on (CI checks each of them individually).
 

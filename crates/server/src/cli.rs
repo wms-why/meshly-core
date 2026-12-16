@@ -147,6 +147,10 @@ pub struct StatusArgs {
     #[arg(long)]
     pub server_id: Option<String>,
 
+    /// Key id (`kid`) sent as `X-Meshly-Key-Id` for a keyed remote signing key.
+    #[arg(long)]
+    pub key_id: Option<String>,
+
     /// PEM CA certificate for an HTTPS `--url`.
     #[arg(long)]
     pub ca_cert: Option<PathBuf>,

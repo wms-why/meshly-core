@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "Ed25519",
+  "kid": {
+    "minLength": 1,
+    "maxLength": 32,
+    "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$"
+  },
+  "entitlementToken": {
+    "container": "compact-jws",
+    "headerField": "kid",
+    "legacyWithoutKid": "allowed-only-with-configured-legacy-key"
+  },
+  "adminRequest": {
+    "header": "X-Meshly-Key-Id",
+    "legacyWithoutHeader": "allowed-only-with-configured-legacy-key",
+    "signedMessageUnchanged": true
+  },
+  "offlineLicense": {
+    "container": "minisign",
+    "trustedKeys": "compiled-or-env-key-set",
+    "legacySingleKey": "allowed"
+  },
+  "discovery": {
+    "path": "/.well-known/meshly-key.json",
+    "keysField": "keys",
+    "entryFields": ["kid", "algorithm", "publicKeyHex", "status"],
+    "statuses": ["active", "retiring"]
+  },
+  "trustAnchors": "pinned-config-or-compiled-only"
+}

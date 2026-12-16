@@ -115,8 +115,66 @@ fn default_auth_clock_skew_secs() -> u64 {
     300
 }
 
+/// One entry in `[[auth.verifying_keys]]` or `[[admin.verifying_keys]]`.
+///
+/// `kid` follows the shared key-rotation contract
+/// (`^[a-z0-9][a-z0-9._-]{0,31}$`), `public_key` is a 64-hex Ed25519 key, and
+/// `status` is `active` (default) or `retiring`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyingKeyConfig {
+    /// Stable key identifier used by tokens and admin requests.
+    pub kid: String,
+    /// 64-hex Ed25519 verifying key.
+    pub public_key: String,
+    /// Whether this key may still sign or only verifies retiring artifacts.
+    #[serde(default)]
+    pub status: crate::keyset::KeyStatus,
+}
+
+impl std::fmt::Debug for VerifyingKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyingKeyConfig")
+            .field("kid", &self.kid)
+            .field("public_key", &REDACTED)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// Validate and build a [`crate::keyset::KeySet`] from config fields.
+///
+/// The legacy single `public_key` becomes the explicit legacy key for objects
+/// without a `kid`; every `verifying_keys` entry is keyed by its `kid`. Errors
+/// name the field and `kid`/reason, never the key material.
+fn build_key_set(
+    legacy_public_key: Option<&str>,
+    entries: &[VerifyingKeyConfig],
+) -> Result<crate::keyset::KeySet, String> {
+    let mut set = crate::keyset::KeySet::new();
+    if let Some(hex) = legacy_public_key {
+        let key = crate::auth::parse_verifying_key_hex(hex)
+            .map_err(|err| format!("public_key: {err}"))?;
+        set.set_legacy_key(key);
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        let kid = crate::keyset::KeyId::new(&entry.kid)
+            .map_err(|err| format!("verifying_keys[{idx}].kid {:?}: {err}", entry.kid))?;
+        let key = crate::auth::parse_verifying_key_hex(&entry.public_key).map_err(|err| {
+            format!(
+                "verifying_keys[{idx}].public_key (kid {:?}): {err}",
+                entry.kid
+            )
+        })?;
+        set.insert(kid, key, entry.status).map_err(|err| {
+            format!("verifying_keys[{idx}].kid {:?}: {err}", entry.kid)
+        })?;
+    }
+    Ok(set)
+}
+
 /// Server-side: `[auth]` entitlement-token policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     #[serde(default)]
@@ -131,6 +189,22 @@ pub struct AuthConfig {
     /// Clock skew for `iat`/`exp`, in seconds (default 300).
     #[serde(default = "default_auth_clock_skew_secs")]
     pub clock_skew_secs: u64,
+    /// Trusted keyed verifying keys (`[[auth.verifying_keys]]`). The legacy
+    /// single `public_key` remains the key for tokens with no `kid`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifying_keys: Vec<VerifyingKeyConfig>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("mode", &self.mode)
+            .field("public_key", &self.public_key.as_ref().map(|_| REDACTED))
+            .field("issuer", &self.issuer)
+            .field("clock_skew_secs", &self.clock_skew_secs)
+            .field("verifying_keys", &self.verifying_keys)
+            .finish()
+    }
 }
 
 impl AuthConfig {
@@ -145,6 +219,11 @@ impl AuthConfig {
     pub fn clock_skew(&self) -> i64 {
         self.clock_skew_secs.min(i64::MAX as u64) as i64
     }
+
+    /// Resolve and validate the trusted key set.
+    pub fn key_set(&self) -> Result<crate::keyset::KeySet, String> {
+        build_key_set(self.public_key.as_deref(), &self.verifying_keys)
+    }
 }
 
 /// Server-side: `[admin]` — the local and managed-remote control plane.
@@ -152,7 +231,7 @@ impl AuthConfig {
 /// The local binding (Unix socket and/or loopback TCP) is always available
 /// under the Free `admin` capability. The public `listen` binding is
 /// **managed-only**: a standalone server must refuse to start with it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Directory for the persisted `policy.json` and the default
@@ -187,6 +266,27 @@ pub struct AdminConfig {
     /// 64-hex Ed25519 public key the web control plane signs requests with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// Trusted keyed verifying keys (`[[admin.verifying_keys]]`). The legacy
+    /// single `public_key` remains the key for requests with no key id header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifying_keys: Vec<VerifyingKeyConfig>,
+}
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("state_dir", &self.state_dir)
+            .field("local_enabled", &self.local_enabled)
+            .field("local_socket", &self.local_socket)
+            .field("local_listen", &self.local_listen)
+            .field("listen", &self.listen)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("trusted_cidrs", &self.trusted_cidrs)
+            .field("public_key", &self.public_key.as_ref().map(|_| REDACTED))
+            .field("verifying_keys", &self.verifying_keys)
+            .finish()
+    }
 }
 
 impl AdminConfig {
@@ -201,6 +301,11 @@ impl AdminConfig {
             .iter()
             .filter_map(|s| crate::net::IpCidr::parse(s).ok())
             .collect()
+    }
+
+    /// Resolve and validate the trusted key set.
+    pub fn key_set(&self) -> Result<crate::keyset::KeySet, String> {
+        build_key_set(self.public_key.as_deref(), &self.verifying_keys)
     }
 
     /// Resolve the state directory.
@@ -916,16 +1021,18 @@ impl ServerConfig {
         }
 
         // `[auth]`: a required mode without a key would silently gate every
-        // managed relay/publish, so it is a load-time error.
+        // managed relay/publish, so it is a load-time error. Every configured
+        // key entry is validated (kid shape, uniqueness, 64-hex key).
         if let Some(auth) = &self.auth {
-            if auth.mode == AuthMode::Required && auth.public_key.is_none() {
+            let keys = auth
+                .key_set()
+                .map_err(|err| v(format!("[auth] {err}")))?;
+            if auth.mode == AuthMode::Required && keys.is_empty() {
                 return Err(v(
-                    "[auth] mode = \"required\" needs [auth].public_key (64-hex Ed25519)".into(),
+                    "[auth] mode = \"required\" needs [auth].public_key or \
+                     [[auth.verifying_keys]] (64-hex Ed25519)"
+                        .into(),
                 ));
-            }
-            if let Some(key) = &auth.public_key {
-                crate::auth::parse_verifying_key_hex(key)
-                    .map_err(|err| v(format!("[auth].public_key {key:?}: {err}")))?;
             }
             if let Some(issuer) = &auth.issuer
                 && issuer.trim().is_empty()
@@ -954,6 +1061,9 @@ impl ServerConfig {
                 }
                 _ => {}
             }
+            let keys = admin
+                .key_set()
+                .map_err(|err| v(format!("[admin] {err}")))?;
             if admin.listen.is_some() {
                 if admin.tls_cert.is_none() || admin.tls_key.is_none() {
                     return Err(v(
@@ -962,17 +1072,14 @@ impl ServerConfig {
                             .into(),
                     ));
                 }
-                if admin.public_key.is_none() {
+                if keys.is_empty() {
                     return Err(v(
-                        "[admin].listen requires [admin].public_key; remote requests must \
-                         carry a verifiable signature"
+                        "[admin].listen requires [admin].public_key or \
+                         [[admin.verifying_keys]]; remote requests must carry a \
+                         verifiable signature"
                             .into(),
                     ));
                 }
-            }
-            if let Some(public_key) = &admin.public_key {
-                crate::auth::parse_verifying_key_hex(public_key)
-                    .map_err(|err| v(format!("[admin].public_key {public_key:?}: {err}")))?;
             }
             for entry in &admin.trusted_cidrs {
                 crate::net::IpCidr::parse(entry)
@@ -2558,6 +2665,191 @@ mode = "managed"
                 .unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("trusted_cidrs"), "msg: {s}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn verifying_key_hex(seed: u8) -> String {
+        let signing = crate::auth::parse_signing_key_hex(&hex::encode([seed; 32])).unwrap();
+        hex::encode(signing.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn auth_verifying_keys_parse_and_keep_the_legacy_key() {
+        let active = verifying_key_hex(1);
+        let retiring = verifying_key_hex(2);
+        let legacy = verifying_key_hex(3);
+        let cfg = ServerConfig::load_from_str(&format!(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[auth]
+mode = "required"
+public_key = "{legacy}"
+
+[[auth.verifying_keys]]
+kid = "active-1"
+public_key = "{active}"
+status = "active"
+
+[[auth.verifying_keys]]
+kid = "retiring-1"
+public_key = "{retiring}"
+status = "retiring"
+"#
+        ))
+        .unwrap();
+        let debug = format!("{:?}", cfg.auth.as_ref().unwrap());
+        for secret in [&active, &retiring, &legacy] {
+            assert!(!debug.contains(secret), "key leaked in Debug: {debug}");
+        }
+        let keys = cfg.auth.as_ref().unwrap().key_set().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.has_legacy_key());
+        assert_eq!(
+            keys.get(&crate::keyset::KeyId::new("active-1").unwrap())
+                .unwrap()
+                .status,
+            crate::keyset::KeyStatus::Active
+        );
+        assert_eq!(
+            keys.get(&crate::keyset::KeyId::new("retiring-1").unwrap())
+                .unwrap()
+                .status,
+            crate::keyset::KeyStatus::Retiring
+        );
+    }
+
+    #[test]
+    fn auth_required_needs_a_legacy_or_keyed_key() {
+        let err = ServerConfig::load_from_str(
+            "[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[auth]\nmode = \"required\"\n",
+        )
+        .unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("[auth].public_key"), "msg: {s}");
+                assert!(s.contains("verifying_keys"), "msg: {s}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let key = verifying_key_hex(1);
+        ServerConfig::load_from_str(&format!(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[auth]
+mode = "required"
+
+[[auth.verifying_keys]]
+kid = "active-1"
+public_key = "{key}"
+"#
+        ))
+        .expect("a keyed key satisfies required mode");
+    }
+
+    #[test]
+    fn auth_verifying_keys_reject_bad_kid_duplicates_and_bad_keys() {
+        let key = verifying_key_hex(1);
+        let base = "[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[auth]\nmode = \"required\"\n";
+        for (entry, needle) in [
+            (
+                format!("\n[[auth.verifying_keys]]\nkid = \"UPPER\"\npublic_key = \"{key}\"\n"),
+                "kid",
+            ),
+            (
+                "\n[[auth.verifying_keys]]\nkid = \"active-1\"\npublic_key = \"not-a-key\"\n".to_string(),
+                "public_key",
+            ),
+            (
+                format!(
+                    "\n[[auth.verifying_keys]]\nkid = \"active-1\"\npublic_key = \"{key}\"\n\n[[auth.verifying_keys]]\nkid = \"active-1\"\npublic_key = \"{key}\"\n"
+                ),
+                "duplicate key id",
+            ),
+        ] {
+            let err = ServerConfig::load_from_str(&format!("{base}{entry}")).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => assert!(s.contains(needle), "{needle}: {s}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn admin_verifying_keys_parse_validate_and_work_without_legacy_key() {
+        let active = verifying_key_hex(1);
+        let retiring = verifying_key_hex(2);
+        let admin = format!(
+            r#"
+[admin]
+state_dir = "/tmp/state"
+listen = "0.0.0.0:9443"
+tls_cert = "/tmp/c"
+tls_key = "/tmp/k"
+
+[[admin.verifying_keys]]
+kid = "active-1"
+public_key = "{active}"
+
+[[admin.verifying_keys]]
+kid = "retiring-1"
+public_key = "{retiring}"
+status = "retiring"
+"#
+        );
+        let cfg = ServerConfig::load_from_str(&format!(
+            "[[group]]\nname = \"home\"\ngroup_token = \"t\"\n{admin}"
+        ))
+        .unwrap();
+        let keys = cfg.admin.as_ref().unwrap().key_set().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys.has_legacy_key());
+        assert!(keys.lookup(&crate::keyset::KeyId::new("active-1").unwrap()).is_some());
+        assert!(keys
+            .lookup(&crate::keyset::KeyId::new("retiring-1").unwrap())
+            .is_some());
+
+        let err = ServerConfig::load_from_str(&format!(
+            r#"
+[[group]]
+name = "home"
+group_token = "t"
+
+[admin]
+listen = "0.0.0.0:9443"
+tls_cert = "/tmp/c"
+tls_key = "/tmp/k"
+
+[[admin.verifying_keys]]
+kid = "active-1"
+public_key = "{active}"
+
+[[admin.verifying_keys]]
+kid = "active-1"
+public_key = "{retiring}"
+"#
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Validate(ref s) if s.contains("duplicate key id")),
+            "{err:?}"
+        );
+
+        let err = ServerConfig::load_from_str(
+            "[[group]]\nname = \"home\"\ngroup_token = \"t\"\n\n[admin]\nlisten = \"0.0.0.0:9443\"\ntls_cert = \"/tmp/c\"\ntls_key = \"/tmp/k\"\n",
+        )
+        .unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("[admin].public_key"), "msg: {s}");
+                assert!(s.contains("verifying_keys"), "msg: {s}");
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

@@ -60,7 +60,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
     policy.set_publish_allowlist(Vec::<PublishPolicyConfig>::new());
     policy.set_auth_config(ServerAuthConfig {
         mode: AuthMode::Required,
-        verifying_key: None,
+        key_set: meshly_core_common::keyset::KeySet::new(),
         issuer: "https://meshly.example".into(),
         clock_skew_secs: 300,
     });

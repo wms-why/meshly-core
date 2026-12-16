@@ -25,7 +25,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::auth::verify_entitlement_token;
+use meshly_core_common::auth::verify_entitlement_token_with_keys;
 use meshly_core_common::group::{account_group_scope, has_account_scope_prefix};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
@@ -149,12 +149,9 @@ impl ControlHandler {
         // Hello — it just leaves the session unauthenticated (mesh-only under
         // `[auth] required`). Never log the token itself.
         let auth_cfg = self.policy.auth_config();
-        let session_auth: Option<SessionAuth> = match (
-            hello.auth_token.as_deref(),
-            auth_cfg.verifying_key.as_ref(),
-        ) {
-            (Some(token), Some(key)) => match verify_entitlement_token(
-                key,
+        let session_auth: Option<SessionAuth> = match hello.auth_token.as_deref() {
+            Some(token) if auth_cfg.key_set.has_any_key() => match verify_entitlement_token_with_keys(
+                &auth_cfg.key_set,
                 token,
                 &remote,
                 Some(&auth_cfg.issuer),

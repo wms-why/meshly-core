@@ -17,6 +17,7 @@ pub mod handshake;
 pub mod identity;
 pub mod invite;
 pub mod io;
+pub mod keyset;
 #[cfg(feature = "license")]
 pub mod license;
 pub mod net;
@@ -67,6 +68,10 @@ pub use invite::{
     GroupInvite, INVITE_PREFIX_V1, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError,
     InviteKind, InvitePayload, MAX_PAYLOAD_BYTES, ServerInvite, ServiceInvite, decode_invite,
     encode as encode_invite, is_loopback_bind, looks_like_invite,
+};
+pub use keyset::{
+    KeyId, KeyIdError, KeySelectionError, KeySet, KeySetEntry, KeySetError, KeyStatus,
+    MAX_KEY_ID_LEN, MIN_KEY_ID_LEN,
 };
 #[cfg(feature = "license")]
 pub use license::{

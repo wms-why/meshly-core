@@ -14,8 +14,9 @@ use meshly_core_common::admin::{
     sign_request,
 };
 use meshly_core_common::config::{
-    AdminConfig, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig,
+    AdminConfig, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig, VerifyingKeyConfig,
 };
+use meshly_core_common::keyset::KeyStatus;
 use meshly_core_common::license::{
     LICENSE_SCHEMA_VERSION, LicensePayload, LicenseState, ServerMode,
 };
@@ -1237,7 +1238,7 @@ async fn remote_fixture(dir: &Path, expires: bool) -> RemoteFixture {
         ..AdminConfig::default()
     })
     .unwrap();
-    let server = AdminServer::new(
+    let server = AdminServer::new_with_key_set(
         node_id,
         state,
         policy,
@@ -1245,7 +1246,7 @@ async fn remote_fixture(dir: &Path, expires: bool) -> RemoteFixture {
         store,
         None,
         Vec::new(),
-        listeners.public_key,
+        listeners.key_set.clone(),
     );
     let cancel = CancellationToken::new();
     let tls = listeners.tls.clone().unwrap();
@@ -1278,8 +1279,78 @@ fn ctl_target(f: &RemoteFixture) -> ctl::CtlTarget {
         url: Some(format!("https://localhost:{}", f.addr.port())),
         signing_key: Some(hex::encode(f.key.to_bytes())),
         server_id: Some(meshly_core_common::canonical_node_id(&f.node_id)),
+        key_id: None,
         ca_cert: Some(f.cert.clone()),
     }
+}
+
+async fn remote_key_set_fixture(dir: &Path) -> (RemoteFixture, SigningKey) {
+    let (cert, keyfile) = self_signed(dir);
+    let active = test_signing_key();
+    let retiring = SigningKey::from_bytes(&[8u8; 32]);
+    let node_id = SecretKey::generate().public();
+    let now = Arc::new(AtomicI64::new(meshly_core_common::license::now_secs()));
+    let (license, clock) = managed_license_with_clock(now);
+    let policy = PolicyEngine::with_clock(Policy::default_free(), license, clock);
+    let state = test_state();
+    let store = test_store(dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let listeners = admin::AdminListeners::resolve(&AdminConfig {
+        state_dir: Some(dir.join("state")),
+        local_enabled: Some(false),
+        listen: Some(addr),
+        tls_cert: Some(cert.clone()),
+        tls_key: Some(keyfile),
+        verifying_keys: vec![
+            VerifyingKeyConfig {
+                kid: "active-1".into(),
+                public_key: hex::encode(active.verifying_key().to_bytes()),
+                status: KeyStatus::Active,
+            },
+            VerifyingKeyConfig {
+                kid: "retiring-1".into(),
+                public_key: hex::encode(retiring.verifying_key().to_bytes()),
+                status: KeyStatus::Retiring,
+            },
+        ],
+        ..AdminConfig::default()
+    })
+    .unwrap();
+    assert!(!listeners.key_set.has_legacy_key());
+    let server = AdminServer::new_with_key_set(
+        node_id,
+        state,
+        policy,
+        audit::AuditLog::new(),
+        store,
+        None,
+        Vec::new(),
+        listeners.key_set.clone(),
+    );
+    let cancel = CancellationToken::new();
+    let tls = listeners.tls.clone().unwrap();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        let _ = server.serve_remote(addr, tls, c).await;
+    });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (
+        RemoteFixture {
+            addr,
+            cert,
+            key: active,
+            node_id,
+            cancel,
+        },
+        retiring,
+    )
 }
 
 #[tokio::test]
@@ -1315,6 +1386,174 @@ async fn remote_admin_requires_managed_mode_and_a_valid_signature() {
         .await
         .unwrap();
     assert_eq!(response.status, 401);
+
+    fixture.cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_admin_key_set_verifies_active_and_retiring_kids() {
+    let dir = tempdir().unwrap();
+    let (fixture, retiring) = remote_key_set_fixture(dir.path()).await;
+
+    // Active key with its matching kid header.
+    let mut active = ctl_target(&fixture);
+    active.key_id = Some("active-1".into());
+    let response = ctl::request(&active, "GET", "/admin/v1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    // Retiring key with its matching kid header.
+    let mut retiring_target = ctl_target(&fixture);
+    retiring_target.signing_key = Some(hex::encode(retiring.to_bytes()));
+    retiring_target.key_id = Some("retiring-1".into());
+    let response = ctl::request(&retiring_target, "GET", "/admin/v1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    // Set-only config rejects a request with no kid header.
+    let missing = ctl_target(&fixture);
+    let response = ctl::request(&missing, "GET", "/admin/v1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 401, "{}", response.body);
+    assert!(response.body.contains("missing_key_id"), "{}", response.body);
+
+    // Unknown kid is rejected even though the active key would verify.
+    let mut unknown = ctl_target(&fixture);
+    unknown.key_id = Some("ghost".into());
+    let response = ctl::request(&unknown, "GET", "/admin/v1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 401, "{}", response.body);
+    assert!(response.body.contains("unknown_key_id"), "{}", response.body);
+
+    // Active signature claiming the retiring kid cannot be bypassed by
+    // another configured key.
+    let mut wrong = ctl_target(&fixture);
+    wrong.key_id = Some("retiring-1".into());
+    let response = ctl::request(&wrong, "GET", "/admin/v1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 401, "{}", response.body);
+    assert!(response.body.contains("bad_signature"), "{}", response.body);
+
+    fixture.cancel.cancel();
+}
+
+#[tokio::test]
+async fn remote_admin_key_set_rejects_tampering_replay_and_bad_kids() {
+    let dir = tempdir().unwrap();
+    let (fixture, _retiring) = remote_key_set_fixture(dir.path()).await;
+    let ts = meshly_core_common::admin::now_secs();
+    let server_id = meshly_core_common::canonical_node_id(&fixture.node_id);
+    let sign = |nonce: &str| {
+        sign_request(
+            &fixture.key,
+            "GET",
+            "/admin/v1/snapshot",
+            ts,
+            nonce,
+            b"",
+            &server_id,
+        )
+    };
+
+    let nonce = "kid-nonce-1";
+    let sig = sign(nonce);
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts,
+        nonce,
+        &sig,
+        b"",
+        Some("active-1"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts,
+        nonce,
+        &sig,
+        b"",
+        Some("active-1"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("replayed_nonce"), "{body}");
+
+    // Tampered nonce header.
+    let sig = sign("kid-nonce-2");
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts,
+        "kid-nonce-other",
+        &sig,
+        b"",
+        Some("active-1"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("bad_signature"), "{body}");
+
+    // Tampered timestamp header.
+    let sig = sign("kid-nonce-3");
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts + 1,
+        "kid-nonce-3",
+        &sig,
+        b"",
+        Some("active-1"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("bad_signature"), "{body}");
+
+    // Tampered signature.
+    let mut sig = sign("kid-nonce-4");
+    let replacement = if sig.ends_with('0') { '1' } else { '0' };
+    sig.pop();
+    sig.push(replacement);
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts,
+        "kid-nonce-4",
+        &sig,
+        b"",
+        Some("active-1"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("bad_signature"), "{body}");
+
+    // Malformed (uppercase) kid is rejected before signature selection.
+    let sig = sign("kid-nonce-5");
+    let (status, body) = send_signed_with_key(
+        &fixture,
+        "GET",
+        "/admin/v1/snapshot",
+        ts,
+        "kid-nonce-5",
+        &sig,
+        b"",
+        Some("UPPER"),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("invalid_key_id"), "{body}");
 
     fixture.cancel.cancel();
 }
@@ -1380,6 +1619,20 @@ async fn send_signed(
     sig: &str,
     body: &[u8],
 ) -> (u16, String) {
+    send_signed_with_key(f, method, path, timestamp, nonce, sig, body, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_signed_with_key(
+    f: &RemoteFixture,
+    method: &str,
+    path: &str,
+    timestamp: i64,
+    nonce: &str,
+    sig: &str,
+    body: &[u8],
+    key_id: Option<&str>,
+) -> (u16, String) {
     let mut roots = rustls::RootCertStore::empty();
     let pem = std::fs::read(&f.cert).unwrap();
     for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_slice())) {
@@ -1395,8 +1648,11 @@ async fn send_signed(
     let stream = tokio::net::TcpStream::connect(f.addr).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let mut tls = connector.connect(name, stream).await.unwrap();
+    let key_id_header = key_id
+        .map(|kid| format!("{}: {kid}\r\n", meshly_core_common::admin::HEADER_KEY_ID))
+        .unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nx-meshly-timestamp: {timestamp}\r\nx-meshly-nonce: {nonce}\r\nx-meshly-signature: {sig}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nx-meshly-timestamp: {timestamp}\r\nx-meshly-nonce: {nonce}\r\nx-meshly-signature: {sig}\r\n{key_id_header}content-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     tls.write_all(request.as_bytes()).await.unwrap();

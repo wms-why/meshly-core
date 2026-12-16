@@ -181,21 +181,27 @@ is normative.
   `[admin]` is omitted**, and so is restoring `<state_dir>/policy.json`; only
   `local_enabled = false` turns it off.
 - **Remote** (managed-only): `[admin].listen` + mandatory `tls_cert`/`tls_key` +
-  `public_key`. Startup refuses it unless the licence is `mode = "managed"` and
-  grants `admin-remote`; every request re-checks, so an expired managed licence
-  answers `403 not_licensed` immediately.
+  at least one verifying key (`public_key` legacy single key and/or
+  `[[admin.verifying_keys]]` entries with unique `kid`s). Startup refuses it
+  unless the licence is `mode = "managed"` and grants `admin-remote`; every
+  request re-checks, so an expired managed licence answers `403 not_licensed`
+  immediately.
 - `[admin]` belongs to `ServerConfig`; `ClientConfig` has no such field, so an
   `[admin]` section in a `client.toml` is a parse error.
 
 ### Ed25519 request signing
 
-Headers `X-Meshly-Timestamp`, `X-Meshly-Nonce`, `X-Meshly-Signature`; the signed
-message is
+Headers `X-Meshly-Timestamp`, `X-Meshly-Nonce`, `X-Meshly-Signature`, plus the
+optional key id `X-Meshly-Key-Id`; the signed message is unchanged:
 `{METHOD}\n{PATH_AND_QUERY}\n{TS}\n{NONCE}\n{SHA256(body) hex}\n{SERVER_NODE_ID_HEX}`.
-±300 s window, nonce replay cache (2× window), `verify_strict`. The key is the
-web's public key (`[admin].public_key`); the server stores no shared secret.
-`common::admin::tests::pinned_cross_language_vector` pins a signature that
-`meshly-web` (`@noble/ed25519`) must reproduce.
+±300 s window, nonce replay cache (2× window), `verify_strict`. The key set is
+configured by `[admin].public_key` (legacy key for requests without
+`X-Meshly-Key-Id`) and/or `[[admin.verifying_keys]]` (`kid` + `public_key` +
+optional `status = "active" | "retiring"`). A present key id validates and
+selects exactly that key; unknown/malformed ids fail closed, and a key-set-only
+config rejects a request with no key id header. The server stores no shared
+secret. `common::admin::tests::pinned_cross_language_vector` pins a signature
+that `meshly-web` (`@noble/ed25519`) must reproduce.
 
 ### v1 endpoints and gating
 
@@ -305,16 +311,23 @@ tracing init, like `license`.
 shared session database: the server holds only the Ed25519 public key.
 
 - **Token shape.** Compact JWS `header.payload.signature`, base64url without
-  padding, header `{"alg":"EdDSA","typ":"meshly-entitlement","v":1}`. Claims are
-  `iss`, `sub`, `jti`, `node` (canonical 64-hex NodeID), `scopes` (`meshly.core.*`;
-  unknown scopes are ignored), `plan`, `iat`, `exp`. The signature covers
-  `header.payload` byte-for-byte. `common::auth` has a pinned cross-language
-  vector that `meshly-web`'s vitest pins too — changing either side breaks both
-  tests on purpose.
-- **Verification is offline and order-stable.** header → signature → claims →
-  node binding → issuer → `iat`/`exp` with a `clock_skew_secs` grace. Errors are
-  `EntitlementError`; the pinned test key is the RFC 8032 seed also used by the
-  admin control-plane vector, public key
+  padding, header
+  `{"alg":"EdDSA","typ":"meshly-entitlement","v":1,"kid":"<id>"}` for new
+  tokens (legacy tokens omit `kid`). Claims are `iss`, `sub`, `jti`, `node`
+  (canonical 64-hex NodeID), `scopes` (`meshly.core.*`; unknown scopes are
+  ignored), `plan`, `iat`, `exp`. The signature covers `header.payload`
+  byte-for-byte. `common::auth` has a pinned cross-language vector that
+  `meshly-web`'s vitest pins too — changing either side breaks both tests on
+  purpose.
+- **Verification is offline and order-stable.** header → `kid` selection →
+  signature → claims → node binding → issuer → `iat`/`exp` with a
+  `clock_skew_secs` grace. A header `kid` (validated against
+  `^[a-z0-9][a-z0-9._-]{0,31}$`) selects exactly one trusted key; unknown or
+  malformed ids fail closed without trying other keys. A missing `kid` is
+  accepted only via the explicitly configured legacy single key. Errors are
+  `EntitlementError` (`UnknownKeyId`, `InvalidKeyId`, `MissingKeyId`, …); the
+  pinned test key is the RFC 8032 seed also used by the admin control-plane
+  vector, public key
   `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
 - **Protocol.** `Hello.auth_token: Option<String>` (manual redacted `Debug`) and
   `HelloOk.authenticated: Option<bool>` (`None` = old server).
@@ -328,8 +341,12 @@ shared session database: the server holds only the Ed25519 public key.
   refuses requests when the owning provider session's token is revoked or
   expired (as well as when its provider node is revoked).
 - **Server config** (`[auth]`, server-only): `mode = "off" | "required"`,
-  `public_key` (required for `required`), `issuer`, `clock_skew_secs`.
-  `--status` reports `"auth": {mode, issuer, configured}` (never the key).
+  `public_key` (legacy single key for tokens with no `kid`), `issuer`,
+  `clock_skew_secs`, and `[[auth.verifying_keys]]` entries (`kid` + `public_key`
+  + optional `status = "active" | "retiring"`); `mode = "required"` needs at
+  least one key in either form. `kid`s must be unique and keys valid 64-hex
+  Ed25519. `--status` reports `"auth": {mode, issuer, configured}` (never key
+  material). Legacy no-kid acceptance ends when `public_key` is removed.
 - **Client credential.** `MESHLY_AUTH_TOKEN` wins, else
   `<config_dir>/meshly/auth.json` (`0600`, atomic). `login` runs a loopback
   browser handoff (`/login?client=meshly-client&callback_port=<n>` →

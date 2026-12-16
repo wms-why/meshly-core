@@ -22,6 +22,7 @@ pub struct CtlTarget {
     pub url: Option<String>,
     pub signing_key: Option<String>,
     pub server_id: Option<String>,
+    pub key_id: Option<String>,
     pub ca_cert: Option<PathBuf>,
 }
 
@@ -84,6 +85,13 @@ fn sign_headers(
     let key_hex = read_secret(key)?;
     let signing_key = meshly_core_common::admin::parse_signing_key_hex(&key_hex)
         .context("parse --signing-key")?;
+    let key_id = match &target.key_id {
+        Some(raw) => Some(
+            raw.parse::<meshly_core_common::keyset::KeyId>()
+                .context("parse --key-id")?,
+        ),
+        None => None,
+    };
     let timestamp = meshly_core_common::admin::now_secs();
     let nonce = format!("{:032x}", rand::random::<u128>());
     let signature = sign_request(
@@ -95,7 +103,7 @@ fn sign_headers(
         body,
         server_id,
     );
-    Ok(Some(vec![
+    let mut headers = vec![
         format!(
             "{}: {timestamp}",
             meshly_core_common::admin::HEADER_TIMESTAMP
@@ -105,7 +113,14 @@ fn sign_headers(
             "{}: {signature}",
             meshly_core_common::admin::HEADER_SIGNATURE
         ),
-    ]))
+    ];
+    if let Some(kid) = key_id {
+        headers.push(format!(
+            "{}: {kid}",
+            meshly_core_common::admin::HEADER_KEY_ID
+        ));
+    }
+    Ok(Some(headers))
 }
 
 /// `--signing-key` accepts the hex itself or a path to a file containing it.

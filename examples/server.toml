@@ -188,7 +188,19 @@ listen      = "127.0.0.1:8088"
 # tls_cert      = "/etc/meshly/admin.crt"
 # tls_key       = "/etc/meshly/admin.key"
 # trusted_cidrs = []                          # default empty = trust no proxy headers
-# public_key    = "64-hex-ed25519-web-signing-key"
+# public_key    = "64-hex-ed25519-web-signing-key"  # legacy key for requests without X-Meshly-Key-Id
+#
+# Multiple trusted keys, selected by the `X-Meshly-Key-Id` header (kid pattern
+# ^[a-z0-9][a-z0-9._-]{0,31}$, unique; status = "active" | "retiring"):
+# [[admin.verifying_keys]]
+# kid        = "active-2025"
+# public_key = "64-hex-ed25519-web-signing-key"
+# status     = "active"
+#
+# [[admin.verifying_keys]]
+# kid        = "retiring-2024"
+# public_key = "64-hex-ed25519-old-web-signing-key"
+# status     = "retiring"
 
 # Managed auth (server-only). `mode = "off"` (default) behaves exactly like
 # a Free standalone server. `mode = "required"` keeps the direct P2P mesh open
@@ -202,6 +214,18 @@ listen      = "127.0.0.1:8088"
 #
 # [auth]
 # mode            = "required"          # "off" (default) | "required"
-# public_key      = "64-hex-ed25519-token-signing-key"
+# public_key      = "64-hex-ed25519-token-signing-key"  # legacy key for tokens without a kid header
 # issuer          = "https://mesh.example.com"  # default: DEFAULT_WEB_URL
 # clock_skew_secs = 300                    # default
+#
+# Multiple trusted token keys, selected by the token header `kid` (kid pattern
+# ^[a-z0-9][a-z0-9._-]{0,31}$, unique; status = "active" | "retiring"):
+# [[auth.verifying_keys]]
+# kid        = "active-2025"
+# public_key = "64-hex-ed25519-token-signing-key"
+# status     = "active"
+#
+# [[auth.verifying_keys]]
+# kid        = "retiring-2024"
+# public_key = "64-hex-ed25519-old-token-signing-key"
+# status     = "retiring"

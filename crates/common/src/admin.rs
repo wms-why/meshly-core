@@ -25,8 +25,11 @@
 //!
 //! The signature is a 128-char lowercase hex Ed25519 signature, sent as
 //! `X-Meshly-Signature`; `X-Meshly-Timestamp` and `X-Meshly-Nonce` carry the
-//! other two inputs. The server accepts `|now - timestamp| <= 300 s` and
-//! rejects a nonce it has already seen inside that window.
+//! other two inputs. `X-Meshly-Key-Id` is the optional key id (`kid`) selecting
+//! the trusted key; it is not part of the signed bytes. A request without the
+//! header is accepted only by an explicitly configured legacy key. The server
+//! accepts `|now - timestamp| <= 300 s` and rejects a nonce it has already
+//! seen inside that window.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::PublishPolicyConfig;
+use crate::keyset::{KeyId, KeyIdError, KeySelectionError, KeySet};
 use crate::policy::Policy;
 
 /// Header carrying the request timestamp (decimal Unix seconds).
@@ -43,6 +47,8 @@ pub const HEADER_TIMESTAMP: &str = "x-meshly-timestamp";
 pub const HEADER_NONCE: &str = "x-meshly-nonce";
 /// Header carrying the Ed25519 signature (lowercase hex).
 pub const HEADER_SIGNATURE: &str = "x-meshly-signature";
+/// Optional header carrying the key id selecting a trusted verifying key.
+pub const HEADER_KEY_ID: &str = "x-meshly-key-id";
 
 /// Accepted clock skew, and the replay-cache window, in seconds.
 pub const ADMIN_REPLAY_WINDOW_SECS: i64 = 300;
@@ -75,6 +81,12 @@ pub enum AdminAuthError {
     InvalidPath,
     #[error("server node id must be 64 hex characters")]
     InvalidServerNodeId,
+    #[error("request key id is invalid: {0}")]
+    InvalidKeyId(#[from] KeyIdError),
+    #[error("request key id `{0}` is unknown")]
+    UnknownKeyId(KeyId),
+    #[error("request has no key id and no legacy key is configured")]
+    MissingKeyId,
 }
 
 // Key parsing lives in the unconditional `auth` module (`server.toml`
@@ -153,12 +165,47 @@ pub fn sign_request(
     hex::encode(signing_key.sign(&message).to_bytes())
 }
 
-/// Verify one admin request signature, including shape checks (method, path,
-/// nonce, server id), the ±300 s timestamp window, and strict Ed25519
-/// verification.
+/// Verify one legacy single-key admin request signature, including shape
+/// checks (method, path, nonce, server id), the ±300 s timestamp window, and
+/// strict Ed25519 verification.
+///
+/// The single key maps to the explicit legacy key; keyed requests go through
+/// [`verify_request_signature_with_keys`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_request_signature(
     verifying_key: &VerifyingKey,
+    method: &str,
+    path_and_query: &str,
+    timestamp: i64,
+    nonce: &str,
+    body: &[u8],
+    server_node_id: &str,
+    sig_hex: &str,
+    now_secs: i64,
+) -> Result<(), AdminAuthError> {
+    let keys = KeySet::new().with_legacy_key(*verifying_key);
+    verify_request_signature_with_keys(
+        &keys,
+        None,
+        method,
+        path_and_query,
+        timestamp,
+        nonce,
+        body,
+        server_node_id,
+        sig_hex,
+        now_secs,
+    )
+}
+
+/// Verify one admin request signature against a trusted key set.
+///
+/// A present `key_id` selects exactly that trusted key; an absent one uses
+/// only the explicit legacy key. The canonical signed message is unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_request_signature_with_keys(
+    keys: &KeySet,
+    key_id: Option<&str>,
     method: &str,
     path_and_query: &str,
     timestamp: i64,
@@ -174,6 +221,16 @@ pub fn verify_request_signature(
     }
     validate_nonce(nonce)?;
     validate_server_node_id(server_node_id)?;
+    let verifying_key = match keys.resolve(key_id) {
+        Ok(key) => key,
+        Err(KeySelectionError::InvalidKeyId(err)) => {
+            return Err(AdminAuthError::InvalidKeyId(err));
+        }
+        Err(KeySelectionError::UnknownKeyId(kid)) => {
+            return Err(AdminAuthError::UnknownKeyId(kid));
+        }
+        Err(KeySelectionError::MissingKeyId) => return Err(AdminAuthError::MissingKeyId),
+    };
     if (now_secs - timestamp).abs() > ADMIN_REPLAY_WINDOW_SECS {
         return Err(AdminAuthError::TimestampOutOfWindow);
     }
@@ -561,5 +618,209 @@ mod tests {
             serde_json::from_str::<RevocationRequest>(r#"{"kind":"scope","target":"g1:abc"}"#)
                 .is_err()
         );
+    }
+
+    fn kid(raw: &str) -> KeyId {
+        KeyId::new(raw).unwrap()
+    }
+
+    fn two_key_set() -> (SigningKey, SigningKey, KeySet) {
+        let active = SigningKey::from_bytes(&[9u8; 32]);
+        let retiring = SigningKey::from_bytes(&[10u8; 32]);
+        let mut keys = KeySet::new();
+        keys.insert(
+            kid("active-1"),
+            active.verifying_key(),
+            crate::keyset::KeyStatus::Active,
+        )
+        .unwrap();
+        keys.insert(
+            kid("retiring-1"),
+            retiring.verifying_key(),
+            crate::keyset::KeyStatus::Retiring,
+        )
+        .unwrap();
+        (active, retiring, keys)
+    }
+
+    #[test]
+    fn keyset_verifies_active_and_retiring_kids() {
+        let (active, retiring, keys) = two_key_set();
+        let (method, path, ts, nonce, body) = pinned_inputs();
+        for (signing, kid_name) in [(&active, "active-1"), (&retiring, "retiring-1")] {
+            let sig = sign_request(signing, method, path, ts, nonce, body, SERVER_ID);
+            verify_request_signature_with_keys(
+                &keys,
+                Some(kid_name),
+                method,
+                path,
+                ts,
+                nonce,
+                body,
+                SERVER_ID,
+                &sig,
+                ts,
+            )
+            .unwrap_or_else(|e| panic!("{kid_name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn admin_key_selection_fails_closed() {
+        let (active, retiring, keys) = two_key_set();
+        let (method, path, ts, nonce, body) = pinned_inputs();
+        let active_sig = sign_request(&active, method, path, ts, nonce, body, SERVER_ID);
+
+        // Signed by the active key but naming the retiring kid: the signature
+        // is checked only against the selected key.
+        assert_eq!(
+            verify_request_signature_with_keys(
+                &keys,
+                Some("retiring-1"),
+                method,
+                path,
+                ts,
+                nonce,
+                body,
+                SERVER_ID,
+                &active_sig,
+                ts,
+            ),
+            Err(AdminAuthError::InvalidSignature)
+        );
+
+        let retiring_sig = sign_request(&retiring, method, path, ts, nonce, body, SERVER_ID);
+        // Unknown kid fails closed even though the retiring key would verify.
+        assert_eq!(
+            verify_request_signature_with_keys(
+                &keys,
+                Some("ghost"),
+                method,
+                path,
+                ts,
+                nonce,
+                body,
+                SERVER_ID,
+                &retiring_sig,
+                ts,
+            ),
+            Err(AdminAuthError::UnknownKeyId(kid("ghost")))
+        );
+        // Missing kid needs an explicit legacy key, not any key in the set.
+        assert_eq!(
+            verify_request_signature_with_keys(
+                &keys,
+                None,
+                method,
+                path,
+                ts,
+                nonce,
+                body,
+                SERVER_ID,
+                &active_sig,
+                ts,
+            ),
+            Err(AdminAuthError::MissingKeyId)
+        );
+        for bad in ["UPPER", "", "has space"] {
+            assert!(
+                matches!(
+                    verify_request_signature_with_keys(
+                        &keys,
+                        Some(bad),
+                        method,
+                        path,
+                        ts,
+                        nonce,
+                        body,
+                        SERVER_ID,
+                        &active_sig,
+                        ts,
+                    ),
+                    Err(AdminAuthError::InvalidKeyId(_))
+                ),
+                "{bad:?}"
+            );
+        }
+
+        let mut compatible = keys.clone();
+        compatible.set_legacy_key(active.verifying_key());
+        verify_request_signature_with_keys(
+            &compatible,
+            None,
+            method,
+            path,
+            ts,
+            nonce,
+            body,
+            SERVER_ID,
+            &active_sig,
+            ts,
+        )
+        .expect("legacy key accepts a request without the key id header");
+        assert_eq!(
+            verify_request_signature_with_keys(
+                &compatible,
+                Some("ghost"),
+                method,
+                path,
+                ts,
+                nonce,
+                body,
+                SERVER_ID,
+                &active_sig,
+                ts,
+            ),
+            Err(AdminAuthError::UnknownKeyId(kid("ghost")))
+        );
+    }
+
+    #[test]
+    fn admin_tampering_is_still_rejected_with_a_key_id() {
+        let (active, _retiring, keys) = two_key_set();
+        let (method, path, ts, nonce, body) = pinned_inputs();
+        let sig = sign_request(&active, method, path, ts, nonce, body, SERVER_ID);
+        verify_request_signature_with_keys(
+            &keys,
+            Some("active-1"),
+            method,
+            path,
+            ts,
+            nonce,
+            body,
+            SERVER_ID,
+            &sig,
+            ts,
+        )
+        .unwrap();
+        for (m, p, t, n, b, now) in [
+            ("GET", path, ts, nonce, body, ts),
+            (method, "/admin/v1/other", ts, nonce, body, ts),
+            (method, path, ts + 1, nonce, body, ts),
+            (method, path, ts, "different-nonce", body, ts),
+            (method, path, ts, nonce, b"{}" as &[u8], ts),
+            (method, path, ts, nonce, body, ts + 301),
+        ] {
+            let err = verify_request_signature_with_keys(
+                &keys,
+                Some("active-1"),
+                m,
+                p,
+                t,
+                n,
+                b,
+                SERVER_ID,
+                &sig,
+                now,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AdminAuthError::InvalidSignature | AdminAuthError::TimestampOutOfWindow
+                ),
+                "{err:?}"
+            );
+        }
     }
 }

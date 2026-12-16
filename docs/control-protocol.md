@@ -28,8 +28,9 @@ Rules the implementation enforces:
 
 - `[admin].local_listen` must be a loopback address (`127.0.0.0/8`, `::1`);
   a non-loopback value fails config validation.
-- `[admin].listen` requires `tls_cert`, `tls_key` **and** `public_key`; a
-  plaintext remote admin port is refused at config load.
+- `[admin].listen` requires `tls_cert`, `tls_key` **and** at least one
+  verifying key (`public_key` or `[[admin.verifying_keys]]`); a plaintext
+  remote admin port is refused at config load.
 - Startup refuses `[admin].listen` unless the active licence is
   `mode = "managed"` **and** grants `meshly.core.admin-remote`. The remote
   binding re-checks that on **every request**, so a managed licence that
@@ -41,13 +42,37 @@ Rules the implementation enforces:
 
 ## 2. Request signing (managed remote only)
 
-Every remote request must carry three headers:
+Every remote request carries three signature headers plus an optional key id:
 
 | Header | Value |
 | --- | --- |
 | `X-Meshly-Timestamp` | UTC Unix seconds, decimal `i64`, e.g. `1700000000` |
 | `X-Meshly-Nonce` | 1–64 bytes of printable ASCII (`0x21..=0x7e`), no whitespace |
 | `X-Meshly-Signature` | 128-char lowercase hex Ed25519 signature |
+| `X-Meshly-Key-Id` | Optional `kid` selecting one trusted key (`^[a-z0-9][a-z0-9._-]{0,31}$`) |
+
+The `kid` header is **not** part of the signed message. When present, it
+validates and selects exactly one key from the configured set; an unknown or
+malformed `kid` is rejected (fail closed) without trying another key. When
+absent, the request is accepted only by the explicitly configured legacy
+single key (`[admin].public_key`). A config with only
+`[[admin.verifying_keys]]` rejects a request without `X-Meshly-Key-Id`.
+
+Admin key-set config syntax:
+
+```toml
+[admin]
+public_key = "64-hex-legacy-key"        # optional legacy no-header key
+
+[[admin.verifying_keys]]
+kid        = "active-2025"             # 1..=32, ^[a-z0-9][a-z0-9._-]{0,31}$
+public_key = "64-hex-ed25519-key"
+status     = "active"                  # active (default) | retiring
+```
+
+`kid` values must be unique and keys must be valid 64-hex Ed25519 keys; config
+load rejects duplicates or malformed entries. Legacy acceptance ends when the
+single `public_key` field is removed.
 
 The signed bytes are exactly:
 
@@ -66,9 +91,10 @@ The signed bytes are exactly:
 - `SERVER_NODE_ID_64_HEX` — the server's canonical 64-char lowercase hex
   NodeID, so a request signed for one server cannot be replayed at another.
 
-Server checks, in order: method/path/nonce/server-id shape, signature
-(`verify_strict`), then `|now - timestamp| <= 300 s`, then the nonce cache
-(a nonce seen within twice the window is a replay). Any failure is `401`.
+Server checks, in order: method/path/nonce/server-id shape, key-id selection
+(present → exact key, absent → legacy key), timestamp window
+(`|now - timestamp| <= 300 s`), signature (`verify_strict`), then the nonce
+cache (a nonce seen within twice the window is a replay). Any failure is `401`.
 
 ### Pinned cross-language test vector
 
@@ -268,7 +294,7 @@ prefix, 8-char uuid prefix).
 | Status | `error` | Meaning |
 | --- | --- | --- |
 | `400` | free-form short code / validation text | malformed JSON, invalid policy, bad NodeID, no group |
-| `401` | `missing_timestamp`, `missing_nonce`, `missing_signature`, `bad_signature`, `replayed_nonce` | remote auth failed |
+| `401` | `missing_timestamp`, `missing_nonce`, `missing_signature`, `missing_key_id`, `invalid_key_id`, `unknown_key_id`, `bad_signature`, `replayed_nonce` | remote auth failed |
 | `403` | `not_licensed`, `policy_denied` | capability/mode gate |
 | `404` | `unknown endpoint`, `unknown scope_key` | not found |
 | `409` | `stale_rev` (+ `current_rev`, `received_rev`) | bundle `rev` not newer |
@@ -323,6 +349,7 @@ Remote:
 meshly-core-server ctl \
   --url https://admin.example.com \
   --signing-key ./web-signing-key.hex \
+  --key-id active-2025 \
   --server-id <server 64-hex NodeID> \
   --ca-cert ./admin-ca.pem \
   snapshot
@@ -330,7 +357,8 @@ meshly-core-server ctl \
 
 `--socket` defaults to `[admin].local_socket` (or
 `<state_dir>/admin.sock`). `--signing-key` accepts the 64-hex seed itself or a
-file containing it. `ctl` prints the response body verbatim (pure JSON on
+file containing it; `--key-id` adds the `X-Meshly-Key-Id` header (omit it only
+for a legacy single-key server). `ctl` prints the response body verbatim (pure JSON on
 stdout), exits `0` on `2xx` and `1` otherwise, and never requires a
 `server.toml` when `--socket`/`--url` is given.
 
@@ -411,6 +439,32 @@ stream and never stores it, because those handlers accept exactly one
 `accept_bi()` per connection. Old server + new client and new server + old
 client both degrade to per-stream dials, so no negotiation failure can hang a
 relay or a public request.
+
+### Entitlement token (`Hello.auth_token`)
+
+The web-issued entitlement token is a compact JWS whose header is
+`{"alg":"EdDSA","typ":"meshly-entitlement","v":1,"kid":"<id>"}`. The
+signature covers the exact received `header.payload` ASCII. The server looks
+up exactly the named `kid` in its trusted key set (`[auth].public_key` as the
+legacy no-kid key, plus `[[auth.verifying_keys]]` entries with unique `kid`s).
+
+- Header `kid` present: validate it and select exactly that key; unknown or
+  malformed `kid` fails closed and never tries another key.
+- Header `kid` absent: accepted only via the explicitly configured legacy
+  `[auth].public_key`; a key-set-only config rejects it.
+- Claim checks (issuer, node binding, `iat`/`exp`, clamps, scopes) are
+  identical for legacy and keyed tokens, and revocations still key on `jti`.
+
+```toml
+[auth]
+mode       = "required"
+public_key = "64-hex-legacy-token-key"  # optional legacy no-kid key
+
+[[auth.verifying_keys]]
+kid        = "active-2025"
+public_key = "64-hex-ed25519-token-key"
+status     = "active"                   # active (default) | retiring
+```
 
 ### ALPN scheme
 

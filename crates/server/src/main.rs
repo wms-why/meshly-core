@@ -302,7 +302,7 @@ async fn real_main() -> Result<ExitCode> {
     let admin_cancel = tokio_util::sync::CancellationToken::new();
     let admin_tasks = match (&admin_listeners, &policy_store) {
         (Some(listeners), Some(store)) => {
-            let server = admin::AdminServer::new(
+            let server = admin::AdminServer::new_with_key_set(
                 server_endpoint_id,
                 state.clone(),
                 policy.clone(),
@@ -310,7 +310,7 @@ async fn real_main() -> Result<ExitCode> {
                 store.clone(),
                 cfg.http.clone(),
                 listeners.trusted_proxies.clone(),
-                listeners.public_key,
+                listeners.key_set.clone(),
             );
             admin::spawn_all(server, listeners, admin_cancel.clone())
         }
@@ -473,16 +473,13 @@ fn resolve_policy(
     // the unauthenticated behaviour, but a configured key still lets Gate 1
     // report `authenticated` for an optional token.
     if let Some(auth) = &cfg.auth {
-        let verifying_key = match auth.public_key.as_ref() {
-            Some(hex) => Some(
-                meshly_core_common::admin::parse_verifying_key_hex(hex)
-                    .context("[auth].public_key")?,
-            ),
-            None => None,
-        };
+        let key_set = auth
+            .key_set()
+            .map_err(anyhow::Error::msg)
+            .context("resolve [auth] keys")?;
         policy.set_auth_config(policy::ServerAuthConfig {
             mode: auth.mode,
-            verifying_key,
+            key_set,
             issuer: auth.issuer().to_string(),
             clock_skew_secs: auth.clock_skew(),
         });
@@ -528,6 +525,7 @@ async fn run_status_live(args: &cli::StatusArgs, config_path: &Path) -> Result<E
         args.url.clone(),
         args.signing_key.clone(),
         args.server_id.clone(),
+        args.key_id.clone(),
         args.ca_cert.clone(),
         config_path,
     )?;
@@ -685,6 +683,7 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
         args.url.clone(),
         args.signing_key.clone(),
         args.server_id.clone(),
+        args.key_id.clone(),
         args.ca_cert.clone(),
         config_path,
     )?;
@@ -769,6 +768,7 @@ fn resolve_target(
     url: Option<String>,
     signing_key: Option<String>,
     server_id: Option<String>,
+    key_id: Option<String>,
     ca_cert: Option<PathBuf>,
     config_path: &Path,
 ) -> Result<ctl::CtlTarget> {
@@ -782,6 +782,7 @@ fn resolve_target(
         url,
         signing_key,
         server_id,
+        key_id,
         ca_cert,
     })
 }

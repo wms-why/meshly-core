@@ -28,11 +28,13 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
 use meshly_core_common::admin::{
-    ADMIN_REPLAY_WINDOW_SECS, AdminCommandRequest, AdminPolicyBundle, RevocationKind,
-    RevocationRequest, now_secs, verify_request_signature,
+    ADMIN_REPLAY_WINDOW_SECS, AdminAuthError, AdminCommandRequest, AdminPolicyBundle,
+    HEADER_KEY_ID, RevocationKind, RevocationRequest, now_secs,
+    verify_request_signature_with_keys,
 };
 use meshly_core_common::canonical_node_id;
 use meshly_core_common::config::HttpConfig;
+use meshly_core_common::keyset::KeySet;
 use meshly_core_common::io::{ReadAbort, timed_read};
 use meshly_core_common::policy::{Capability, Decision, DenyReason};
 use serde_json::{Value, json};
@@ -80,6 +82,10 @@ pub struct AdminListeners {
     pub remote: Option<SocketAddr>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+    /// Full trusted key set for the remote binding.
+    pub key_set: KeySet,
+    /// Legacy single key (the set's no-kid key), kept for callers of the
+    /// single-key constructor.
     pub public_key: Option<ed25519_dalek::VerifyingKey>,
 }
 
@@ -95,13 +101,11 @@ impl AdminListeners {
             }
             _ => None,
         };
-        let public_key = match &cfg.public_key {
-            Some(hex) => Some(
-                meshly_core_common::admin::parse_verifying_key_hex(hex)
-                    .context("[admin].public_key")?,
-            ),
-            None => None,
-        };
+        let key_set = cfg
+            .key_set()
+            .map_err(anyhow::Error::msg)
+            .context("[admin] keys")?;
+        let public_key = key_set.legacy_key().copied();
         Ok(Self {
             state_dir,
             local_enabled: cfg.local_enabled(),
@@ -110,6 +114,7 @@ impl AdminListeners {
             remote: cfg.listen,
             tls,
             trusted_proxies: cfg.trusted_proxies(),
+            key_set,
             public_key,
         })
     }
@@ -126,8 +131,8 @@ pub struct AdminServer {
     pub revocations: Arc<RevocationStore>,
     pub http: Option<HttpConfig>,
     pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
-    /// Verifying key for the managed remote binding, when configured.
-    pub remote_key: Option<ed25519_dalek::VerifyingKey>,
+    /// Trusted verifying keys for the managed remote binding.
+    pub remote_keys: KeySet,
     /// Public for tooling/tests (the audit surface historically exposed it).
     /// `record_nonce` serialises check-and-insert under `replay_lock`.
     pub replay: DashMap<String, i64>,
@@ -170,6 +175,32 @@ impl AdminServer {
         trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
         remote_key: Option<ed25519_dalek::VerifyingKey>,
     ) -> Arc<Self> {
+        let remote_keys = remote_key.map_or_else(KeySet::new, |key| {
+            KeySet::new().with_legacy_key(key)
+        });
+        Self::new_with_key_set(
+            node_id,
+            state,
+            policy,
+            audit,
+            store,
+            http,
+            trusted_proxies,
+            remote_keys,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_key_set(
+        node_id: EndpointId,
+        state: Arc<ServerState>,
+        policy: Arc<PolicyEngine>,
+        audit: Arc<AuditLog>,
+        store: Arc<PolicyStore>,
+        http: Option<HttpConfig>,
+        trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+        remote_keys: KeySet,
+    ) -> Arc<Self> {
         let revocations = Arc::new(RevocationStore::new(store.state_dir()));
         Arc::new(Self {
             node_id,
@@ -180,7 +211,7 @@ impl AdminServer {
             revocations,
             http,
             trusted_proxies,
-            remote_key,
+            remote_keys,
             replay: DashMap::new(),
             replay_lock: Mutex::new(()),
             buckets: Mutex::new(HashMap::new()),
@@ -553,9 +584,9 @@ impl AdminServer {
         body: &[u8],
         path_and_query: &str,
     ) -> Result<(), Response<Full<Bytes>>> {
-        let Some(key) = self.remote_key.as_ref() else {
+        if self.remote_keys.is_empty() {
             return Err(err(StatusCode::FORBIDDEN, "not_licensed"));
-        };
+        }
         let header = |name: &str| {
             parts
                 .headers
@@ -564,6 +595,13 @@ impl AdminServer {
                 .map(str::to_string)
         };
         let missing = |code: &str| err(StatusCode::UNAUTHORIZED, code);
+        let key_id = match parts.headers.get(HEADER_KEY_ID) {
+            Some(value) => match value.to_str() {
+                Ok(raw) => Some(raw.to_string()),
+                Err(_) => return Err(missing("invalid_key_id")),
+            },
+            None => None,
+        };
         let Some(ts) =
             header(meshly_core_common::admin::HEADER_TIMESTAMP).and_then(|s| s.parse::<i64>().ok())
         else {
@@ -576,8 +614,9 @@ impl AdminServer {
             return Err(missing("missing_signature"));
         };
         let method = parts.method.as_str();
-        if verify_request_signature(
-            key,
+        match verify_request_signature_with_keys(
+            &self.remote_keys,
+            key_id.as_deref(),
             method,
             path_and_query,
             ts,
@@ -586,10 +625,12 @@ impl AdminServer {
             &self.node_id_hex(),
             &sig,
             meshly_core_common::admin::now_secs(),
-        )
-        .is_err()
-        {
-            return Err(err(StatusCode::UNAUTHORIZED, "bad_signature"));
+        ) {
+            Ok(()) => {}
+            Err(AdminAuthError::MissingKeyId) => return Err(missing("missing_key_id")),
+            Err(AdminAuthError::InvalidKeyId(_)) => return Err(missing("invalid_key_id")),
+            Err(AdminAuthError::UnknownKeyId(_)) => return Err(missing("unknown_key_id")),
+            Err(_) => return Err(missing("bad_signature")),
         }
         // Replay cache: the same nonce inside twice the window is refused.
         // The mutex makes check-and-insert atomic; a full table fails closed

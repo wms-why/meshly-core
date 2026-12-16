@@ -4,7 +4,7 @@
 //! a compact JWS, i.e. three base64url segments
 //!
 //! ```text
-//! base64url_nopad({"alg":"EdDSA","typ":"meshly-entitlement","v":1})
+//! base64url_nopad({"alg":"EdDSA","typ":"meshly-entitlement","v":1,"kid":"<id>"})
 //!   . base64url_nopad(claimsJson)
 //!   . base64url_nopad(ed25519Sig)
 //! ```
@@ -14,6 +14,10 @@
 //! future `scopes` are ignored so the web can add capabilities safely; the
 //! token never grants anything by presence alone — the server's
 //! [`crate::policy::Capability`] gate still applies.
+//!
+//! Legacy tokens without a `kid` still verify, but only against an explicitly
+//! configured legacy key; `kid`-bearing tokens select exactly one key from a
+//! [`crate::keyset::KeySet`] and never fall back to trying other keys.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::identity::canonical_node_id;
+use crate::keyset::{KeyId, KeyIdError, KeySelectionError, KeySet};
 use crate::policy::{Capability, CapabilitySet};
 
 /// `typ` value that identifies an entitlement token.
@@ -39,6 +44,13 @@ pub const DEFAULT_ISSUER: &str = crate::defaults::DEFAULT_WEB_URL;
 pub const DEFAULT_CLOCK_SKEW_SECS: i64 = 300;
 
 const HEADER_JSON: &str = r#"{"alg":"EdDSA","typ":"meshly-entitlement","v":1}"#;
+
+fn header_json_with_kid(kid: &KeyId) -> String {
+    format!(
+        r#"{{"alg":"EdDSA","typ":"{ENTITLEMENT_TYP}","v":{ENTITLEMENT_VERSION},"kid":"{}"}}"#,
+        kid.as_str()
+    )
+}
 
 /// The signed claims (mirrors the TypeScript `EntitlementClaims`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +90,12 @@ pub enum EntitlementError {
     NotYetValid,
     #[error("token issuer is not accepted")]
     WrongIssuer,
+    #[error("token key id is invalid: {0}")]
+    InvalidKeyId(#[from] KeyIdError),
+    #[error("token key id `{0}` is unknown")]
+    UnknownKeyId(KeyId),
+    #[error("token has no key id and no legacy key is configured")]
+    MissingKeyId,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +103,8 @@ struct Header {
     alg: String,
     typ: String,
     v: u32,
+    #[serde(default)]
+    kid: Option<String>,
 }
 
 fn decode_segment(segment: &str) -> Result<Vec<u8>, EntitlementError> {
@@ -97,10 +117,28 @@ fn encode_segment(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// Sign one token. Tests/tooling only; production tokens are issued by the
-/// web control plane.
+/// Sign one legacy token without a `kid` header. Tests/tooling only;
+/// production tokens are issued by the web control plane.
 pub fn sign_entitlement_token(signing_key: &SigningKey, claims: &EntitlementClaims) -> String {
-    let header = encode_segment(HEADER_JSON.as_bytes());
+    sign_with_header(HEADER_JSON, signing_key, claims)
+}
+
+/// Sign one token carrying `kid` in the compact JWS header. Tests/tooling
+/// only; production tokens are issued by the web control plane.
+pub fn sign_entitlement_token_with_kid(
+    signing_key: &SigningKey,
+    kid: &KeyId,
+    claims: &EntitlementClaims,
+) -> String {
+    sign_with_header(&header_json_with_kid(kid), signing_key, claims)
+}
+
+fn sign_with_header(
+    header_json: &str,
+    signing_key: &SigningKey,
+    claims: &EntitlementClaims,
+) -> String {
+    let header = encode_segment(header_json.as_bytes());
     let payload_json = serde_json::to_vec(claims).expect("claims serialize");
     let payload = encode_segment(&payload_json);
     let signing_input = format!("{header}.{payload}");
@@ -123,10 +161,41 @@ pub fn decode_unverified_claims(token: &str) -> Result<EntitlementClaims, Entitl
     serde_json::from_slice(&bytes).map_err(|e| EntitlementError::InvalidClaims(e.to_string()))
 }
 
-/// Verify a token and turn its scopes into capabilities.
+/// Verify a legacy single-key token (no `kid` header) and turn its scopes into
+/// capabilities.
+///
+/// A token that carries a `kid` is rejected by this entry point because a
+/// single key is not a key set; use [`verify_entitlement_token_with_keys`]
+/// with the configured legacy key and/or keyed entries.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_entitlement_token(
     verifying_key: &VerifyingKey,
+    token: &str,
+    expected_node: &EndpointId,
+    expected_issuer: Option<&str>,
+    now_secs: i64,
+    clock_skew_secs: i64,
+) -> Result<VerifiedEntitlement, EntitlementError> {
+    let keys = KeySet::new().with_legacy_key(*verifying_key);
+    verify_entitlement_token_with_keys(
+        &keys,
+        token,
+        expected_node,
+        expected_issuer,
+        now_secs,
+        clock_skew_secs,
+    )
+}
+
+/// Verify a token against a trusted key set and turn its scopes into
+/// capabilities.
+///
+/// A header `kid` selects exactly that key (unknown or malformed ids fail
+/// closed). A missing `kid` is accepted only when the set carries an explicit
+/// legacy key.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_entitlement_token_with_keys(
+    keys: &KeySet,
     token: &str,
     expected_node: &EndpointId,
     expected_issuer: Option<&str>,
@@ -146,6 +215,12 @@ pub fn verify_entitlement_token(
     if header.alg != "EdDSA" || header.typ != ENTITLEMENT_TYP || header.v != ENTITLEMENT_VERSION {
         return Err(EntitlementError::UnsupportedHeader);
     }
+    let verifying_key = match keys.resolve(header.kid.as_deref()) {
+        Ok(key) => key,
+        Err(KeySelectionError::InvalidKeyId(err)) => return Err(EntitlementError::InvalidKeyId(err)),
+        Err(KeySelectionError::UnknownKeyId(kid)) => return Err(EntitlementError::UnknownKeyId(kid)),
+        Err(KeySelectionError::MissingKeyId) => return Err(EntitlementError::MissingKeyId),
+    };
 
     // 2. Signature over the exact received bytes.
     let sig_bytes = decode_segment(sig_seg)?;
@@ -419,5 +494,149 @@ mod tests {
             verify_entitlement_token(&key(), &token, &node(), None, claims.iat, 0),
             Err(EntitlementError::InvalidClaims(_))
         ));
+    }
+
+    fn kid(raw: &str) -> KeyId {
+        KeyId::new(raw).unwrap()
+    }
+
+    fn two_key_set() -> (SigningKey, SigningKey, KeySet) {
+        let active = signing_key(SEED);
+        let retiring = signing_key(&"22".repeat(32));
+        let mut set = KeySet::new();
+        set.insert(
+            kid("active-1"),
+            active.verifying_key(),
+            crate::keyset::KeyStatus::Active,
+        )
+        .unwrap();
+        set.insert(
+            kid("retiring-1"),
+            retiring.verifying_key(),
+            crate::keyset::KeyStatus::Retiring,
+        )
+        .unwrap();
+        (active, retiring, set)
+    }
+
+    #[test]
+    fn key_set_verifies_active_and_retiring_kids() {
+        let (active, retiring, set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        for (signing, kid_name) in [(&active, "active-1"), (&retiring, "retiring-1")] {
+            let token = sign_entitlement_token_with_kid(signing, &kid(kid_name), &claims);
+            let verified = verify_entitlement_token_with_keys(
+                &set,
+                &token,
+                &node(),
+                None,
+                claims.iat,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("{kid_name}: {e}"));
+            assert_eq!(verified.claims.sub, "user-1");
+            assert!(verified.capabilities.contains(Capability::Relay));
+        }
+    }
+
+    #[test]
+    fn unknown_kid_fails_closed_even_when_another_key_would_verify() {
+        let (active, _retiring, set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        // Signed by the configured active key, but the header names an unknown
+        // kid: verification must not try the active key anyway.
+        let token = sign_entitlement_token_with_kid(&active, &kid("ghost"), &claims);
+        assert_eq!(
+            verify_entitlement_token_with_keys(&set, &token, &node(), None, claims.iat, 0),
+            Err(EntitlementError::UnknownKeyId(kid("ghost")))
+        );
+    }
+
+    #[test]
+    fn missing_kid_requires_an_explicit_legacy_key() {
+        let (active, _retiring, set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let legacy_token = sign_entitlement_token(&active, &claims);
+        assert_eq!(
+            verify_entitlement_token_with_keys(&set, &legacy_token, &node(), None, claims.iat, 0),
+            Err(EntitlementError::MissingKeyId)
+        );
+
+        let mut compatible = set.clone();
+        compatible.set_legacy_key(active.verifying_key());
+        verify_entitlement_token_with_keys(
+            &compatible,
+            &legacy_token,
+            &node(),
+            None,
+            claims.iat,
+            0,
+        )
+        .expect("legacy token verifies with the explicit legacy key");
+
+        // An unknown kid still fails closed instead of falling back to legacy.
+        let unknown = sign_entitlement_token_with_kid(&active, &kid("ghost"), &claims);
+        assert_eq!(
+            verify_entitlement_token_with_keys(&compatible, &unknown, &node(), None, claims.iat, 0),
+            Err(EntitlementError::UnknownKeyId(kid("ghost")))
+        );
+    }
+
+    #[test]
+    fn malformed_and_uppercase_kids_are_rejected() {
+        let (active, _retiring, set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let long = "a".repeat(crate::keyset::MAX_KEY_ID_LEN + 1);
+        for bad in ["UPPER", "", "has space", "tab\there", long.as_str()] {
+            let header = format!(
+                r#"{{"alg":"EdDSA","typ":"meshly-entitlement","v":1,"kid":{}}}"#,
+                serde_json::to_string(bad).unwrap()
+            );
+            let token = sign_with_header(&header, &active, &claims);
+            let err = verify_entitlement_token_with_keys(
+                &set,
+                &token,
+                &node(),
+                None,
+                claims.iat,
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, EntitlementError::InvalidKeyId(_)),
+                "{bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tampered_header_kid_breaks_the_signature() {
+        let (active, _retiring, set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let token = sign_entitlement_token_with_kid(&active, &kid("active-1"), &claims);
+        let mut parts = token.split('.');
+        let _ = parts.next().unwrap();
+        let payload = parts.next().unwrap().to_string();
+        let sig = parts.next().unwrap().to_string();
+        let header = encode_segment(header_json_with_kid(&kid("retiring-1")).as_bytes());
+        let tampered = format!("{header}.{payload}.{sig}");
+        assert_eq!(
+            verify_entitlement_token_with_keys(&set, &tampered, &node(), None, claims.iat, 0),
+            Err(EntitlementError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn single_key_entry_point_keeps_legacy_acceptance_only() {
+        let (active, _retiring, _set) = two_key_set();
+        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let legacy = sign_entitlement_token(&active, &claims);
+        verify_entitlement_token(&active.verifying_key(), &legacy, &node(), None, claims.iat, 0)
+            .expect("single-key callers keep legacy acceptance");
+        let keyed = sign_entitlement_token_with_kid(&active, &kid("active-1"), &claims);
+        assert_eq!(
+            verify_entitlement_token(&active.verifying_key(), &keyed, &node(), None, claims.iat, 0),
+            Err(EntitlementError::UnknownKeyId(kid("active-1")))
+        );
     }
 }

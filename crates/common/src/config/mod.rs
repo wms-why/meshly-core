@@ -31,7 +31,7 @@ pub use client::{
 pub use server::{
     AdminConfig, AuthConfig, AuthMode, GroupConfig, GroupsPolicyConfig, HeartbeatConfig,
     HttpConfig, LicenseConfig, PolicyConfig, PublishPolicyConfig, PublishPolicySection, QuotaConfig,
-    RelayConfig, RelayRateOverride, ServerConfig,
+    RelayConfig, RelayRateOverride, ServerConfig, VerifyingKeyConfig,
 };
 
 /// Common fields (logging, identity).

@@ -401,7 +401,8 @@ async fn account_group_and_manual_group_exposures_are_mutually_reachable() {
     let policy = PolicyEngine::default_free();
     policy.set_auth_config(ServerAuthConfig {
         mode: AuthMode::Off,
-        verifying_key: Some(signing_key().verifying_key()),
+        key_set: meshly_core_common::keyset::KeySet::new()
+            .with_legacy_key(signing_key().verifying_key()),
         issuer: ISSUER.into(),
         clock_skew_secs: 300,
     });

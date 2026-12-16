@@ -17,7 +17,10 @@ use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_common::auth::{
+    EntitlementClaims, sign_entitlement_token, sign_entitlement_token_with_kid,
+};
+use meshly_core_common::keyset::{KeyId, KeySet, KeyStatus};
 use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
 use meshly_core_common::group::account_group_scope;
 use meshly_core_common::protocol::{
@@ -119,7 +122,7 @@ fn signing_key() -> SigningKey {
 fn auth_config(mode: AuthMode) -> ServerAuthConfig {
     ServerAuthConfig {
         mode,
-        verifying_key: Some(signing_key().verifying_key()),
+        key_set: KeySet::new().with_legacy_key(signing_key().verifying_key()),
         issuer: ISSUER.into(),
         clock_skew_secs: 300,
     }
@@ -421,7 +424,7 @@ async fn auth_mode_off_keeps_managed_capabilities_open() {
     let (server, router, _state) = spawn_server(policy.clone(), lookup.clone()).await;
     policy.set_auth_config(ServerAuthConfig {
         mode: AuthMode::Off,
-        verifying_key: None,
+        key_set: KeySet::new(),
         issuer: ISSUER.into(),
         clock_skew_secs: 300,
     });
@@ -707,5 +710,98 @@ async fn revoked_and_expired_tokens_fall_back_to_the_manual_group() {
     drop(revoked_conn);
     drop(expired_conn);
     drop(account_conn);
+    router.shutdown().await.ok();
+}
+
+fn key_set_auth_config() -> ServerAuthConfig {
+    let active = signing_key();
+    let retiring = SigningKey::from_bytes(&[0x22; 32]);
+    let mut key_set = KeySet::new();
+    key_set
+        .insert(
+            KeyId::new("active-1").unwrap(),
+            active.verifying_key(),
+            KeyStatus::Active,
+        )
+        .unwrap();
+    key_set
+        .insert(
+            KeyId::new("retiring-1").unwrap(),
+            retiring.verifying_key(),
+            KeyStatus::Retiring,
+        )
+        .unwrap();
+    ServerAuthConfig {
+        mode: AuthMode::Required,
+        key_set,
+        issuer: ISSUER.into(),
+        clock_skew_secs: 300,
+    }
+}
+
+fn claims_for(node: EndpointId, jti: &str, now: i64) -> EntitlementClaims {
+    EntitlementClaims {
+        iss: ISSUER.into(),
+        sub: "user-1".into(),
+        jti: jti.into(),
+        node: node.to_string(),
+        scopes: vec!["meshly.core.relay".into()],
+        plan: "pro".into(),
+        iat: now,
+        exp: now + 3600,
+    }
+}
+
+#[tokio::test]
+async fn key_set_accepts_active_and_retiring_kids_and_fails_closed() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let policy = PolicyEngine::default_free();
+    let (server, router, state) = spawn_server(policy.clone(), lookup.clone()).await;
+    policy.set_auth_config(key_set_auth_config());
+    let active = signing_key();
+    let retiring = SigningKey::from_bytes(&[0x22; 32]);
+    let now = now();
+
+    for (signing, kid_name) in [(&active, "active-1"), (&retiring, "retiring-1")] {
+        let client = make_client(lookup.clone()).await;
+        let claims = claims_for(client.id(), &format!("jti-{kid_name}"), now);
+        let token = sign_entitlement_token_with_kid(signing, &KeyId::new(kid_name).unwrap(), &claims);
+        let (_conn, answer) = hello(&client, &server, Some(&token)).await;
+        assert_eq!(
+            answer.unwrap().authenticated,
+            Some(true),
+            "kid {kid_name} must authenticate"
+        );
+    }
+
+    // Unknown kid fails closed even though the active key would verify the
+    // signature.
+    let unknown_node = make_client(lookup.clone()).await;
+    let token = sign_entitlement_token_with_kid(
+        &active,
+        &KeyId::new("ghost").unwrap(),
+        &claims_for(unknown_node.id(), "jti-ghost", now),
+    );
+    let (_conn, answer) = hello(&unknown_node, &server, Some(&token)).await;
+    assert_eq!(answer.unwrap().authenticated, Some(false));
+
+    // Missing kid is rejected when only keyed entries are configured.
+    let legacy_node = make_client(lookup.clone()).await;
+    let token = sign_entitlement_token(&active, &claims_for(legacy_node.id(), "jti-legacy", now));
+    let (_conn, answer) = hello(&legacy_node, &server, Some(&token)).await;
+    assert_eq!(answer.unwrap().authenticated, Some(false));
+
+    // A kid does not bypass the revocation table.
+    let revoked_node = make_client(lookup.clone()).await;
+    let jti = "jti-revoked-by-kid";
+    state.revoke_token(jti, "test", now + 3600);
+    let token = sign_entitlement_token_with_kid(
+        &active,
+        &KeyId::new("active-1").unwrap(),
+        &claims_for(revoked_node.id(), jti, now),
+    );
+    let (_conn, answer) = hello(&revoked_node, &server, Some(&token)).await;
+    assert_eq!(answer.unwrap().authenticated, Some(false));
+
     router.shutdown().await.ok();
 }

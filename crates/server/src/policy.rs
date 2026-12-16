@@ -21,8 +21,8 @@ use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
 
-use ed25519_dalek::VerifyingKey;
 use meshly_core_common::config::{AuthMode, PublishPolicyConfig};
+use meshly_core_common::keyset::KeySet;
 use meshly_core_common::license::{
     LicenseSnapshot, LicenseState, ServerMode, license_ceiling, licensed_only_capabilities,
 };
@@ -71,7 +71,8 @@ pub struct PolicyEngine {
 #[derive(Debug, Clone)]
 pub struct ServerAuthConfig {
     pub mode: AuthMode,
-    pub verifying_key: Option<VerifyingKey>,
+    /// Trusted verifying key set, including the optional legacy single key.
+    pub key_set: KeySet,
     pub issuer: String,
     pub clock_skew_secs: i64,
 }
@@ -80,7 +81,7 @@ impl Default for ServerAuthConfig {
     fn default() -> Self {
         Self {
             mode: AuthMode::Off,
-            verifying_key: None,
+            key_set: KeySet::new(),
             issuer: meshly_core_common::auth::DEFAULT_ISSUER.to_string(),
             clock_skew_secs: meshly_core_common::auth::DEFAULT_CLOCK_SKEW_SECS,
         }
