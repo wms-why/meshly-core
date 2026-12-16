@@ -85,7 +85,7 @@ fn config_path_names_every_search_location_when_empty() {
     // Both candidates, in priority order, plus the hint.
     let exe_dir = Path::new(BIN).parent().unwrap().to_path_buf();
     let first = err.find(&exe_dir.join("client.toml").display().to_string());
-    let second = err.find("meshly/client.toml");
+    let second = err.find(&Path::new("meshly").join("client.toml").display().to_string());
     assert!(first.is_some(), "{err}");
     assert!(second.is_some(), "{err}");
     assert!(first < second, "exe dir must be searched first: {err}");
