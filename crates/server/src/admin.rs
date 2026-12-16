@@ -963,6 +963,7 @@ fn revocation_persist_error(e: &anyhow::Error) -> ApiError {
     }
 }
 
+#[cfg(any(unix, test))]
 fn loopback_peer() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
