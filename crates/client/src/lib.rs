@@ -119,6 +119,40 @@ pub enum ClientEvent {
     /// The runtime status changed. Emitted exactly once per actual change,
     /// never on a timer, and deduplicated against the last snapshot sent.
     Status(RuntimeSnapshot),
+    /// The outcome of a [`ClientCommand::ConfigEdit`] command, correlated by
+    /// `request_id`. Emitted for both server results and local errors.
+    ConfigEditResult(ConfigEditResult),
+}
+
+/// An outbound command an embedder can send to a running engine through
+/// [`run_with_config_edit_commands`].
+///
+/// Commands are processed off the heartbeat/control loops. A
+/// [`ClientCommand::ConfigEdit`] runs in a bounded background task and always
+/// answers with [`ClientEvent::ConfigEditResult`], preserving the supplied
+/// `request_id`; cancellation aborts pending commands without emitting.
+#[derive(Debug, Clone)]
+pub enum ClientCommand {
+    /// Ask the live control session to forward one exposure config edit to
+    /// `target_node_id` and await the server's result. Capability-gated: an
+    /// old server or a session without `"config-edit"` produces a typed
+    /// `capability_unsupported` result and no frame is sent.
+    ///
+    /// If no session is live yet the command waits using the runtime's normal
+    /// bounded connection wait (bounded overall by the command timeout); a
+    /// command that still cannot connect answers with `target_offline`.
+    ConfigEdit {
+        target_node_id: String,
+        request_id: String,
+        base_revision: u64,
+        payload: serde_json::Value,
+    },
+    /// Ask every joined group's live control loop to perform one immediate
+    /// `Discover` refresh using the same bounded path as its periodic tick.
+    /// The updated peers (including `config_editable` / `config_revision`)
+    /// surface through the usual [`ClientEvent::Status`] snapshot when they
+    /// change.
+    RefreshPeers,
 }
 
 /// Lifecycle phases of one engine run.
@@ -188,7 +222,19 @@ pub async fn run_with_auth(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, None, None, None).await
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        None,
+        None,
+        None,
+        None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
 }
 
 /// [`run_with_auth`] with an optional config-edit target endpoint.
@@ -205,7 +251,49 @@ pub async fn run_with_config_edit(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, None, None, config_edit).await
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        None,
+        None,
+        None,
+        config_edit,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
+/// [`run_with_config_edit`] plus an embedder command channel.
+///
+/// Commands can trigger an outbound config edit or an immediate peer
+/// discovery refresh while the engine keeps running. Config edits execute
+/// concurrently off the heartbeat/control loop in bounded tasks, and every
+/// command outcome is reported via [`ClientEvent::ConfigEditResult`] with its
+/// `request_id` preserved. Existing `run*` entry points are unchanged.
+pub async fn run_with_config_edit_commands(
+    config: ClientConfig,
+    auth: crate::auth::AuthCredential,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    commands: mpsc::UnboundedReceiver<ClientCommand>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+) -> Result<()> {
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        None,
+        None,
+        None,
+        config_edit,
+        Some(commands),
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
 }
 
 /// [`run_with_auth`] that also records where the config came from.
@@ -222,7 +310,19 @@ pub async fn run_with_auth_and_config_path(
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_inner(config, auth, cancel, events, None, config_path, None, None).await
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        None,
+        config_path,
+        None,
+        None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
 }
 
 /// Test-only variant of [`run`] that adds an address lookup to the endpoint.
@@ -249,6 +349,8 @@ pub async fn run_with_address_lookup(
         None,
         None,
         None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
     )
     .await
 }
@@ -276,6 +378,8 @@ pub async fn run_with_discovery_options(
         None,
         Some(discovery),
         None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
     )
     .await
 }
@@ -299,6 +403,61 @@ pub async fn run_with_config_edit_and_address_lookup(
         None,
         None,
         config_edit,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
+/// Test-only variant of [`run_with_config_edit_commands`] with an address
+/// lookup so the engine can reach an in-process fake server.
+#[doc(hidden)]
+pub async fn run_with_config_edit_commands_and_address_lookup(
+    config: ClientConfig,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    commands: mpsc::UnboundedReceiver<ClientCommand>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        crate::auth::AuthCredential::None,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        None,
+        config_edit,
+        Some(commands),
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
+/// Test-only variant of [`run_with_config_edit_commands_and_address_lookup`]
+/// with an explicit command timeout, so timeout/cancellation paths stay fast.
+#[doc(hidden)]
+pub async fn run_with_config_edit_commands_and_address_lookup_with_timeout(
+    config: ClientConfig,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    commands: mpsc::UnboundedReceiver<ClientCommand>,
+    command_timeout: Duration,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        crate::auth::AuthCredential::None,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        None,
+        config_edit,
+        Some(commands),
+        command_timeout,
     )
     .await
 }
@@ -824,6 +983,8 @@ async fn run_inner(
     // cache file / trust roots; `None` uses the platform defaults.
     discovery_options: Option<crate::discovery::DiscoveryOptions>,
     config_edit: Option<Arc<ConfigEditEndpoint>>,
+    commands: Option<mpsc::UnboundedReceiver<ClientCommand>>,
+    command_timeout: Duration,
 ) -> Result<()> {
     let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
@@ -921,6 +1082,14 @@ async fn run_inner(
     };
 
     let mut control_tasks = spawn_control_loops(&engine, &groups, registrations, publishes);
+    let command_controls: Vec<Arc<GroupControl>> = groups
+        .joined
+        .iter()
+        .filter_map(|cred| {
+            let name = cred.name().to_string();
+            groups.controls.get(&name).cloned()
+        })
+        .collect();
     let mut tasks = spawn_consumers(&config, &engine, &groups).await?;
 
     // One snapshot per actual state change, plus the initial state.
@@ -956,7 +1125,62 @@ async fn run_inner(
         ));
     }
 
-    cancel.cancelled().await;
+    // Command channel: config edits run in bounded concurrent tasks so a
+    // slow server or handler never blocks the heartbeat/control loop, and
+    // cancellation aborts everything still in flight. Peer refresh requests
+    // wake each live group loop's discovery arm.
+    let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_COMMANDS));
+    let mut command_tasks: JoinSet<()> = JoinSet::new();
+    let mut commands = commands;
+    loop {
+        while command_tasks.try_join_next().is_some() {}
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            command = next_command(&mut commands) => match command {
+                ClientCommand::RefreshPeers => {
+                    for control in &command_controls {
+                        control.request_peer_refresh();
+                    }
+                }
+                ClientCommand::ConfigEdit {
+                    target_node_id,
+                    request_id,
+                    base_revision,
+                    payload,
+                } => match command_permits.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let controls = command_controls.clone();
+                        let events = events.clone();
+                        command_tasks.spawn(async move {
+                            let _permit = permit;
+                            let result = run_config_edit_command(
+                                &controls,
+                                target_node_id,
+                                request_id,
+                                base_revision,
+                                payload,
+                                command_timeout,
+                            )
+                            .await;
+                            emit(&events, ClientEvent::ConfigEditResult(result));
+                        });
+                    }
+                    Err(_) => emit(
+                        &events,
+                        ClientEvent::ConfigEditResult(command_config_edit_error(
+                            &request_id,
+                            ConfigEditErrorKind::RateLimited,
+                            "too many config-edit commands in flight",
+                        )),
+                    ),
+                },
+            },
+        }
+    }
+    command_tasks.abort_all();
+    while command_tasks.join_next().await.is_some() {}
+
     emit(&events, ClientEvent::Phase(ClientPhase::Stopping));
     info!("shutting down meshly-core-client");
 
@@ -964,6 +1188,90 @@ async fn run_inner(
 
     emit(&events, ClientEvent::Phase(ClientPhase::Stopped));
     Ok(())
+}
+
+/// Maximum config-edit commands allowed in flight at once; further commands
+/// get a typed `rate_limited` result instead of spawning unbounded tasks.
+const MAX_IN_FLIGHT_COMMANDS: usize = 8;
+
+/// Await the next command, or stay pending forever when no channel was passed
+/// or the embedder dropped its sender.
+async fn next_command(
+    commands: &mut Option<mpsc::UnboundedReceiver<ClientCommand>>,
+) -> ClientCommand {
+    match commands {
+        Some(rx) => match rx.recv().await {
+            Some(command) => command,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+fn command_config_edit_error(
+    request_id: &str,
+    kind: ConfigEditErrorKind,
+    message: &str,
+) -> ConfigEditResult {
+    ConfigEditResult {
+        request_id: request_id.to_string(),
+        ok: false,
+        new_revision: None,
+        error: Some(ConfigEditError::new(kind, message)),
+    }
+}
+
+/// Prefer a live control session that supports `config-edit`; fall back to
+/// any live session (so an old server answers `capability_unsupported`
+/// without waiting), then to the first group so the existing bounded
+/// connection wait can apply.
+async fn select_config_edit_control(
+    controls: &[Arc<GroupControl>],
+) -> Option<Arc<GroupControl>> {
+    let mut fallback = None;
+    for control in controls {
+        if control.wait_connection(Duration::ZERO).await.is_some() {
+            if control.supports(CAPABILITY_CONFIG_EDIT).await {
+                return Some(control.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(control.clone());
+            }
+        }
+    }
+    fallback.or_else(|| controls.first().cloned())
+}
+
+/// Handle one `ClientCommand::ConfigEdit` with an overall bound; local
+/// failures still produce a contract-shaped result carrying `request_id`.
+async fn run_config_edit_command(
+    controls: &[Arc<GroupControl>],
+    target_node_id: String,
+    request_id: String,
+    base_revision: u64,
+    payload: serde_json::Value,
+    timeout: Duration,
+) -> ConfigEditResult {
+    let bounded = async {
+        let Some(control) = select_config_edit_control(controls).await else {
+            return command_config_edit_error(
+                &request_id,
+                ConfigEditErrorKind::TargetOffline,
+                "no joined group control session",
+            );
+        };
+        control
+            .config_edit_result(&target_node_id, &request_id, base_revision, payload)
+            .await
+    };
+    match tokio::time::timeout(timeout, bounded).await {
+        Ok(result) => result,
+        Err(_) => command_config_edit_error(
+            &request_id,
+            ConfigEditErrorKind::TargetOffline,
+            "config-edit command timed out",
+        ),
+    }
 }
 
 /// Which accepted secrets a provider table entry should trust.

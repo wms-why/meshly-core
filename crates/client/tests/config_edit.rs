@@ -21,13 +21,17 @@ use meshly_core_client::control_client::{
     Registration, register_with_server, register_with_server_with_config_edit,
 };
 use meshly_core_client::{
-    CAPABILITY_CONFIG_EDIT, CancellationToken, ConfigEditEndpoint, ConfigEditError,
-    ConfigEditErrorKind, ConfigEditHandler, ConfigEditRequest, ConfigEditResponse, ConfigEditState,
-    config_edit, run_with_config_edit_and_address_lookup,
+    CAPABILITY_CONFIG_EDIT, CancellationToken, ClientCommand, ClientEvent, ClientPhase,
+    ConfigEditEndpoint, ConfigEditError, ConfigEditErrorKind, ConfigEditHandler, ConfigEditRequest,
+    ConfigEditResponse, ConfigEditState, config_edit, run_with_config_edit_and_address_lookup,
+    run_with_config_edit_commands_and_address_lookup,
+    run_with_config_edit_commands_and_address_lookup_with_timeout,
 };
 use meshly_core_common::alpn::alpn_control;
 use meshly_core_common::config::{ClientConfig, CommonConfig};
-use meshly_core_common::protocol::{ConfigEditResult, DiscoverOk, Frame, HelloOk};
+use meshly_core_common::protocol::{
+    CAPABILITY_DISCOVER, ConfigEditResult, DiscoverOk, Frame, HelloOk, PeerInfo,
+};
 
 fn registration() -> Registration {
     Registration {
@@ -60,6 +64,8 @@ struct ScriptedControlServer {
     hello_caps: Vec<String>,
     captured: Mutex<Vec<Frame>>,
     responses: Mutex<VecDeque<Frame>>,
+    discover_peers: Mutex<VecDeque<Vec<PeerInfo>>>,
+    stall_config_edit: bool,
 }
 
 impl ScriptedControlServer {
@@ -68,7 +74,23 @@ impl ScriptedControlServer {
             hello_caps,
             captured: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
+            discover_peers: Mutex::new(VecDeque::new()),
+            stall_config_edit: false,
         })
+    }
+
+    fn new_stalling_config_edit(hello_caps: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            hello_caps,
+            captured: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::new()),
+            discover_peers: Mutex::new(VecDeque::new()),
+            stall_config_edit: true,
+        })
+    }
+
+    fn push_discover_peers(&self, peers: Vec<PeerInfo>) {
+        self.discover_peers.lock().unwrap().push_back(peers);
     }
 
     fn captured(&self) -> Vec<Frame> {
@@ -88,13 +110,29 @@ impl ProtocolHandler for ScriptedControlServer {
                 Err(_) => continue,
             };
             self.captured.lock().unwrap().push(frame.clone());
+            if matches!(frame, Frame::ConfigEdit(_)) && self.stall_config_edit {
+                tokio::select! {
+                    _ = conn.closed() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                let _ = send.shutdown().await;
+                continue;
+            }
             let response = match frame {
                 Frame::Hello(_) => Some(Frame::HelloOk(HelloOk {
                     session_id: 1,
                     capabilities: self.hello_caps.clone(),
                     authenticated: Some(true),
                 })),
-                Frame::Discover(_) => Some(Frame::DiscoverOk(DiscoverOk { peers: Vec::new() })),
+                Frame::Discover(_) => {
+                    let peers = self
+                        .discover_peers
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_default();
+                    Some(Frame::DiscoverOk(DiscoverOk { peers }))
+                }
                 Frame::ConfigEdit(_) => self.responses.lock().unwrap().pop_front(),
                 _ => None,
             };
@@ -641,5 +679,465 @@ async fn engine_target_handles_requests_state_updates_and_failures() {
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
         .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}
+
+// ---------------------------------------------------------------------
+// Embedder command channel (`run_with_config_edit_commands`).
+// ---------------------------------------------------------------------
+
+async fn wait_client_event<F>(
+    rx: &mut mpsc::Receiver<ClientEvent>,
+    label: &str,
+    mut matches: F,
+) -> ClientEvent
+where
+    F: FnMut(&ClientEvent) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Some(event) if matches(&event) => return event,
+                Some(_) => {}
+                None => panic!("client event channel closed waiting for {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for client event {label}"))
+}
+
+async fn wait_registered(rx: &mut mpsc::Receiver<ClientEvent>) {
+    wait_client_event(rx, "Registered", |event| {
+        matches!(event, ClientEvent::Phase(ClientPhase::Registered))
+    })
+    .await;
+}
+
+async fn wait_config_edit_result(
+    rx: &mut mpsc::Receiver<ClientEvent>,
+    request_id: &str,
+) -> ConfigEditResult {
+    match wait_client_event(rx, request_id, |event| {
+        matches!(event, ClientEvent::ConfigEditResult(result) if result.request_id == request_id)
+    })
+    .await
+    {
+        ClientEvent::ConfigEditResult(result) => result,
+        _ => unreachable!("predicate matched ConfigEditResult"),
+    }
+}
+
+#[tokio::test]
+async fn engine_command_config_edit_success_errors_and_old_server() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_handler = ScriptedControlServer::new(
+        vec![CAPABILITY_CONFIG_EDIT.to_string()],
+        vec![
+            Frame::ConfigEditResult(ConfigEditResult {
+                request_id: "cmd-ok".into(),
+                ok: true,
+                new_revision: Some(8),
+                error: None,
+            }),
+            Frame::ConfigEditResult(ConfigEditResult {
+                request_id: "cmd-stale".into(),
+                ok: false,
+                new_revision: None,
+                error: Some(ConfigEditError::stale_revision(8)),
+            }),
+        ],
+    );
+    let (server, router) = spawn_scripted(server_handler.clone(), lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let cfg = base_config(&cfg_dir, &server);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
+        cfg,
+        None,
+        cmd_rx,
+        cancel.clone(),
+        events_tx,
+        lookup.clone(),
+    ));
+    wait_registered(&mut events_rx).await;
+
+    let target = "b".repeat(64);
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: target.clone(),
+            request_id: "cmd-ok".into(),
+            base_revision: 7,
+            payload: payload(),
+        })
+        .unwrap();
+    let ok = wait_config_edit_result(&mut events_rx, "cmd-ok").await;
+    assert!(ok.ok);
+    assert_eq!(ok.new_revision, Some(8));
+    assert!(ok.error.is_none());
+
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: target.clone(),
+            request_id: "cmd-stale".into(),
+            base_revision: 7,
+            payload: payload(),
+        })
+        .unwrap();
+    let stale = wait_config_edit_result(&mut events_rx, "cmd-stale").await;
+    assert!(!stale.ok);
+    assert_eq!(stale.new_revision, None);
+    let stale_error = stale.error.expect("stale error");
+    assert_eq!(stale_error.kind, ConfigEditErrorKind::StaleRevision);
+    assert_eq!(stale_error.current_revision, Some(8));
+
+    // Local validation failure preserves request_id and sends no frame.
+    let huge = json!({"schemaVersion": 1, "ops": [], "pad": "x".repeat(17_000)});
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: target.clone(),
+            request_id: "cmd-too-large".into(),
+            base_revision: 0,
+            payload: huge,
+        })
+        .unwrap();
+    let too_large = wait_config_edit_result(&mut events_rx, "cmd-too-large").await;
+    assert!(!too_large.ok);
+    assert_eq!(
+        too_large.error.expect("too large error").kind,
+        ConfigEditErrorKind::TooLarge
+    );
+
+    let edits: Vec<_> = server_handler
+        .captured()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::ConfigEdit(edit) => Some(edit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits.len(), 2, "only valid requests reach the server");
+    assert_eq!(edits[0].target_node_id, target);
+    assert_eq!(edits[0].request_id, "cmd-ok");
+    assert_eq!(edits[0].base_revision, 7);
+    assert_eq!(edits[0].payload, payload());
+    assert_eq!(edits[1].request_id, "cmd-stale");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), engine)
+        .await
+        .expect("engine stops")
+        .expect("engine task")
+        .expect("engine ok");
+    drop(cmd_tx);
+    router.shutdown().await.ok();
+
+    // Old server without the capability: typed error, no ConfigEdit frame.
+    let old_handler = ScriptedControlServer::new(Vec::new(), Vec::new());
+    let (old_server, old_router) = spawn_scripted(old_handler.clone(), lookup.clone()).await;
+    let old_cfg_dir = tempdir().unwrap();
+    let old_cfg = base_config(&old_cfg_dir, &old_server);
+    let (old_cmd_tx, old_cmd_rx) = mpsc::unbounded_channel();
+    let (old_events_tx, mut old_events_rx) = mpsc::channel(128);
+    let old_cancel = CancellationToken::new();
+    let old_engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
+        old_cfg,
+        None,
+        old_cmd_rx,
+        old_cancel.clone(),
+        old_events_tx,
+        lookup,
+    ));
+    wait_registered(&mut old_events_rx).await;
+    old_cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: "e".repeat(64),
+            request_id: "cmd-old".into(),
+            base_revision: 0,
+            payload: payload(),
+        })
+        .unwrap();
+    let old_result = wait_config_edit_result(&mut old_events_rx, "cmd-old").await;
+    assert!(!old_result.ok);
+    assert_eq!(
+        old_result.error.expect("old server error").kind,
+        ConfigEditErrorKind::CapabilityUnsupported
+    );
+    assert!(
+        old_handler
+            .captured()
+            .iter()
+            .all(|frame| !matches!(frame, Frame::ConfigEdit(_))),
+        "old server must not receive any config-edit frame"
+    );
+    old_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), old_engine)
+        .await
+        .expect("old engine stops")
+        .expect("engine task")
+        .expect("engine ok");
+    drop(old_cmd_tx);
+    old_router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn engine_command_config_edit_timeout_and_offline() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let stalling = ScriptedControlServer::new_stalling_config_edit(vec![
+        CAPABILITY_CONFIG_EDIT.to_string(),
+    ]);
+    let (server, router) = spawn_scripted(stalling.clone(), lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let cfg = base_config(&cfg_dir, &server);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(
+        run_with_config_edit_commands_and_address_lookup_with_timeout(
+            cfg,
+            None,
+            cmd_rx,
+            Duration::from_millis(150),
+            cancel.clone(),
+            events_tx,
+            lookup.clone(),
+        ),
+    );
+    wait_registered(&mut events_rx).await;
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: "c".repeat(64),
+            request_id: "cmd-timeout".into(),
+            base_revision: 0,
+            payload: payload(),
+        })
+        .unwrap();
+    let timed_out = wait_config_edit_result(&mut events_rx, "cmd-timeout").await;
+    assert!(!timed_out.ok);
+    assert_eq!(
+        timed_out.error.expect("timeout error").kind,
+        ConfigEditErrorKind::TargetOffline
+    );
+    assert!(
+        stalling
+            .captured()
+            .iter()
+            .any(|frame| matches!(frame, Frame::ConfigEdit(_))),
+        "the edit was sent before the bounded wait expired"
+    );
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), engine)
+        .await
+        .expect("engine stops")
+        .expect("engine task")
+        .expect("engine ok");
+    drop(cmd_tx);
+    router.shutdown().await.ok();
+
+    // Offline control plane: bounded local target_offline result.
+    let offline_lookup = Arc::new(MemoryLookup::new());
+    let (dead_server, dead_router) = spawn_scripted(
+        ScriptedControlServer::new(Vec::new(), Vec::new()),
+        offline_lookup.clone(),
+    )
+    .await;
+    let offline_cfg_dir = tempdir().unwrap();
+    let offline_cfg = base_config(&offline_cfg_dir, &dead_server);
+    drop(dead_server);
+    dead_router.shutdown().await.ok();
+
+    let (offline_cmd_tx, offline_cmd_rx) = mpsc::unbounded_channel();
+    let (offline_events_tx, mut offline_events_rx) = mpsc::channel(128);
+    let offline_cancel = CancellationToken::new();
+    let offline_engine = tokio::spawn(
+        run_with_config_edit_commands_and_address_lookup_with_timeout(
+            offline_cfg,
+            None,
+            offline_cmd_rx,
+            Duration::from_millis(200),
+            offline_cancel.clone(),
+            offline_events_tx,
+            offline_lookup,
+        ),
+    );
+    offline_cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: "d".repeat(64),
+            request_id: "cmd-offline".into(),
+            base_revision: 0,
+            payload: payload(),
+        })
+        .unwrap();
+    let offline = wait_config_edit_result(&mut offline_events_rx, "cmd-offline").await;
+    assert!(!offline.ok);
+    assert_eq!(
+        offline.error.expect("offline error").kind,
+        ConfigEditErrorKind::TargetOffline
+    );
+    offline_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), offline_engine)
+        .await
+        .expect("offline engine stops")
+        .expect("engine task")
+        .expect("engine ok");
+    drop(offline_cmd_tx);
+}
+
+#[tokio::test]
+async fn engine_command_refresh_peers_triggers_immediate_discover() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let handler = ScriptedControlServer::new(
+        vec![
+            CAPABILITY_DISCOVER.to_string(),
+            CAPABILITY_CONFIG_EDIT.to_string(),
+        ],
+        Vec::new(),
+    );
+    let initial_peer = PeerInfo {
+        node_id: "c".repeat(64),
+        label: "initial".into(),
+        services: Vec::new(),
+        config_editable: false,
+        config_revision: None,
+    };
+    let refreshed_peer = PeerInfo {
+        node_id: "d".repeat(64),
+        label: "editable-target".into(),
+        services: Vec::new(),
+        config_editable: true,
+        config_revision: Some(9),
+    };
+    handler.push_discover_peers(vec![initial_peer]);
+    handler.push_discover_peers(vec![refreshed_peer]);
+    let (server, router) = spawn_scripted(handler.clone(), lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let cfg = base_config(&cfg_dir, &server);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
+        cfg,
+        None,
+        cmd_rx,
+        cancel.clone(),
+        events_tx,
+        lookup,
+    ));
+    wait_registered(&mut events_rx).await;
+
+    let discover_count = |handler: &Arc<ScriptedControlServer>| {
+        handler
+            .captured()
+            .iter()
+            .filter(|frame| matches!(frame, Frame::Discover(_)))
+            .count()
+    };
+    assert_eq!(discover_count(&handler), 1);
+
+    cmd_tx.send(ClientCommand::RefreshPeers).unwrap();
+    let event = wait_client_event(&mut events_rx, "refreshed peers", |event| {
+        matches!(event, ClientEvent::Status(snapshot) if snapshot
+            .groups
+            .values()
+            .flat_map(|group| group.peers.iter())
+            .any(|peer| peer.node_id == "d".repeat(64)
+                && peer.config_editable
+                && peer.config_revision == Some(9)))
+    })
+    .await;
+    match event {
+        ClientEvent::Status(snapshot) => {
+            let peer = snapshot
+                .groups
+                .values()
+                .flat_map(|group| group.peers.iter())
+                .find(|peer| peer.node_id == "d".repeat(64))
+                .expect("refreshed peer");
+            assert_eq!(peer.label, "editable-target");
+            assert!(peer.config_editable);
+            assert_eq!(peer.config_revision, Some(9));
+        }
+        _ => unreachable!("predicate matched Status"),
+    }
+    assert_eq!(
+        discover_count(&handler),
+        2,
+        "RefreshPeers must send a new Discover immediately"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), engine)
+        .await
+        .expect("engine stops")
+        .expect("engine task")
+        .expect("engine ok");
+    drop(cmd_tx);
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn engine_command_cancel_aborts_pending_config_edit() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let stalling = ScriptedControlServer::new_stalling_config_edit(vec![
+        CAPABILITY_CONFIG_EDIT.to_string(),
+    ]);
+    let (server, router) = spawn_scripted(stalling.clone(), lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let cfg = base_config(&cfg_dir, &server);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(
+        run_with_config_edit_commands_and_address_lookup_with_timeout(
+            cfg,
+            None,
+            cmd_rx,
+            Duration::from_secs(30),
+            cancel.clone(),
+            events_tx,
+            lookup,
+        ),
+    );
+    wait_registered(&mut events_rx).await;
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: "f".repeat(64),
+            request_id: "cmd-cancel".into(),
+            base_revision: 0,
+            payload: payload(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if stalling
+                .captured()
+                .iter()
+                .any(|frame| matches!(frame, Frame::ConfigEdit(_)))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("config edit reached server before cancel");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), engine)
+        .await
+        .expect("engine stops promptly with a pending command")
+        .expect("engine task")
+        .expect("engine ok");
+    while let Ok(event) = events_rx.try_recv() {
+        if let ClientEvent::ConfigEditResult(result) = event {
+            assert_ne!(
+                result.request_id, "cmd-cancel",
+                "a cancelled pending command must not emit a result"
+            );
+        }
+    }
+    drop(cmd_tx);
     router.shutdown().await.ok();
 }

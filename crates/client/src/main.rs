@@ -841,6 +841,7 @@ async fn collect_snapshot(
         match tokio::time::timeout(remaining, events.recv()).await {
             Ok(Some(ClientEvent::Status(snap))) => snapshot = Some(snap),
             Ok(Some(ClientEvent::Phase(ClientPhase::EndpointBound { .. }))) => {}
+            Ok(Some(ClientEvent::ConfigEditResult(_))) => {}
             // The engine died, or the channel closed: print what we have.
             Ok(Some(ClientEvent::Phase(ClientPhase::Stopped))) | Ok(None) | Err(_) => break,
             Ok(Some(ClientEvent::Phase(_))) => {}

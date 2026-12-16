@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
 use meshly_core_common::auth::decode_unverified_claims;
+use meshly_core_common::config_edit::CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN;
 use meshly_core_common::protocol::{
     CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_CAPABILITY_DENIED,
     ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
@@ -300,17 +301,86 @@ pub async fn send_config_edit_state(conn: &Connection, state: ConfigEditState) -
     Ok(())
 }
 
-/// Send a `ConfigEdit` to a target through the server and await the
-/// `ConfigEditResult`. Callers MUST gate this on the server advertising
-/// `"config-edit"`; use [`config_edit_with_capabilities`] or
-/// [`ControlSession::config_edit`] for the gated path.
-pub async fn config_edit(
+/// Internal failure of one outbound `ConfigEdit` call, before it is folded
+/// into either an `anyhow::Error` (low-level callers) or a contract-shaped
+/// [`ConfigEditResult`] (embedder commands).
+enum ConfigEditCallError {
+    InvalidRequestId,
+    Offline(String),
+    TimedOut,
+    Transport(anyhow::Error),
+    Protocol(String),
+    ServerRejected { code: u16, reason: String },
+}
+
+impl ConfigEditCallError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::InvalidRequestId => {
+                anyhow::anyhow!("invalid config-edit request: invalid request_id")
+            }
+            Self::Offline(message) => anyhow::anyhow!(message),
+            Self::TimedOut => anyhow::anyhow!("config-edit timed out waiting for result"),
+            Self::Transport(error) => error,
+            Self::Protocol(message) => anyhow::anyhow!(message),
+            Self::ServerRejected { code, reason } => {
+                anyhow::anyhow!("config-edit rejected: code={code} reason={reason}")
+            }
+        }
+    }
+
+    fn into_result(self, request_id: &str) -> ConfigEditResult {
+        let (kind, message) = match self {
+            Self::InvalidRequestId => (
+                ConfigEditErrorKind::InvalidPayload,
+                "invalid config-edit request_id".to_string(),
+            ),
+            Self::Offline(message) => (ConfigEditErrorKind::TargetOffline, message),
+            Self::TimedOut => (
+                ConfigEditErrorKind::TargetOffline,
+                "config-edit timed out waiting for result".to_string(),
+            ),
+            Self::Transport(error) => (
+                ConfigEditErrorKind::TargetOffline,
+                format!("config-edit transport failed: {error}"),
+            ),
+            Self::Protocol(message) => (ConfigEditErrorKind::InternalError, message),
+            Self::ServerRejected { code, reason } => (
+                ConfigEditErrorKind::InternalError,
+                format!("config-edit rejected: code={code} reason={reason}"),
+            ),
+        };
+        let message = bounded_config_edit_message(message);
+        ConfigEditResult {
+            request_id: request_id.to_string(),
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(kind, message)),
+        }
+    }
+}
+
+/// Keep locally generated error messages within the contract's error length
+/// cap so a local-result validation never fails on transport error text.
+fn bounded_config_edit_message(mut message: String) -> String {
+    if message.len() <= CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN {
+        return message;
+    }
+    let mut end = CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
+    message
+}
+
+async fn config_edit_inner(
     conn: &Connection,
     target_node_id: &str,
     request_id: &str,
     base_revision: u64,
     payload: serde_json::Value,
-) -> Result<ConfigEditResult> {
+) -> std::result::Result<ConfigEditResult, ConfigEditCallError> {
     let request = ConfigEdit {
         target_node_id: target_node_id.to_string(),
         request_id: request_id.to_string(),
@@ -319,7 +389,7 @@ pub async fn config_edit(
     };
     if let Err(error) = request.validate() {
         if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
-            anyhow::bail!("invalid config-edit request: {error:?}");
+            return Err(ConfigEditCallError::InvalidRequestId);
         }
         return Ok(ConfigEditResult {
             request_id: request_id.to_string(),
@@ -329,20 +399,35 @@ pub async fn config_edit(
         });
     }
 
-    let (mut send, mut recv) = conn.open_bi().await?;
-    Frame::ConfigEdit(request).write_to(&mut send).await?;
-    let _ = send.shutdown().await;
-    let frame = tokio::time::timeout(CLIENT_CONFIG_EDIT_TIMEOUT, Frame::read_from(&mut recv))
+    let (mut send, mut recv) = conn
+        .open_bi()
         .await
-        .map_err(|_| anyhow::anyhow!("config-edit timed out waiting for result"))??;
+        .map_err(|error| ConfigEditCallError::Transport(error.into()))?;
+    Frame::ConfigEdit(request)
+        .write_to(&mut send)
+        .await
+        .map_err(|error| ConfigEditCallError::Transport(error.into()))?;
+    let _ = send.shutdown().await;
+    let frame = match tokio::time::timeout(CLIENT_CONFIG_EDIT_TIMEOUT, Frame::read_from(&mut recv))
+        .await
+    {
+        Err(_) => return Err(ConfigEditCallError::TimedOut),
+        Ok(Err(error)) => return Err(ConfigEditCallError::Transport(error.into())),
+        Ok(Ok(frame)) => frame,
+    };
     match frame {
         Frame::ConfigEditResult(result) => {
             if result.request_id != request_id {
-                anyhow::bail!("config-edit result request_id mismatch");
+                return Err(ConfigEditCallError::Protocol(
+                    "config-edit result request_id mismatch".to_string(),
+                ));
             }
-            result
-                .validate()
-                .map_err(|error| anyhow::anyhow!("invalid config-edit result: {}", error.kind))?;
+            result.validate().map_err(|error| {
+                ConfigEditCallError::Protocol(format!(
+                    "invalid config-edit result: {}",
+                    error.kind
+                ))
+            })?;
             Ok(result)
         }
         Frame::ControlError { code, reason } => {
@@ -357,13 +442,61 @@ pub async fn config_edit(
                     )),
                 });
             }
-            anyhow::bail!("config-edit rejected: code={code} reason={reason}")
+            Err(ConfigEditCallError::ServerRejected { code, reason })
         }
-        other => anyhow::bail!(
+        other => Err(ConfigEditCallError::Protocol(format!(
             "unexpected frame after config-edit: tag=0x{:02x}",
             other.tag()
-        ),
+        ))),
     }
+}
+
+async fn config_edit_with_capabilities_inner(
+    conn: &Connection,
+    capabilities: &[String],
+    target_node_id: &str,
+    request_id: &str,
+    base_revision: u64,
+    payload: serde_json::Value,
+) -> std::result::Result<ConfigEditResult, ConfigEditCallError> {
+    if !capabilities.iter().any(|c| c == CAPABILITY_CONFIG_EDIT) {
+        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
+            return Err(ConfigEditCallError::InvalidRequestId);
+        }
+        return Ok(ConfigEditResult {
+            request_id: request_id.to_string(),
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(
+                ConfigEditErrorKind::CapabilityUnsupported,
+                "server does not advertise config-edit",
+            )),
+        });
+    }
+    config_edit_inner(
+        conn,
+        target_node_id,
+        request_id,
+        base_revision,
+        payload,
+    )
+    .await
+}
+
+/// Send a `ConfigEdit` to a target through the server and await the
+/// `ConfigEditResult`. Callers MUST gate this on the server advertising
+/// `"config-edit"`; use [`config_edit_with_capabilities`] or
+/// [`ControlSession::config_edit`] for the gated path.
+pub async fn config_edit(
+    conn: &Connection,
+    target_node_id: &str,
+    request_id: &str,
+    base_revision: u64,
+    payload: serde_json::Value,
+) -> Result<ConfigEditResult> {
+    config_edit_inner(conn, target_node_id, request_id, base_revision, payload)
+        .await
+        .map_err(ConfigEditCallError::into_anyhow)
 }
 
 /// Gated initiator call: if the server did not advertise `"config-edit"` in
@@ -377,21 +510,16 @@ pub async fn config_edit_with_capabilities(
     base_revision: u64,
     payload: serde_json::Value,
 ) -> Result<ConfigEditResult> {
-    if !capabilities.iter().any(|c| c == CAPABILITY_CONFIG_EDIT) {
-        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
-            anyhow::bail!("invalid config-edit request: invalid request_id");
-        }
-        return Ok(ConfigEditResult {
-            request_id: request_id.to_string(),
-            ok: false,
-            new_revision: None,
-            error: Some(ConfigEditError::new(
-                ConfigEditErrorKind::CapabilityUnsupported,
-                "server does not advertise config-edit",
-            )),
-        });
-    }
-    config_edit(conn, target_node_id, request_id, base_revision, payload).await
+    config_edit_with_capabilities_inner(
+        conn,
+        capabilities,
+        target_node_id,
+        request_id,
+        base_revision,
+        payload,
+    )
+    .await
+    .map_err(ConfigEditCallError::into_anyhow)
 }
 
 /// Protocol handler for incoming control connections on the client side.
@@ -734,6 +862,10 @@ pub struct GroupControl {
     conn: tokio::sync::Mutex<Option<Connection>>,
     capabilities: tokio::sync::RwLock<Vec<String>>,
     ready: tokio::sync::Notify,
+    /// Wakes the live session's loop for an immediate peer discovery
+    /// refresh. A request made while offline stores one permit, so the next
+    /// live session consumes it promptly.
+    refresh_peers: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for GroupControl {
@@ -756,7 +888,15 @@ impl GroupControl {
             conn: tokio::sync::Mutex::new(None),
             capabilities: tokio::sync::RwLock::new(Vec::new()),
             ready: tokio::sync::Notify::new(),
+            refresh_peers: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Request one immediate peer discovery refresh on this group's live
+    /// control loop. Non-blocking; the loop performs the same bounded
+    /// `Discover` refresh it uses on its periodic tick.
+    pub fn request_peer_refresh(&self) {
+        self.refresh_peers.notify_one();
     }
 
     /// Install (or clear) the live control connection.
@@ -797,6 +937,34 @@ impl GroupControl {
             .any(|c| c == capability)
     }
 
+    async fn config_edit_with_live_session(
+        &self,
+        target_node_id: &str,
+        request_id: &str,
+        base_revision: u64,
+        payload: serde_json::Value,
+    ) -> std::result::Result<ConfigEditResult, ConfigEditCallError> {
+        let conn = self
+            .wait_connection(ControlWait::TIMEOUT)
+            .await
+            .ok_or_else(|| {
+                ConfigEditCallError::Offline(format!(
+                    "group {:?} has no live control session yet",
+                    self.name
+                ))
+            })?;
+        let capabilities = self.capabilities.read().await.clone();
+        config_edit_with_capabilities_inner(
+            &conn,
+            &capabilities,
+            target_node_id,
+            request_id,
+            base_revision,
+            payload,
+        )
+        .await
+    }
+
     /// Gated initiator API: send a `ConfigEdit` through this group's live
     /// session and await the `ConfigEditResult`.
     pub async fn config_edit(
@@ -806,22 +974,40 @@ impl GroupControl {
         base_revision: u64,
         payload: serde_json::Value,
     ) -> Result<ConfigEditResult> {
-        let conn = self
-            .wait_connection(ControlWait::TIMEOUT)
-            .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("group {:?} has no live control session yet", self.name)
-            })?;
-        let capabilities = self.capabilities.read().await.clone();
-        config_edit_with_capabilities(
-            &conn,
-            &capabilities,
+        self.config_edit_with_live_session(
             target_node_id,
             request_id,
             base_revision,
             payload,
         )
         .await
+        .map_err(ConfigEditCallError::into_anyhow)
+    }
+
+    /// Command-channel variant of [`Self::config_edit`] that always returns a
+    /// contract-shaped [`ConfigEditResult`]: local/transport failures become
+    /// typed errors carrying the original `request_id` instead of aborting
+    /// the caller. Capability gating is still applied before any frame is
+    /// sent.
+    pub async fn config_edit_result(
+        &self,
+        target_node_id: &str,
+        request_id: &str,
+        base_revision: u64,
+        payload: serde_json::Value,
+    ) -> ConfigEditResult {
+        match self
+            .config_edit_with_live_session(
+                target_node_id,
+                request_id,
+                base_revision,
+                payload,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => error.into_result(request_id),
+        }
     }
 
     /// Gated target state update through this group's live session.
@@ -1240,6 +1426,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                     &ctx.cancel,
                     ctx.config_edit.clone(),
                     supports_config_edit,
+                    ctx.control.clone(),
                 )
                 .await;
                 ctx.control.set_connection(None).await;
@@ -1381,6 +1568,7 @@ async fn keep_session(
     cancel: &crate::CancellationToken,
     config_edit: Option<Arc<ConfigEditEndpoint>>,
     supports_config_edit: bool,
+    control: Arc<GroupControl>,
 ) {
     // The first snapshot was taken by `control_loop` before it reported
     // `Registered`; only the periodic refreshes happen here.
@@ -1481,6 +1669,9 @@ async fn keep_session(
                 } else {
                     state_changes = None;
                 }
+            }
+            _ = control.refresh_peers.notified(), if discovery => {
+                refresh_peers(&conn, group_name, status).await;
             }
             _ = discovery_tick.tick(), if discovery => {
                 refresh_peers(&conn, group_name, status).await;
