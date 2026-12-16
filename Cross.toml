@@ -1,2 +1,5 @@
 [target.x86_64-pc-windows-gnu]
 image = "ghcr.io/cross-rs/x86_64-pc-windows-gnu:edge"
+
+[build.env]
+passthrough = ["MESHLY_DEFAULT_SERVER_URL", "MESHLY_DEFAULT_WEB_URL"]

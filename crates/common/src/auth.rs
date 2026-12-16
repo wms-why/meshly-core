@@ -318,8 +318,6 @@ mod tests {
     use super::*;
 
     const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-    const PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-    const TOKEN: &str = "REDACTED_TEST_TOKEN";
     const NODE_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     fn node() -> EndpointId {
@@ -339,28 +337,38 @@ mod tests {
         SigningKey::from_bytes(&key_bytes(hex_str))
     }
 
-    fn verifying_key(hex_str: &str) -> VerifyingKey {
-        VerifyingKey::from_bytes(&key_bytes(hex_str)).expect("valid Ed25519 public key")
+    fn key() -> VerifyingKey {
+        signing_key(SEED).verifying_key()
     }
 
-    fn key() -> VerifyingKey {
-        verifying_key(PUBLIC)
+    fn claims() -> EntitlementClaims {
+        EntitlementClaims {
+            iss: "https://issuer.example".into(),
+            sub: "user-1".into(),
+            jti: "11111111-1111-4111-8111-111111111111".into(),
+            node: NODE_HEX.into(),
+            scopes: vec!["meshly.core.relay".into(), "meshly.core.publish".into()],
+            plan: "pro".into(),
+            iat: 1_700_000_000,
+            exp: 1_700_000_500,
+        }
+    }
+
+    fn token() -> String {
+        sign_entitlement_token(&signing_key(SEED), &claims())
     }
 
     #[test]
-    fn pinned_p5_vector_verifies_with_relay_and_publish() {
-        // The vector's `iss` predates the current default domain, so it is
-        // passed explicitly: a pinned cross-repo token must keep verifying
-        // whatever `DEFAULT_ISSUER` becomes.
+    fn signed_token_verifies_with_relay_and_publish() {
         let verified = verify_entitlement_token(
             &key(),
-            TOKEN,
+            &token(),
             &node(),
-            Some("https://meshly.example"),
+            Some("https://issuer.example"),
             1_700_000_100,
             0,
         )
-        .expect("pinned token verifies");
+        .expect("signed test token verifies");
         assert_eq!(verified.claims.sub, "user-1");
         assert_eq!(verified.claims.plan, "pro");
         assert_eq!(verified.claims.node, NODE_HEX);
@@ -372,8 +380,8 @@ mod tests {
     #[test]
     fn round_trips_signing_and_unknown_scopes_are_ignored() {
         let signing = signing_key(SEED);
-        let claims = decode_unverified_claims(TOKEN).unwrap();
-        assert_eq!(sign_entitlement_token(&signing, &claims), TOKEN);
+        let claims = decode_unverified_claims(&token()).unwrap();
+        assert_eq!(sign_entitlement_token(&signing, &claims), token());
 
         let mut future = claims.clone();
         future.scopes.push("meshly.core.future".into());
@@ -386,10 +394,10 @@ mod tests {
     #[test]
     fn rejects_wrong_key_tampering_node_and_issuer() {
         let other = signing_key(&"11".repeat(32));
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
 
         assert_eq!(
-            verify_entitlement_token(&other.verifying_key(), TOKEN, &node(), None, claims.iat, 0),
+            verify_entitlement_token(&other.verifying_key(), &token(), &node(), None, claims.iat, 0),
             Err(EntitlementError::InvalidSignature)
         );
 
@@ -403,28 +411,28 @@ mod tests {
 
         let other_node = iroh::SecretKey::generate().public();
         assert_eq!(
-            verify_entitlement_token(&key(), TOKEN, &other_node, None, claims.iat, 0),
+            verify_entitlement_token(&key(), &token(), &other_node, None, claims.iat, 0),
             Err(EntitlementError::WrongNode)
         );
         assert_eq!(
-            verify_entitlement_token(&key(), TOKEN, &node(), Some("https://evil"), claims.iat, 0),
+            verify_entitlement_token(&key(), &token(), &node(), Some("https://evil"), claims.iat, 0),
             Err(EntitlementError::WrongIssuer)
         );
     }
 
     #[test]
     fn rejects_expired_and_not_yet_valid() {
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         assert_eq!(
-            verify_entitlement_token(&key(), TOKEN, &node(), None, claims.exp + 1, 0),
+            verify_entitlement_token(&key(), &token(), &node(), None, claims.exp + 1, 0),
             Err(EntitlementError::Expired)
         );
         // Inside the skew grace.
         assert!(
-            verify_entitlement_token(&key(), TOKEN, &node(), None, claims.exp + 300, 300).is_ok()
+            verify_entitlement_token(&key(), &token(), &node(), None, claims.exp + 300, 300).is_ok()
         );
         assert_eq!(
-            verify_entitlement_token(&key(), TOKEN, &node(), None, claims.iat - 1, 0),
+            verify_entitlement_token(&key(), &token(), &node(), None, claims.iat - 1, 0),
             Err(EntitlementError::NotYetValid)
         );
     }
@@ -441,7 +449,7 @@ mod tests {
         );
 
         let signing = signing_key(SEED);
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         let token = sign_entitlement_token(&signing, &claims);
         let (_, payload, sig) = {
             let mut p = token.split('.');
@@ -479,7 +487,7 @@ mod tests {
     #[test]
     fn invalid_claims_are_rejected_after_a_valid_signature() {
         let signing = signing_key(SEED);
-        let mut claims = decode_unverified_claims(TOKEN).unwrap();
+        let mut claims = decode_unverified_claims(&token()).unwrap();
         claims.jti = " ".into();
         let token = sign_entitlement_token(&signing, &claims);
         assert!(matches!(
@@ -522,7 +530,7 @@ mod tests {
     #[test]
     fn key_set_verifies_active_and_retiring_kids() {
         let (active, retiring, set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         for (signing, kid_name) in [(&active, "active-1"), (&retiring, "retiring-1")] {
             let token = sign_entitlement_token_with_kid(signing, &kid(kid_name), &claims);
             let verified = verify_entitlement_token_with_keys(
@@ -542,7 +550,7 @@ mod tests {
     #[test]
     fn unknown_kid_fails_closed_even_when_another_key_would_verify() {
         let (active, _retiring, set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         // Signed by the configured active key, but the header names an unknown
         // kid: verification must not try the active key anyway.
         let token = sign_entitlement_token_with_kid(&active, &kid("ghost"), &claims);
@@ -555,7 +563,7 @@ mod tests {
     #[test]
     fn missing_kid_requires_an_explicit_legacy_key() {
         let (active, _retiring, set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         let legacy_token = sign_entitlement_token(&active, &claims);
         assert_eq!(
             verify_entitlement_token_with_keys(&set, &legacy_token, &node(), None, claims.iat, 0),
@@ -585,7 +593,7 @@ mod tests {
     #[test]
     fn malformed_and_uppercase_kids_are_rejected() {
         let (active, _retiring, set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         let long = "a".repeat(crate::keyset::MAX_KEY_ID_LEN + 1);
         for bad in ["UPPER", "", "has space", "tab\there", long.as_str()] {
             let header = format!(
@@ -612,7 +620,7 @@ mod tests {
     #[test]
     fn tampered_header_kid_breaks_the_signature() {
         let (active, _retiring, set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         let token = sign_entitlement_token_with_kid(&active, &kid("active-1"), &claims);
         let mut parts = token.split('.');
         let _ = parts.next().unwrap();
@@ -629,7 +637,7 @@ mod tests {
     #[test]
     fn single_key_entry_point_keeps_legacy_acceptance_only() {
         let (active, _retiring, _set) = two_key_set();
-        let claims = decode_unverified_claims(TOKEN).unwrap();
+        let claims = decode_unverified_claims(&token()).unwrap();
         let legacy = sign_entitlement_token(&active, &claims);
         verify_entitlement_token(&active.verifying_key(), &legacy, &node(), None, claims.iat, 0)
             .expect("single-key callers keep legacy acceptance");

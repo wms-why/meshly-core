@@ -59,6 +59,9 @@ jobs:
     # manual dispatch silently publish nothing.
     if: ${{ !cancelled() && (needs.tag-check.result == 'success' || needs.tag-check.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
+    env:
+      MESHLY_DEFAULT_SERVER_URL: ${{ secrets.MESHLY_DEFAULT_SERVER_URL }}
+      MESHLY_DEFAULT_WEB_URL: ${{ secrets.MESHLY_DEFAULT_WEB_URL }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,6 +112,22 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: Require default-origin secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in MESHLY_DEFAULT_SERVER_URL MESHLY_DEFAULT_WEB_URL; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              echo "::error::$name secret is not configured; release builds must inject the production origins" >&2
+              exit 1
+            fi
+            case "$value" in
+              https://?*) ;;
+              *) echo "::error::$name must be an https:// origin" >&2; exit 1 ;;
+            esac
+          done
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

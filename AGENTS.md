@@ -6,17 +6,16 @@ public HTTP ingress. A git submodule of the meshly umbrella; history lives in
 `wms-why/meshly-core`. **This file holds only rules and traps** — architecture,
 protocol and feature reference live in `docs/` (index at the bottom).
 
-Two default origins, and `crates/common/src/defaults.rs` is the only place
-either is written: `DEFAULT_SERVER_URL` (the **control plane**,
-`https://meshly-server.invalid`) and `DEFAULT_WEB_URL` (the **web app**,
-`https://meshly.invalid`). They are deliberately different hosts — the mesh
-must keep working when the web app is down. Both are provisional, both are
-overridable with `MESHLY_DEFAULT_SERVER_URL` / `MESHLY_DEFAULT_WEB_URL` at run
-time and at build time, and no other crate, example or doc spells a production
-domain. The mirrors move in the same change: `meshly-web`'s
+Two default origins live in `crates/common/src/defaults.rs` only:
+`DEFAULT_SERVER_URL` (the **control plane**, `https://meshly-server.invalid`)
+and `DEFAULT_WEB_URL` (the **web app**, `https://meshly.invalid`). They are
+deliberately different hosts — the mesh must keep working when the web app is
+down. The constants are inert `.invalid` placeholders; production origins are
+never committed and are injected with `MESHLY_DEFAULT_SERVER_URL` /
+`MESHLY_DEFAULT_WEB_URL` at build time (release builds read them from
+repository secrets) or overridden at run time. No other crate, example or doc
+spells a production domain. The mirrors move in the same change: `meshly-web`'s
 `src/lib/site-config.ts` and `meshly-net`'s `defaults::FALLBACK_WEB_URL`.
-(`common::auth` keeps one pinned `https://meshly.example` test vector on purpose,
-so an accidental default change breaks a test instead of a deployment.)
 
 ## Commands
 
@@ -77,7 +76,7 @@ on any occurrence. Tests use library targets instead: `meshly_core_server`,
 (development-phase numbering) means nothing to a reader or a future agent. Write
 the domain term — "node groups", "local policy", "offline licence", "admin
 control plane", "managed auth". `check-arch.sh` fails on any occurrence in
-`crates/`, `AGENTS.md`, `docs/`, `deploy/`, `examples/` or `scripts/`.
+`crates/`, `AGENTS.md`, `docs/`, `examples/` or `scripts/`.
 
 **R3 — ALPN bytes have one source of truth.** `crates/common/src/alpn.rs` is the
 only place a `meshly-core/` ALPN is constructed. Everywhere else calls
@@ -92,12 +91,13 @@ A hardcoded literal is a CI error. Do not change the bytes themselves.
 and `meshly-core-client` with `pair-image`/`cli` — plus clippy on that set;
 embedders take `default-features = false`, new deps go behind their feature.
 
-**R6 — default origins have one source.** `meshly.invalid` and
-`meshly-server.invalid` may only be spelled in
+**R6 — default origins have one source.** The placeholder origins
+`meshly.invalid` and `meshly-server.invalid` may only be spelled in
 `crates/common/src/defaults.rs` (and integration tests under
-`crates/*/tests/`). Everywhere else — including `deploy/`, `examples/` and
-`scripts/` — uses `DEFAULT_SERVER_URL` / `DEFAULT_WEB_URL`, an env override, or
-a generic placeholder such as `mesh.example.com`.
+`crates/*/tests/`). Everywhere else — including `examples/` and `scripts/` —
+uses `DEFAULT_SERVER_URL` / `DEFAULT_WEB_URL`, an env override, or a generic
+placeholder such as `mesh.example.com`. Production origins are injected at
+build time and are never committed.
 
 **R7 — pure-Rust `ring` TLS crypto.** `Cargo.lock` must not contain
 `aws-lc-rs` or `aws-lc-sys`. Depend on `rustls` / `tokio-rustls` with
@@ -185,9 +185,8 @@ invite carries a plaintext password — the server never derives one from a
 | [`docs/architecture.md`](docs/architecture.md) | crate layout, embedding API, direct/relay/HTTP paths, service tables, node groups, iroh 1.0 notes; **"Control plane"** covers `[server]` resolution, TOFU, invites and the `import` / `server` verbs |
 | [`docs/control-protocol.md`](docs/control-protocol.md) | frame tags, ALPNs, data-plane auth (`AuthHello` HMAC, `AuthRelay`), and the admin HTTPS contract |
 | [`docs/policy-and-licensing.md`](docs/policy-and-licensing.md) | capability catalog, gating points, denial codes, offline licence, admin plane, entitlement auth |
-| [`docs/public-http.md`](docs/public-http.md) | public HTTP ingress, limits, proxy trust, the apex discovery document, Caddy + Cloudflare AOP topology (`deployment guide`) |
+| [`docs/public-http.md`](docs/public-http.md) | public HTTP ingress, limits, proxy trust, the apex discovery document, and origin authentication |
 | [`docs/self-update.md`](docs/self-update.md) | release artifacts, channels, minisign verification, CLI flags |
-| [`deployment guide`](deployment guide) | deployment topology and the templates `deployment script` installs |
 
 Skills (load on demand, umbrella `.agents/skills/`):
 

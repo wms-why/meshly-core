@@ -65,10 +65,10 @@ never become the trust anchor.
 
 The bootstrap chain has a single source too: `defaults::default_server_url()` /
 `default_web_url()`, overridable with `MESHLY_DEFAULT_SERVER_URL` /
-`MESHLY_DEFAULT_WEB_URL` at runtime and with `option_env!` at build time. No
-other crate spells the production domain out — a test vector in
-`common::auth` pins the literal `https://meshly.example` on purpose, so an
-accidental default change breaks that test rather than the deployed binaries.
+`MESHLY_DEFAULT_WEB_URL` at runtime and with `option_env!` at build time. The
+committed constants are inert `.invalid` placeholders; production origins are
+supplied at build time and never committed. No other crate spells a production
+domain out.
 
 `crates/client/src/profile.rs` is the only writer of `client.toml`.
 `import` and `server` mutate it through that type, which (a) starts from

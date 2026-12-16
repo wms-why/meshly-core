@@ -1,6 +1,6 @@
 //! TOML backwards-compatibility guards.
 //!
-//! Every config file this repo ships — `examples/` and `deploy/` — has to keep
+//! Every config file this repo ships — `examples/` — has to keep
 //! loading under the split between [`ClientConfig`] and [`ServerConfig`]. These
 //! tests read the real files rather than literal copies, so a new example is
 //! covered the moment it lands.
@@ -97,20 +97,6 @@ fn example_server_toml_parses_and_validates() {
         .expect("examples/server.toml must validate");
 }
 
-#[cfg(feature = "server-config")]
-#[test]
-fn deploy_server_toml_example_parses_and_validates() {
-    let text = read("deploy/server.toml.example");
-    let cfg: ServerConfig =
-        toml::from_str(&text).expect("deploy/server.toml.example must parse as ServerConfig");
-    assert!(!cfg.groups.is_empty());
-    assert!(cfg.heartbeat.interval_secs > 0);
-    assert!(cfg.relay.is_some());
-    assert!(cfg.http.is_some());
-    cfg.validate()
-        .expect("deploy/server.toml.example must validate");
-}
-
 /// The two roles are disjoint for real files, not just for hand-written
 /// snippets: a client example is not a `ServerConfig` and vice versa.
 #[cfg(feature = "server-config")]
@@ -123,7 +109,7 @@ fn shipped_examples_are_rejected_by_the_other_role() {
             "{name} must not deserialize into ServerConfig"
         );
     }
-    for rel in ["examples/server.toml", "deploy/server.toml.example"] {
+    for rel in ["examples/server.toml"] {
         assert!(
             toml::from_str::<ClientConfig>(&read(rel)).is_err(),
             "{rel} must not deserialize into ClientConfig"

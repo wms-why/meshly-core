@@ -1,7 +1,7 @@
 //! Regression checks for the architectural gate script (`scripts/check-arch.sh`).
 //!
-//! The gate must scan `deploy/`, `examples/` and `scripts/` for phase tags and
-//! hardcoded default origins, while staying quiet on legitimate 64-char hex
+//! The gate must scan `examples/` and `scripts/` for phase tags and hardcoded
+//! placeholder default origins, while staying quiet on legitimate 64-char hex
 //! NodeID test data. Each case runs the real script in an isolated fixture
 //! repository so the behaviour is verified rather than grepped.
 
@@ -21,7 +21,7 @@ fn repo_root() -> PathBuf {
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
-    for sub in ["crates", "docs", "deploy", "examples", "scripts"] {
+    for sub in ["crates", "docs", "examples", "scripts"] {
         fs::create_dir_all(root.join(sub)).unwrap();
     }
     fs::write(root.join("Cargo.lock"), "").unwrap();
@@ -36,7 +36,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     let node_id = "0123456789abcdef".repeat(4);
     assert_eq!(node_id.len(), 64);
     fs::write(
-        root.join("deploy/node-id.toml"),
+        root.join("docs/node-id.toml"),
         format!("node_id = \"{node_id}\"\n"),
     )
     .unwrap();
@@ -77,8 +77,8 @@ fn clean_fixture_with_64_hex_node_ids_passes() {
 }
 
 #[test]
-fn phase_tags_are_rejected_in_deploy_examples_and_scripts() {
-    for dir in ["deploy", "examples", "scripts"] {
+fn phase_tags_are_rejected_in_docs_examples_and_scripts() {
+    for dir in ["docs", "examples", "scripts"] {
         let (_dir, root) = fixture();
         let bad = root.join(dir).join("phase-tag.txt");
         // Build the tag dynamically so this test file itself stays clean
@@ -96,8 +96,8 @@ fn phase_tags_are_rejected_in_deploy_examples_and_scripts() {
 }
 
 #[test]
-fn hardcoded_default_origin_is_rejected_in_deploy_examples_and_scripts() {
-    for dir in ["deploy", "examples", "scripts"] {
+fn hardcoded_default_origin_is_rejected_in_examples_and_scripts() {
+    for dir in ["examples", "scripts"] {
         for origin in ["meshly.invalid", "meshly-server.invalid"] {
             let (_dir, root) = fixture();
             let bad = root.join(dir).join("default-origin.toml");

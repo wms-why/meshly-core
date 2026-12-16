@@ -5,9 +5,8 @@ provider's service without a meshly client, and how the origin is protected in
 production.
 
 `server/src/http.rs` is the ingress; the control plane (`control.rs`) and
-registry (`registry.rs`) own the bookkeeping. Deployment templates and the
-topology walkthrough live in [`../deployment guide`](../deployment guide) —
-this document explains the behaviour, not the install.
+registry (`registry.rs`) own the bookkeeping. This document explains the
+behaviour, not a deployment runbook.
 
 ## Enablement
 
@@ -173,29 +172,3 @@ is inlined, never a key).
 - The startup log and `--status.public_http` report
   `client_cert = "required" | "off"` and
   `client_ca = "builtin-cloudflare-aop" | "custom" | "n/a"` (never PEM content).
-
-## Deployment topology (Caddy + Cloudflare AOP)
-
-Production is **one mTLS hop and one plaintext loopback hop**, with no IP
-allow-list and no key this project manages:
-
-1. Cloudflare (:443 proxy) presents an Authenticated Origin Pulls certificate
-   to the public **Caddy**. Cloudflare signs it; we only install the public CA.
-2. Caddy calls `http://127.0.0.1:8443` **in the clear**.
-
-meshly still trusts `CF-Connecting-IP` because the TCP peer is loopback in
-`[http].trusted_proxy_cidrs = ["127.0.0.1/32", "::1/128"]`. That list names "my
-own front proxy"; it is **not** an internet allow-list, and the bind on
-`127.0.0.1` is what keeps meshly unreachable from the internet.
-
-`require_client_cert` / `client_ca_pem` still exist for a deployment where
-meshly terminates the public TLS itself — this one does not use them.
-
-`deployment script` is the only supported deployment path (cross-build →
-one `ssh … tar` upload → on-host CF CA + rendered `server.toml`, systemd, Caddy
-site, then a plaintext self-check). See [`../deployment guide`](../deployment guide)
-for the topology, the templates it installs, and the checks it cannot do for
-you.
-
-The production host `203.0.113.10` uses SSH port **22**; pass
-`--port 22` to `deploy-server.sh` (see the deploy README).

@@ -4,9 +4,7 @@ How meshly-core decides *whether* something may happen: the capability
 vocabulary, the three gating points, the wire denial codes, the offline
 licence, the admin control plane, and managed (entitlement-token) auth.
 
-The feature-gating spec this implements is `the policy design notes`
-in the meshly umbrella checkout. The admin HTTPS wire contract is
-[`control-protocol.md`](control-protocol.md).
+The admin HTTPS wire contract is [`control-protocol.md`](control-protocol.md).
 
 ## Capability catalog and gating points
 
@@ -93,30 +91,18 @@ A licence is a **detached minisign pair**:
 <config_dir>/meshly-core/license.json.minisig  # minisign -S -m license.json
 ```
 
-- **Two independent keys, with a trusted key set for licences.** Licences
-  verify against the compiled `LICENSE_PUBLIC_KEYS` set (whose default is
-  `LICENSE_PUBLIC_KEY`) or `MESHLY_LICENSE_PUBKEY`. The env value accepts either
-  one base64 minisign public key (legacy single-key behaviour) or a
-  comma-separated list of keys; a non-empty env value replaces the compiled
-  set and an empty value falls back to it. Every key must be a valid minisign
-  public key with a unique minisign key id — empty entries and duplicate key
+- **Verification uses a trusted public-key set.** Licence documents are
+  verified against the configured minisign public keys; every key must be a
+  valid minisign public key with a unique key id — empty entries and duplicate
   ids fail closed (`LicenseError::InvalidKeySet`). Verification selects the
-  trusted key whose 8-byte minisign key id matches the signature and rejects
-  an unknown key id (`LicenseError::UnknownKeyId`) without trying unrelated
-  keys as fallback. Releases use the compiled `update::MINISIGN_PUBLIC_KEYS`
-  set (whose default entry is `update::MINISIGN_PUBLIC_KEY`) or
-  `MESHLY_UPDATE_PUBKEY` (one key or a comma-separated list), selecting the
-  release key by the signature's minisign key id; neither key (set) may
-  authorise the other's documents, and both are independent of the desktop
-  updater key. The embedded licence key set is empty until an offline keypair
-  exists — that is expected, and no key still fails closed with
-  `LicenseError::NoPublicKey`.
-- **Rotation sequence.** First ship a release that trusts both the current and
-  the next key (append the incoming key's base64 body to `LICENSE_PUBLIC_KEYS`,
-  or configure both keys comma-separated in `MESHLY_LICENSE_PUBKEY`). Then
-  switch signing to the next key, wait past the longest licence validity so
-  every licence signed by the old key has expired, and only then remove the
-  old key in a later release.
+  trusted key whose 8-byte minisign key id matches the signature and rejects an
+  unknown key id (`LicenseError::UnknownKeyId`) without falling back to
+  unrelated keys. Licence keys and release keys are independent: neither key
+  set may authorise the other's documents, and both are independent of the
+  desktop updater key. The embedded licence key set may be empty until an
+  offline keypair exists; an absent key still fails closed with
+  `LicenseError::NoPublicKey`. Key material and deployment-specific rotation
+  procedures are not part of this repository.
 - **Fail closed.** Unlike `update.rs` (which warns and installs unsigned when no
   key is set), a licence with **no** public key fails with
   `LicenseError::NoPublicKey`. Never make a missing key mean "trust anything".
@@ -347,9 +333,8 @@ shared session database: the server holds only the Ed25519 public key.
   malformed ids fail closed without trying other keys. A missing `kid` is
   accepted only via the explicitly configured legacy single key. Errors are
   `EntitlementError` (`UnknownKeyId`, `InvalidKeyId`, `MissingKeyId`, …); the
-  pinned test key is the RFC 8032 seed also used by the admin control-plane
-  vector, public key
-  `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
+  test fixtures use the RFC 8032 test seed also used by the admin control-plane
+  vector.
 - **Protocol.** `Hello.auth_token: Option<String>` (manual redacted `Debug`) and
   `HelloOk.authenticated: Option<bool>` (`None` = old server).
 - **Gate 1 never rejects.** The session is always accepted; a missing,

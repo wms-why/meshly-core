@@ -10,10 +10,11 @@
 //!   entitlement tokens, cloud device/group lists. Entirely optional, and
 //!   never needed to join a mesh.
 //!
-//! Both are provisional domains, so nothing else may hardcode them: a rename
-//! has to be a one-line edit here plus the matching `meshly-web`
-//! `src/lib/site-config.ts` change. Tests may of course spell a URL out; what
-//! is forbidden is *business logic* doing it.
+//! The public constants are inert `.invalid` placeholders. Production origins
+//! are never committed: they are supplied through the environment at build
+//! time (release builds inject them from repository secrets) or at run time
+//! by the operator. Tests may spell placeholder URLs; what is forbidden is
+//! *business logic* duplicating a default.
 //!
 //! # Overrides
 //!
@@ -21,18 +22,18 @@
 //!
 //! 1. the process environment (`MESHLY_DEFAULT_SERVER_URL` /
 //!    `MESHLY_DEFAULT_WEB_URL`),
-//! 2. the same variable at **build** time (`option_env!`), for a distro or a
-//!    fork that wants a different baked default,
-//! 3. the constant below.
+//! 2. the same variable at **build** time (`option_env!`), for a distro, a
+//!    fork, or the official release pipeline,
+//! 3. the placeholder constant below.
 //!
 //! [`default_server_url`] / [`default_web_url`] return the resolved value;
-//! the constants stay the unmodified built-ins so a caller can tell "the
+//! the constants stay the unmodified placeholders so a caller can tell "the
 //! default was overridden" apart from "the default is what I expected".
 
-/// Default control-plane origin, used when a client config names no server.
+/// Placeholder control-plane origin, used when no build/runtime override is set.
 pub const DEFAULT_SERVER_URL: &str = "https://meshly-server.invalid";
 
-/// Default web (account console / sign-in) origin.
+/// Placeholder web (account console / sign-in) origin.
 pub const DEFAULT_WEB_URL: &str = "https://meshly.invalid";
 
 /// Environment variable overriding [`DEFAULT_SERVER_URL`] at runtime or build
@@ -91,12 +92,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_constants_are_the_provisional_domains() {
+    fn builtin_constants_are_inert_placeholders() {
         assert_eq!(DEFAULT_SERVER_URL, "https://meshly-server.invalid");
         assert_eq!(DEFAULT_WEB_URL, "https://meshly.invalid");
         // The two defaults are deliberately different hosts: the control plane
         // must keep working when the web app is down.
         assert_ne!(DEFAULT_SERVER_URL, DEFAULT_WEB_URL);
+        assert!(DEFAULT_SERVER_URL.ends_with(".invalid"));
+        assert!(DEFAULT_WEB_URL.ends_with(".invalid"));
     }
 
     #[test]

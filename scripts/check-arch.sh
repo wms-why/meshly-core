@@ -3,7 +3,7 @@
 # Architectural gates for meshly-core. See AGENTS.md ("Architectural rules").
 #
 #   R1  no `#[path = "..."]` source includes in crates/
-#   R2  no project phase tags in crates/, AGENTS.md, docs/, deploy/, examples/ or scripts/
+#   R2  no project phase tags in crates/, AGENTS.md, docs/, examples/ or scripts/
 #   R3  ALPN bytes constructed only in crates/common/src/alpn.rs
 #   R6  default origins written only in crates/common/src/defaults.rs (tests excepted)
 #   R7  no aws-lc-rs / aws-lc-sys in Cargo.lock (ring-only TLS crypto)
@@ -50,8 +50,8 @@ PAT_R1='#\[path[[:space:]]*='
 PAT_PHASE='(^|[^A-Za-z0-9_])P[1-9]([^A-Za-z0-9_]|$)'
 # R3: a hardcoded ALPN byte-string or string literal.
 PAT_ALPN='b"meshly-core/|"meshly-core/'
-# R6: one of the provisional default origins.
-PAT_DEFAULT_ORIGIN='meshly(-server)?\.mysoul\.fun'
+# R6: one of the placeholder default origins (production origins are build-time only).
+PAT_DEFAULT_ORIGIN='meshly(-server)?\.invalid'
 # R7: a forbidden C/CMake TLS crypto package in the dependency lock.
 PAT_AWSLC='name = "aws-lc-(rs|sys)"'
 
@@ -105,12 +105,12 @@ fi
 
 # --- R2: no project phase tags --------------------------------------------
 
-r2_hits="$(search "$PAT_PHASE" crates AGENTS.md docs deploy examples scripts)"
+r2_hits="$(search "$PAT_PHASE" crates AGENTS.md docs examples scripts)"
 r2_count="$(count_records "$r2_hits")"
 
 if [ "$r2_count" -gt 0 ]; then
     printf '%s\n' "$r2_hits" >&2
-    report_failure "FAIL: R2 found $r2_count project phase tag(s) in crates/, AGENTS.md, docs/, deploy/, examples/ or scripts/ — use domain terms instead"
+    report_failure "FAIL: R2 found $r2_count project phase tag(s) in crates/, AGENTS.md, docs/, examples/ or scripts/ — use domain terms instead"
 else
     printf 'ok: R2 no project phase tags\n'
 fi
@@ -137,10 +137,11 @@ fi
 
 # --- R6: default origins have one source ----------------------------------
 
-# The provisional defaults may only be spelled in `common::defaults` (and in
+# The placeholder defaults may only be spelled in `common::defaults` (and in
 # integration tests under `crates/*/tests/`). Everything else goes through
-# DEFAULT_SERVER_URL / DEFAULT_WEB_URL (or the env overrides).
-r6_all="$(search "$PAT_DEFAULT_ORIGIN" crates deploy examples scripts)"
+# DEFAULT_SERVER_URL / DEFAULT_WEB_URL (or the env overrides). Production
+# origins are never committed; release builds inject them from secrets.
+r6_all="$(search "$PAT_DEFAULT_ORIGIN" crates examples scripts)"
 r6_hits="$(printf '%s\n' "$r6_all" \
     | grep -v '^crates/common/src/defaults\.rs:' \
     | grep -vE '^crates/[^/]+/tests/' \

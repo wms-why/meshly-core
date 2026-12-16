@@ -330,8 +330,7 @@ cp ~/.local/bin/meshly-core-client.bak ~/.local/bin/meshly-core-client
 (On Windows a running `.exe` cannot be overwritten, so it is renamed to
 `<binary>.old` and deleted on the next update; there is no `.bak` there.)
 
-Servers usually live in `/usr/local/bin` (see
-`deploy/systemd/meshly-core-server.service`), so run the update with `sudo`:
+Servers usually live in `/usr/local/bin`, so run the update with `sudo`:
 the updater never escalates privileges itself and never prompts for a password,
 it just tells you the directory is not writable.
 
