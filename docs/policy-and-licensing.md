@@ -103,9 +103,12 @@ A licence is a **detached minisign pair**:
   ids fail closed (`LicenseError::InvalidKeySet`). Verification selects the
   trusted key whose 8-byte minisign key id matches the signature and rejects
   an unknown key id (`LicenseError::UnknownKeyId`) without trying unrelated
-  keys as fallback. Releases use `update::MINISIGN_PUBLIC_KEY` /
-  `MESHLY_UPDATE_PUBKEY`; neither key (set) may authorise the other's
-  documents. The embedded licence key set is empty until an offline keypair
+  keys as fallback. Releases use the compiled `update::MINISIGN_PUBLIC_KEYS`
+  set (whose default entry is `update::MINISIGN_PUBLIC_KEY`) or
+  `MESHLY_UPDATE_PUBKEY` (one key or a comma-separated list), selecting the
+  release key by the signature's minisign key id; neither key (set) may
+  authorise the other's documents, and both are independent of the desktop
+  updater key. The embedded licence key set is empty until an offline keypair
   exists — that is expected, and no key still fails closed with
   `LicenseError::NoPublicKey`.
 - **Rotation sequence.** First ship a release that trusts both the current and

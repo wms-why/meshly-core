@@ -107,8 +107,10 @@ pub use tunnel::{
 #[cfg(feature = "update")]
 pub use update::{
     Arch, Binary, Channel, DEFAULT_BASE_URL_LATEST, DEFAULT_BASE_URL_VERSION, InstallReport,
-    MINISIGN_PUBLIC_KEY, Os, UpdateOptions, UpdatePlan, asset_name, check, current_asset,
-    current_exe_path, download_and_install, expected_sha256, parse_checksums,
+    MINISIGN_PUBLIC_KEYS, MINISIGN_PUBLIC_KEY, Os, UpdateKeySet, UpdateOptions, UpdatePlan,
+    asset_name, check, configured_public_key, current_asset, current_exe_path,
+    download_and_install, expected_sha256, parse_checksums, resolve_update_pubkeys,
+    update_pubkeys_b64, verify_signature, verify_signature_with_key_set,
 };
 pub use uuid::{
     REDACTED_PUBLIC_UUID_CHARS, UuidError, is_public_uuid, new_public_uuid, redact_public_uuid,

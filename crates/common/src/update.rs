@@ -69,10 +69,15 @@
 //! sha256 alone gives you *nothing* against an attacker who can serve the
 //! manifest: they serve a matching `checksums.txt` next to a matching archive.
 //! Authenticity comes from the minisign signature over `checksums.txt`, checked
-//! against [`MINISIGN_PUBLIC_KEY`] (or `MESHLY_UPDATE_PUBKEY`).
+//! against the trusted release key set [`MINISIGN_PUBLIC_KEYS`] (or
+//! `MESHLY_UPDATE_PUBKEY`, one key or a comma-separated list). Minisign
+//! signatures carry their own 8-byte key id, so verification selects the
+//! trusted key with the matching id and never tries unrelated keys as a
+//! fallback. The release key set is independent of the offline licence key set
+//! and the desktop updater key; rotating one must never rotate another.
 //!
 //! * A public key is configured ⇒ a signature **must** be present and must
-//!   verify, or nothing is installed.
+//!   verify against a trusted key id, or nothing is installed.
 //! * No public key is configured (an unattended key rotation, a source build
 //!   with the const cleared, a self-hosted fork) ⇒ we proceed on checksum alone
 //!   but print a loud warning naming the downgrade. Silence here would train
@@ -84,7 +89,7 @@
 //! | ------------------- | ---------------------------------------------------- |
 //! | `MESHLY_BASE_URL`   | release base URL (local testing / mirrors)           |
 //! | `MESHLY_VERSION`    | pin a tag instead of tracking `latest`               |
-//! | `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key         |
+//! | `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key set (one key or comma-separated) |
 //!
 //! These names are *deliberately* the same as the installer's so one env set
 //! drives both paths. `MESHLY_BASE_URL` wins over `MESHLY_VERSION`, exactly as
@@ -99,11 +104,14 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use semver::Version;
 
 /// GitHub repository that publishes the releases.
@@ -123,8 +131,11 @@ pub const CHECKSUMS_FILE: &str = "checksums.txt";
 /// minisign signature over [`CHECKSUMS_FILE`].
 pub const CHECKSUMS_SIGNATURE_FILE: &str = "checksums.txt.minisig";
 
-/// Override for [`MINISIGN_PUBLIC_KEY`]. Tests and self-hosted builds use it;
-/// see the module docs for why an unset key is a security downgrade.
+/// Override for [`MINISIGN_PUBLIC_KEYS`]. Accepts either one base64 minisign
+/// public key (legacy behaviour) or a comma-separated list of keys. A non-empty
+/// value replaces the compiled key set entirely; an empty value falls back to
+/// [`MINISIGN_PUBLIC_KEYS`]. Tests and self-hosted builds use it; see the module
+/// docs for why an unset key is a security downgrade.
 pub const PUBKEY_ENV: &str = "MESHLY_UPDATE_PUBKEY";
 
 /// Release base URL override — same name and meaning as the web installer's.
@@ -150,16 +161,36 @@ pub const API_BASE_URL_ENV: &str = "MESHLY_API_BASE_URL";
 /// has not set up signing; **never** empty it in a release build to make an
 /// unsigned release installable.
 ///
-/// Rotation (the old key keeps verifying releases published before the change
-/// only if you keep it; there is no key list, so publish the new key first):
+/// Rotation: append the incoming key's base64 body to [`MINISIGN_PUBLIC_KEYS`]
+/// in a release **before** switching the signer, keep both keys trusted until
+/// old artifacts are past their validity window, then remove the old entry.
 ///
 /// ```text
 /// minisign -G -E -W -p minisign.pub -s minisign.key   # -E: ed25519, not SLH-DSA
-/// # commit the base64 body of minisign.pub here, and add the whole of
-/// # minisign.key as the MINISIGN_PRIVATE_KEY repository secret
-/// # (MINISIGN_PASSWORD too, if the key is encrypted).
+/// # commit the base64 body of minisign.pub here (or in MINISIGN_PUBLIC_KEYS
+/// # during a rotation window), and add the whole of minisign.key as the
+/// # MINISIGN_PRIVATE_KEY repository secret (MINISIGN_PASSWORD too, if the
+/// # key is encrypted).
 /// ```
+///
+/// This remains the legacy/default entry of [`MINISIGN_PUBLIC_KEYS`]. The key is
+/// independent of the offline licence keys and the desktop updater key.
 pub const MINISIGN_PUBLIC_KEY: &str = "RWQ54DqGMvjYqtCom35wUxz7iQ3Kcfiru38C7JFKuQ7kG3lNcpJFibWj";
+
+/// Compiled trusted release-signing public-key set (current key plus the
+/// incoming key during a rotation window).
+///
+/// The first entry is [`MINISIGN_PUBLIC_KEY`] (the legacy/default key). To
+/// rotate, append the incoming release key's base64 body here in a release
+/// **before** switching the signer; keep both until every artifact signed by
+/// the old key has passed its validity window, then remove the old entry in a
+/// later release. Empty entries are treated as unused slots. Key ids are
+/// derived from the minisign public keys themselves; duplicate key ids in a set
+/// are rejected.
+pub const MINISIGN_PUBLIC_KEYS: &[&str] = &[
+    MINISIGN_PUBLIC_KEY,
+    // Incoming/retiring release public key (base64 body) goes here.
+];
 
 /// How many redirect hops tag discovery will follow before giving up.
 const MAX_REDIRECT_HOPS: usize = 10;
@@ -396,14 +427,198 @@ pub fn parse_tag_version(tag: &str) -> Result<Version> {
     Version::parse(bare).map_err(|e| anyhow!("release tag {tag:?} is not a semver version: {e}"))
 }
 
-/// The minisign public key in force: `MESHLY_UPDATE_PUBKEY` if set and
-/// non-empty, else [`MINISIGN_PUBLIC_KEY`] if this build embeds one.
+fn hex_key_id(key_id: &[u8; 8]) -> String {
+    key_id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn minisign_key_id_from_public_b64(key_b64: &str) -> Result<[u8; 8]> {
+    let bin = STANDARD.decode(key_b64).map_err(|e| {
+        anyhow!("invalid minisign public key ({PUBKEY_ENV} / MINISIGN_PUBLIC_KEYS): {e}")
+    })?;
+    if bin.len() != 42 {
+        bail!(
+            "invalid minisign public key ({PUBKEY_ENV} / MINISIGN_PUBLIC_KEYS): \
+             invalid minisign public key length"
+        );
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&bin[2..10]);
+    Ok(key_id)
+}
+
+fn minisign_key_id_from_signature(sig_text: &str) -> Result<[u8; 8]> {
+    let line = sig_text
+        .lines()
+        .nth(1)
+        .ok_or_else(|| anyhow!("malformed {CHECKSUMS_SIGNATURE_FILE}: missing signature line"))?
+        .trim();
+    let bin = STANDARD
+        .decode(line)
+        .map_err(|e| anyhow!("malformed {CHECKSUMS_SIGNATURE_FILE}: {e}"))?;
+    if bin.len() != 74 {
+        bail!("malformed {CHECKSUMS_SIGNATURE_FILE}: invalid minisign signature encoding");
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&bin[2..10]);
+    Ok(key_id)
+}
+
+/// A trusted set of release-signing minisign public keys indexed by their
+/// 8-byte minisign key id.
+///
+/// `Debug` only prints key ids, never key material. Verification selects the
+/// one key whose id matches the signature's id; an unknown id fails closed.
+#[derive(Clone, Default)]
+pub struct UpdateKeySet {
+    keys: BTreeMap<[u8; 8], minisign_verify::PublicKey>,
+}
+
+impl fmt::Debug for UpdateKeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<_> = self.keys.keys().map(hex_key_id).collect();
+        f.debug_struct("UpdateKeySet")
+            .field("key_ids", &ids)
+            .finish()
+    }
+}
+
+impl UpdateKeySet {
+    /// An empty key set (verification fails closed).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of trusted keys in the set.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether the set has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Trusted minisign key ids, rendered as lowercase hex.
+    pub fn key_ids(&self) -> Vec<String> {
+        self.keys.keys().map(hex_key_id).collect()
+    }
+
+    fn insert_b64(&mut self, key_b64: &str) -> Result<()> {
+        let public_key = minisign_verify::PublicKey::from_base64(key_b64).map_err(|e| {
+            anyhow!("invalid minisign public key ({PUBKEY_ENV} / MINISIGN_PUBLIC_KEYS): {e}")
+        })?;
+        let key_id = minisign_key_id_from_public_b64(key_b64)?;
+        if self.keys.contains_key(&key_id) {
+            bail!("duplicate minisign key id {}", hex_key_id(&key_id));
+        }
+        self.keys.insert(key_id, public_key);
+        Ok(())
+    }
+
+    /// Parse a single base64 minisign public key as a one-element set.
+    pub fn from_single(key_b64: &str) -> Result<Self> {
+        let key = key_b64.trim();
+        if key.is_empty() {
+            bail!(
+                "no minisign public key configured (set {PUBKEY_ENV} or bake MINISIGN_PUBLIC_KEYS)"
+            );
+        }
+        let mut set = Self::new();
+        set.insert_b64(key)?;
+        Ok(set)
+    }
+
+    /// Parse a single key or a comma-separated list of keys. Empty entries,
+    /// malformed keys, and duplicate key ids all fail closed.
+    pub fn parse_list(raw: &str) -> Result<Self> {
+        if raw.trim().is_empty() {
+            bail!(
+                "no minisign public key configured (set {PUBKEY_ENV} or bake MINISIGN_PUBLIC_KEYS)"
+            );
+        }
+        let entries: Vec<String> = raw.split(',').map(|part| part.trim().to_string()).collect();
+        Self::parse_entries(&entries)
+    }
+
+    /// Parse an explicit list of base64 keys. Empty entries, malformed keys,
+    /// and duplicate key ids all fail closed.
+    pub fn parse_entries(entries: &[String]) -> Result<Self> {
+        if entries.is_empty() {
+            bail!(
+                "no minisign public key configured (set {PUBKEY_ENV} or bake MINISIGN_PUBLIC_KEYS)"
+            );
+        }
+        let mut set = Self::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            let key = entry.trim();
+            if key.is_empty() {
+                bail!(
+                    "invalid minisign public key set ({PUBKEY_ENV} / MINISIGN_PUBLIC_KEYS): \
+                     empty public key entry at index {idx}"
+                );
+            }
+            set.insert_b64(key)?;
+        }
+        Ok(set)
+    }
+
+    /// Select a key by the signature's minisign key id and verify the
+    /// signature shared with the manifest. There is no fallback to other keys.
+    pub fn verify_signature(&self, manifest: &[u8], sig_text: &str) -> Result<()> {
+        if self.is_empty() {
+            bail!(
+                "no minisign public key configured (set {PUBKEY_ENV} or bake MINISIGN_PUBLIC_KEYS)"
+            );
+        }
+        let signature = minisign_verify::Signature::decode(sig_text)
+            .map_err(|e| anyhow!("malformed {CHECKSUMS_SIGNATURE_FILE}: {e}"))?;
+        let key_id = minisign_key_id_from_signature(sig_text)?;
+        let public_key = self.keys.get(&key_id).ok_or_else(|| {
+            anyhow!(
+                "{CHECKSUMS_FILE} signature did not verify: unknown minisign key id {} \
+                 (not in the configured trusted key set)",
+                hex_key_id(&key_id)
+            )
+        })?;
+        public_key
+            .verify(manifest, &signature, false)
+            .map_err(|e| anyhow!("{CHECKSUMS_FILE} signature did not verify: {e}"))
+    }
+}
+
+/// Effective trusted release key entries from `MESHLY_UPDATE_PUBKEY` (if
+/// non-empty) or the compiled [`MINISIGN_PUBLIC_KEYS`] set. A non-empty env
+/// value replaces the compiled set entirely; malformed entries are preserved so
+/// resolution can reject them instead of silently skipping them.
+pub fn update_pubkeys_b64() -> Vec<String> {
+    if let Ok(env) = env::var(PUBKEY_ENV)
+        && !env.trim().is_empty()
+    {
+        return env.split(',').map(|part| part.trim().to_string()).collect();
+    }
+    MINISIGN_PUBLIC_KEYS
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
+/// The first effective minisign public key in force, if any (legacy singular
+/// view). Use [`update_pubkeys_b64`] / [`resolve_update_pubkeys`] for the full
+/// trusted set.
 pub fn configured_public_key() -> Option<String> {
-    let from_env = env::var(PUBKEY_ENV).ok().filter(|s| !s.trim().is_empty());
-    from_env.or_else(|| {
-        let embedded = MINISIGN_PUBLIC_KEY.trim();
-        (!embedded.is_empty()).then(|| embedded.to_string())
-    })
+    update_pubkeys_b64().into_iter().find(|key| !key.is_empty())
+}
+
+/// Effective trusted release key set. `Ok(None)` means no key is configured
+/// (checksum-only mode with a loud warning); malformed or duplicate entries
+/// fail closed before any signature is trusted.
+pub fn resolve_update_pubkeys() -> Result<Option<UpdateKeySet>> {
+    let entries = update_pubkeys_b64();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    UpdateKeySet::parse_entries(&entries).map(Some)
 }
 
 /// Warning to print when no public key is configured, i.e. when only the
@@ -498,8 +713,8 @@ pub struct UpdatePlan {
     manifest: String,
     /// Raw `checksums.txt.minisig` text, when a public key is configured.
     signature: Option<String>,
-    /// Public key in force, if any.
-    public_key: Option<String>,
+    /// Trusted release key set in force, if any.
+    public_keys: Option<UpdateKeySet>,
 }
 
 impl UpdatePlan {
@@ -515,7 +730,7 @@ impl UpdatePlan {
 
     /// True when a signature will be checked.
     pub fn signature_required(&self) -> bool {
-        self.public_key.is_some()
+        self.public_keys.is_some()
     }
 }
 
@@ -812,6 +1027,8 @@ pub async fn check(
     current_version: &str,
 ) -> Result<UpdatePlan> {
     let asset = current_asset(binary)?;
+    let public_keys =
+        resolve_update_pubkeys().context("resolve the trusted release minisign public keys")?;
     let (base_url, pinned) = resolve_base_url(opts, current_version).await?;
 
     let tag = match pinned {
@@ -834,8 +1051,7 @@ pub async fn check(
     expected_sha256(&manifest, &asset)
         .with_context(|| format!("{base_url}/{CHECKSUMS_FILE} does not describe this platform"))?;
 
-    let public_key = configured_public_key();
-    let signature = match &public_key {
+    let signature = match &public_keys {
         Some(_) => Some(
             fetch_text(
                 &client,
@@ -870,19 +1086,26 @@ pub async fn check(
         dry_run: opts.dry_run,
         manifest,
         signature,
-        public_key,
+        public_keys,
     })
 }
 
+/// Verify a minisign signature over `manifest` against a trusted key set.
+pub fn verify_signature_with_key_set(
+    manifest: &[u8],
+    signature: &str,
+    keys: &UpdateKeySet,
+) -> Result<()> {
+    keys.verify_signature(manifest, signature)
+}
+
 /// Verify a minisign signature over `manifest` with a base64 public key.
+///
+/// Single-key compatibility wrapper: wraps `public_key_b64` in a one-element
+/// [`UpdateKeySet`] and delegates to [`verify_signature_with_key_set`].
 pub fn verify_signature(manifest: &[u8], signature: &str, public_key_b64: &str) -> Result<()> {
-    let key = minisign_verify::PublicKey::from_base64(public_key_b64.trim()).map_err(|e| {
-        anyhow!("invalid minisign public key ({PUBKEY_ENV} / MINISIGN_PUBLIC_KEY): {e}")
-    })?;
-    let sig = minisign_verify::Signature::decode(signature)
-        .map_err(|e| anyhow!("malformed {CHECKSUMS_SIGNATURE_FILE}: {e}"))?;
-    key.verify(manifest, &sig, false)
-        .map_err(|e| anyhow!("{CHECKSUMS_FILE} signature did not verify: {e}"))
+    let keys = UpdateKeySet::from_single(public_key_b64)?;
+    verify_signature_with_key_set(manifest, signature, &keys)
 }
 
 /// Reject archive members that would escape the extraction directory.
@@ -1189,9 +1412,9 @@ pub async fn download_and_install(
         );
     }
 
-    let signature_verified = match (&plan.public_key, &plan.signature) {
-        (Some(key), Some(sig)) => {
-            verify_signature(plan.manifest.as_bytes(), sig, key)?;
+    let signature_verified = match (&plan.public_keys, &plan.signature) {
+        (Some(keys), Some(sig)) => {
+            verify_signature_with_key_set(plan.manifest.as_bytes(), sig, keys)?;
             true
         }
         // `check` refuses to build a plan with a key but no signature; treat it
@@ -1304,6 +1527,245 @@ mod tests {
         }
         minisign_verify::PublicKey::from_base64(key)
             .expect("MINISIGN_PUBLIC_KEY must be the base64 body of a minisign public key");
+    }
+
+    #[test]
+    fn embedded_public_key_set_parses_and_has_unique_key_ids() {
+        let entries: Vec<String> = MINISIGN_PUBLIC_KEYS
+            .iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let set = UpdateKeySet::parse_entries(&entries)
+            .expect("MINISIGN_PUBLIC_KEYS must be valid minisign public keys with unique ids");
+        assert_eq!(set.len(), entries.len());
+    }
+
+    fn sign_with(key: &minisign::KeyPair, bytes: &[u8]) -> String {
+        minisign::sign(None, &key.sk, bytes, None, None)
+            .expect("sign")
+            .to_string()
+    }
+
+    #[test]
+    fn key_set_selects_by_minisign_key_id_and_rejects_unknown() {
+        let current = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let untrusted = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let manifest = b"abc123  meshly-core-client-linux-x86_64.tar.gz\n";
+
+        let entries = vec![current.pk.to_base64(), retiring.pk.to_base64()];
+        let keys = UpdateKeySet::parse_entries(&entries).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.key_ids().len(), 2);
+
+        let current_sig = sign_with(&current, manifest);
+        let retiring_sig = sign_with(&retiring, manifest);
+        verify_signature_with_key_set(manifest, &current_sig, &keys).unwrap();
+        verify_signature_with_key_set(manifest, &retiring_sig, &keys).unwrap();
+
+        // Trusting only the current key rejects the retiring signature with an
+        // explicit unknown-key-id error instead of trying unrelated keys.
+        let only_current = UpdateKeySet::from_single(&current.pk.to_base64()).unwrap();
+        let err = verify_signature_with_key_set(manifest, &retiring_sig, &only_current)
+            .expect_err("a key id not in the trusted set must fail closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown minisign key id"), "{msg}");
+
+        // A signature from an untrusted key is rejected even with two trusted keys.
+        let untrusted_sig = sign_with(&untrusted, manifest);
+        let err = verify_signature_with_key_set(manifest, &untrusted_sig, &keys)
+            .expect_err("an untrusted signing key must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown minisign key id"), "{msg}");
+
+        // Matching key id but tampered manifest is still a verification failure.
+        let mut tampered = manifest.to_vec();
+        tampered[0] ^= 0x01;
+        let err = verify_signature_with_key_set(&tampered, &retiring_sig, &keys)
+            .expect_err("a tampered manifest must not verify");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("did not verify"), "{msg}");
+    }
+
+    #[test]
+    fn key_set_rejects_empty_duplicate_and_malformed_entries() {
+        let key = minisign::KeyPair::generate_unencrypted_keypair()
+            .unwrap()
+            .pk
+            .to_base64();
+        for blank in ["", "  \n "] {
+            let err =
+                UpdateKeySet::parse_list(blank).expect_err("an empty key list must fail closed");
+            assert!(
+                format!("{err:#}").contains("no minisign public key configured"),
+                "{err:#}"
+            );
+        }
+        let err = UpdateKeySet::parse_list("not-a-key").expect_err("malformed key must fail");
+        assert!(
+            format!("{err:#}").contains("invalid minisign public key"),
+            "{err:#}"
+        );
+        let err = UpdateKeySet::parse_entries(&[]).expect_err("no entries must fail closed");
+        assert!(
+            format!("{err:#}").contains("no minisign public key configured"),
+            "{err:#}"
+        );
+
+        for raw in [
+            format!("{key},"),
+            format!(",{key}"),
+            format!("{key},,{key}"),
+            format!("{key},{key}"),
+        ] {
+            let err = UpdateKeySet::parse_list(&raw)
+                .expect_err("empty or duplicate entry must fail closed");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("empty public key entry") || msg.contains("duplicate minisign key id"),
+                "unexpected rejection for {raw:?}: {msg}"
+            );
+        }
+
+        // Same minisign key id with different key bytes is also a duplicate.
+        let mut same_id = STANDARD.decode(&key).unwrap();
+        *same_id.last_mut().unwrap() ^= 0x01;
+        let same_id_b64 = STANDARD.encode(&same_id);
+        let err = UpdateKeySet::parse_list(&format!("{key},{same_id_b64}"))
+            .expect_err("duplicate key id must fail closed");
+        assert!(
+            format!("{err:#}").contains("duplicate minisign key id"),
+            "{err:#}"
+        );
+    }
+
+    struct PubkeyEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl PubkeyEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(PUBKEY_ENV);
+            // SAFETY: every test that touches this env var holds ENV_LOCK.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(PUBKEY_ENV, value),
+                    None => std::env::remove_var(PUBKEY_ENV),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for PubkeyEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same ENV_LOCK contract as `set`.
+            unsafe {
+                match self.previous.take() {
+                    Some(previous) => std::env::set_var(PUBKEY_ENV, previous),
+                    None => std::env::remove_var(PUBKEY_ENV),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn env_key_list_verifies_retiring_key_and_falls_back_when_empty() {
+        let _guard = env_guard();
+        let current = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let manifest = b"abc123  meshly-core-client-linux-x86_64.tar.gz\n";
+        let retiring_sig = sign_with(&retiring, manifest);
+        let compiled: Vec<String> = MINISIGN_PUBLIC_KEYS
+            .iter()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+            .collect();
+        assert!(
+            !compiled.is_empty(),
+            "the release build must embed a trusted key"
+        );
+
+        // Unset env uses the compiled key set.
+        {
+            let _env = PubkeyEnvGuard::set(None);
+            assert_eq!(update_pubkeys_b64(), compiled);
+            let keys = resolve_update_pubkeys()
+                .unwrap()
+                .expect("compiled release key set must be configured");
+            assert_eq!(keys.len(), compiled.len());
+            assert_eq!(
+                configured_public_key().as_deref(),
+                Some(compiled[0].as_str())
+            );
+        }
+
+        // Legacy single-key env still verifies exactly as before.
+        {
+            let single = current.pk.to_base64();
+            let _env = PubkeyEnvGuard::set(Some(&single));
+            let keys = resolve_update_pubkeys().unwrap().unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(configured_public_key().as_deref(), Some(single.as_str()));
+            verify_signature_with_key_set(manifest, &sign_with(&current, manifest), &keys).unwrap();
+        }
+
+        // Comma-separated env list trusts both keys and selects the retiring
+        // key by the signature's minisign key id.
+        {
+            let list = format!("{},{}", current.pk.to_base64(), retiring.pk.to_base64());
+            let _env = PubkeyEnvGuard::set(Some(&list));
+            let keys = resolve_update_pubkeys().unwrap().unwrap();
+            assert_eq!(keys.len(), 2);
+            verify_signature_with_key_set(manifest, &retiring_sig, &keys).unwrap();
+        }
+
+        // Empty env falls back to the compiled set (not to an empty key set).
+        {
+            let _env = PubkeyEnvGuard::set(Some("   "));
+            assert_eq!(update_pubkeys_b64(), compiled);
+            let keys = resolve_update_pubkeys().unwrap().unwrap();
+            assert_eq!(keys.len(), compiled.len());
+        }
+
+        // Malformed/duplicate/empty-entry env lists fail closed at resolution.
+        for bad in [
+            format!("{},", current.pk.to_base64()),
+            format!("{},{}", current.pk.to_base64(), current.pk.to_base64()),
+            "not-a-key".to_string(),
+        ] {
+            let _env = PubkeyEnvGuard::set(Some(&bad));
+            let err =
+                resolve_update_pubkeys().expect_err("a malformed env key list must fail closed");
+            assert!(
+                !format!("{err:#}").is_empty(),
+                "error must describe the bad key set"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_key_set_or_blank_key_fails_closed() {
+        let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let manifest = b"manifest";
+        let sig = sign_with(&key, manifest);
+        let err = UpdateKeySet::new()
+            .verify_signature(manifest, &sig)
+            .expect_err("an empty key set must fail closed");
+        assert!(
+            format!("{err:#}").contains("no minisign public key configured"),
+            "{err:#}"
+        );
+        let err =
+            verify_signature(manifest, &sig, "   ").expect_err("a blank key must fail closed");
+        assert!(
+            format!("{err:#}").contains("no minisign public key configured"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -1494,7 +1956,7 @@ mod tests {
             dry_run: false,
             manifest: String::new(),
             signature: None,
-            public_key: None,
+            public_keys: None,
         };
         let member = plan.binary_member().unwrap();
         if cfg!(windows) {

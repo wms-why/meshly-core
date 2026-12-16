@@ -246,9 +246,11 @@ Before installing, both ask what they resolved and then verify:
 
 1. `checksums.txt` from the release and the sha256 of the archive (integrity);
 2. the minisign signature over `checksums.txt` (authenticity) against the
-   public key embedded in the binary — the key ships in `crates/common/src/
-   update.rs` as `MINISIGN_PUBLIC_KEY`, so an unsigned or tampered release is
-   refused rather than "installed with a warning";
+   trusted release public-key set embedded in the binary — the keys ship in
+   `crates/common/src/update.rs` as `MINISIGN_PUBLIC_KEYS` (with
+   `MINISIGN_PUBLIC_KEY` as the legacy/default entry), and verification selects
+   the trusted key by the signature's minisign key id, so an unsigned, tampered
+   or unknown-key release is refused rather than "installed with a warning";
 3. the archive member named `meshly-core-client` (or `-server`) and nothing
    else — `..` and absolute paths in an archive are refused outright.
 
@@ -290,7 +292,7 @@ Environment overrides are the same as the installer's, deliberately:
 | ---------------------- | --------------------------------------------- |
 | `MESHLY_BASE_URL`      | release base URL (mirror / local testing)     |
 | `MESHLY_VERSION`       | pin a tag instead of tracking `latest`        |
-| `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key     |
+| `MESHLY_UPDATE_PUBKEY` | override the embedded minisign public key set (one key or comma-separated) |
 
 `MESHLY_BASE_URL` wins over `MESHLY_VERSION`, exactly as in `install.sh`.
 
@@ -350,10 +352,17 @@ nothing about who produced the manifest: an attacker who can serve the release
 can serve a matching manifest next to a matching archive.
 
 Authenticity comes from the minisign signature over `checksums.txt`. If a
-public key is configured (embedded in the binary, or `MESHLY_UPDATE_PUBKEY`), a
-signature **must** be present and must verify, or the update is refused. If no
-key is configured — an unsigned fork, a build with the constant cleared — the
-updater proceeds on the checksum alone and prints a loud warning that
+public key is configured (the compiled `MINISIGN_PUBLIC_KEYS` set, or
+`MESHLY_UPDATE_PUBKEY` with one key or a comma-separated list), a signature
+**must** be present and must verify against a trusted key id, or the update is
+refused. Malformed keys, empty list entries and duplicate minisign key ids fail
+closed. To rotate, first ship a release trusting both the current and next
+public key, then switch signing, wait past the old artifact validity window,
+and only then remove the old key. The release key set is independent of the
+licence keys and the desktop updater key.
+
+If no key is configured — an unsigned fork, a build with the constants cleared —
+the updater proceeds on the checksum alone and prints a loud warning that
 integrity-only verification is in effect and the release is not authenticated.
 Read that warning: it is the difference between "this file arrived intact" and
 "this file came from meshly-core".

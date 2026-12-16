@@ -64,21 +64,38 @@ binaries" rule.
 
 - **minisign signs `checksums.txt`, not the archives.** One signature
   authenticates every hash. `MINISIGN_PUBLIC_KEY` in `update.rs` holds the
-  project key (id `AAD8F832863AE039`, ed25519), so releases are authenticated,
+  project release key (id `AAD8F832863AE039`, ed25519), and
+  `MINISIGN_PUBLIC_KEYS` is the compiled trusted-key set whose first entry is
+  `MINISIGN_PUBLIC_KEY` (the legacy/default key). So releases are authenticated,
   not merely integrity-checked; the private half lives only in the
   `MINISIGN_PRIVATE_KEY` repository secret.
-- `MESHLY_UPDATE_PUBKEY` overrides the baked-in key — the tests depend on that,
-  because they cannot hold the production secret key and generate a throwaway
-  one instead.
-- A key present ⇒ a signature is **mandatory**; with no key configured the
-  updater installs on the sha256 alone and prints a loud warning. Never make
-  that warning quiet, and never empty the constant to make an unsigned release
-  installable.
-- Key rotation has no key *list*: publish the new key in a release, wait for
-  clients to reach it, then rotate the secret.
-- The licence keys (`LICENSE_PUBLIC_KEY` / `LICENSE_PUBLIC_KEYS`, overridden by
-  the single key or comma-separated key list in `MESHLY_LICENSE_PUBKEY`) are a
-  **different** key set and cannot authorise a release; see
+- `MESHLY_UPDATE_PUBKEY` overrides the compiled key set — the tests depend on
+  that, because they cannot hold the production secret key and generate a
+  throwaway one instead. The value accepts either one base64 minisign public key
+  (legacy single-key behaviour) or a comma-separated list of keys. A non-empty
+  value replaces the compiled set; an empty value falls back to it. Every key is
+  validated: empty entries, malformed keys and duplicate minisign key ids fail
+  closed before any signature is trusted.
+- **Key selection is by the signature's minisign key id.** Verification picks
+  the one trusted key whose 8-byte minisign key id matches the signature and
+  rejects an unknown id with an explicit error; it never tries unrelated keys as
+  a fallback. The signed artifact format is unchanged (`checksums.txt` plus a
+  detached `checksums.txt.minisig`).
+- A key present ⇒ a signature is **mandatory**; with no key configured (for
+  example a fork that cleared both `MINISIGN_PUBLIC_KEY` and
+  `MINISIGN_PUBLIC_KEYS`) the updater installs on the sha256 alone and prints a
+  loud warning. Never make that warning quiet, and never empty the constants to
+  make an unsigned release installable.
+- **Rotation sequence.** First ship a release whose compiled set trusts both the
+  current and the next release public key (append the incoming key's base64 body
+  to `MINISIGN_PUBLIC_KEYS`, or configure both comma-separated in
+  `MESHLY_UPDATE_PUBKEY`). Then switch signing to the next key. Wait past the
+  artifact validity window for the old key, and only then remove the old key in
+  a later release.
+- The release key set is independent of the offline licence keys
+  (`LICENSE_PUBLIC_KEY` / `LICENSE_PUBLIC_KEYS`, overridden by the single key or
+  comma-separated key list in `MESHLY_LICENSE_PUBKEY`) and of the desktop
+  updater key: none may authorise another's documents; see
   [`policy-and-licensing.md`](policy-and-licensing.md).
 
 ## Process behaviour

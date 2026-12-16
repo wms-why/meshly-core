@@ -63,7 +63,11 @@ fn test_public_key() -> String {
 /// Sign a manifest exactly as `release.yml` signs it: prehashed, with a trusted
 /// comment, and no password on the key.
 fn sign_manifest(manifest: &str) -> String {
-    minisign::sign(None, &TEST_KEY.sk, manifest.as_bytes(), None, None)
+    sign_manifest_with(&TEST_KEY, manifest)
+}
+
+fn sign_manifest_with(key: &minisign::KeyPair, manifest: &str) -> String {
+    minisign::sign(None, &key.sk, manifest.as_bytes(), None, None)
         .expect("sign the test manifest")
         .to_string()
 }
@@ -502,6 +506,123 @@ async fn invalid_signature_refuses_to_install() {
     assert!(msg.contains("signature did not verify"), "{msg}");
     assert_eq!(std::fs::read(&target).unwrap(), b"OLD-BINARY-BYTES");
     assert!(!dir.path().join("meshly-core-client.bak").exists());
+}
+
+#[tokio::test]
+async fn retiring_key_in_env_key_list_verifies_and_installs() {
+    let _env = env_guard();
+    let retiring = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let release = Release::new("v9.9.9", b"NEW-FROM-RETIRING-KEY");
+    let mut routes = release.routes();
+    routes.insert(
+        format!("{}/checksums.txt.minisig", release.path()),
+        Reply::text(sign_manifest_with(&retiring, &release.checksums)),
+    );
+    let addr = serve(|_| routes).await;
+
+    // Trust both the current test key and the retiring key.
+    // SAFETY: serialised by ENV_LOCK.
+    unsafe {
+        std::env::set_var(
+            PUBKEY_ENV,
+            format!("{},{}", test_public_key(), retiring.pk.to_base64()),
+        );
+    }
+
+    let plan = check_pinned(addr, &release.tag, UpdateOptions::new())
+        .await
+        .expect("check resolves the release plan");
+    assert!(plan.signature_required());
+
+    let (dir, target) = install_dir();
+    let mut progress = |_: u64, _: u64| {};
+    let report = update::download_and_install(&plan, &target, &mut progress)
+        .await
+        .expect("a signature from the retiring trusted key must verify");
+    assert!(report.signature_verified);
+    assert_eq!(std::fs::read(&target).unwrap(), b"NEW-FROM-RETIRING-KEY");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn untrusted_signature_key_id_refuses_to_install() {
+    let _env = env_guard();
+    let untrusted = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let release = Release::new("v9.9.9", b"NEW");
+    let mut routes = release.routes();
+    routes.insert(
+        format!("{}/checksums.txt.minisig", release.path()),
+        Reply::text(sign_manifest_with(&untrusted, &release.checksums)),
+    );
+    let addr = serve(|_| routes).await;
+
+    // env_guard only trusts TEST_KEY, so the untrusted signature's key id is
+    // unknown even though the manifest itself is well formed.
+    let plan = check_pinned(addr, &release.tag, UpdateOptions::new())
+        .await
+        .expect("check fetches the signature but does not judge it");
+    let (dir, target) = install_dir();
+    let mut progress = |_: u64, _: u64| {};
+    let err = update::download_and_install(&plan, &target, &mut progress)
+        .await
+        .expect_err("an untrusted signing key must refuse the install");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("unknown minisign key id"), "{msg}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"OLD-BINARY-BYTES");
+    assert!(!dir.path().join("meshly-core-client.bak").exists());
+    assert!(!dir.path().join("meshly-core-client.new").exists());
+}
+
+#[tokio::test]
+async fn malformed_env_key_lists_are_rejected() {
+    let _env = env_guard();
+    let release = Release::new("v9.9.9", b"NEW");
+    let routes = release.routes();
+    let addr = serve(|_| routes).await;
+    let key = test_public_key();
+
+    for (bad, expected) in [
+        (format!("{key},"), "empty public key entry"),
+        (format!(",{key}"), "empty public key entry"),
+        (format!("{key},{key}"), "duplicate minisign key id"),
+        ("not-a-key".to_string(), "invalid minisign public key"),
+    ] {
+        // SAFETY: serialised by ENV_LOCK.
+        unsafe { std::env::set_var(PUBKEY_ENV, &bad) };
+        let err = check_pinned(addr, &release.tag, UpdateOptions::new())
+            .await
+            .expect_err("a malformed env key list must fail closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected), "{bad:?}: {msg}");
+    }
+}
+
+#[test]
+fn empty_env_falls_back_to_the_compiled_key_set() {
+    let _env = env_guard();
+    let compiled: Vec<String> = update::MINISIGN_PUBLIC_KEYS
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+    assert!(
+        !compiled.is_empty(),
+        "the release build must embed a trusted key"
+    );
+    // SAFETY: serialised by ENV_LOCK.
+    unsafe { std::env::set_var(PUBKEY_ENV, "   ") };
+    assert_eq!(update::update_pubkeys_b64(), compiled);
+    assert_eq!(
+        update::configured_public_key().as_deref(),
+        Some(update::MINISIGN_PUBLIC_KEY.trim())
+    );
+    assert_eq!(
+        update::resolve_update_pubkeys()
+            .unwrap()
+            .expect("compiled key set must be configured")
+            .len(),
+        compiled.len()
+    );
 }
 
 #[tokio::test]

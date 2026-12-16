@@ -80,10 +80,10 @@ pub const CLOCK_SKEW_SECS: i64 = 300;
 /// Embedded minisign public key for licences.
 ///
 /// **Empty until an offline licence keypair is generated.** This is
-/// deliberately *not* [`crate::update::MINISIGN_PUBLIC_KEY`]: the release key
-/// signs binaries, the licence key signs entitlements, and neither may
-/// authorise the other's documents. Paste the base64 body of `license.pub`
-/// here when the key exists.
+/// deliberately *not* [`crate::update::MINISIGN_PUBLIC_KEYS`] /
+/// [`crate::update::MINISIGN_PUBLIC_KEY`]: the release key signs binaries, the
+/// licence key signs entitlements, and neither may authorise the other's
+/// documents. Paste the base64 body of `license.pub` here when the key exists.
 pub const LICENSE_PUBLIC_KEY: &str = "";
 
 /// Compiled trusted licence public-key set (current key plus the incoming key
