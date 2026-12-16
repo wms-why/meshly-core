@@ -1,0 +1,403 @@
+{
+  "schemaVersion": 1,
+  "contract": "config-edit",
+  "capability": "config-edit",
+  "payloadSchemaVersion": 1,
+  "transport": {
+    "alpn": "meshly-core/control",
+    "framing": "tag(u8) + len(u16-le) + utf8-json-payload",
+    "maxFramePayloadBytes": 32768,
+    "maxPayloadBytes": 16384,
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "nodeId": {
+      "type": "string",
+      "format": "canonical-lowercase-hex",
+      "exactLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "capabilities": {
+    "server": {
+      "advertisedIn": "HelloOk.capabilities",
+      "value": "config-edit",
+      "absentMeans": "server does not relay config edits; clients MUST NOT send any config-edit frame"
+    },
+    "client": {
+      "advertisedIn": "Hello.capabilities",
+      "value": "config-edit",
+      "meaning": "this client can act as a config-edit target (it installs a target handler)",
+      "absentMeans": "not a config-edit target; server rejects with capability_unsupported"
+    }
+  },
+  "discovery": {
+    "peerFields": {
+      "config_editable": {
+        "type": "boolean",
+        "default": false,
+        "omittedWhen": false,
+        "meaning": "target session advertised config-edit, is authenticated in an account group u1:, the server advertises config-edit, and the target reported editable=true"
+      },
+      "config_revision": {
+        "type": "uint64",
+        "optional": true,
+        "default": null,
+        "presentOnlyWhen": "config_editable == true"
+      }
+    },
+    "backwardCompatibility": {
+      "oldClient": "ignores unknown PeerInfo fields; treats absent config_editable as false and absent config_revision as null",
+      "oldServer": "omits both fields; a new client MUST treat absent config_editable as false and absent config_revision as null"
+    }
+  },
+  "frames": {
+    "ConfigEdit": {
+      "tag": 32,
+      "tagHex": "0x20",
+      "constant": "CONTROL_CONFIG_EDIT",
+      "direction": "initiator -> server",
+      "transport": "initiator-opened control bi-stream; result comes back on the same bi-stream",
+      "requiredFields": ["target_node_id", "request_id", "base_revision", "payload"],
+      "optionalFields": [],
+      "fields": {
+        "target_node_id": {"type": "string", "ref": "transport.nodeId"},
+        "request_id": {"type": "string", "ref": "transport.requestId"},
+        "base_revision": {"type": "uint64"},
+        "payload": {"type": "object", "ref": "payload"}
+      }
+    },
+    "ConfigEditRequest": {
+      "tag": 33,
+      "tagHex": "0x21",
+      "constant": "CONTROL_CONFIG_EDIT_REQUEST",
+      "direction": "server -> target",
+      "transport": "server-opened control bi-stream; target writes ConfigEditResponse on the same bi-stream",
+      "requiredFields": ["from_node_id", "request_id", "base_revision", "payload"],
+      "optionalFields": [],
+      "fields": {
+        "from_node_id": {"type": "string", "ref": "transport.nodeId", "note": "constructed by the server from the initiator connection identity; never accepted from the initiator payload"},
+        "request_id": {"type": "string", "ref": "transport.requestId"},
+        "base_revision": {"type": "uint64"},
+        "payload": {"type": "object", "ref": "payload"}
+      }
+    },
+    "ConfigEditResponse": {
+      "tag": 34,
+      "tagHex": "0x22",
+      "constant": "CONTROL_CONFIG_EDIT_RESPONSE",
+      "direction": "target -> server",
+      "transport": "written on the server-opened bi-stream that carried ConfigEditRequest",
+      "requiredFields": ["request_id", "ok"],
+      "optionalFields": ["new_revision", "error"],
+      "fields": {
+        "request_id": {"type": "string", "ref": "transport.requestId"},
+        "ok": {"type": "boolean"},
+        "new_revision": {"type": "uint64", "requiredWhen": "ok == true", "forbiddenWhen": "ok == false"},
+        "error": {"type": "object", "ref": "error", "requiredWhen": "ok == false", "forbiddenWhen": "ok == true"}
+      }
+    },
+    "ConfigEditResult": {
+      "tag": 35,
+      "tagHex": "0x23",
+      "constant": "CONTROL_CONFIG_EDIT_RESULT",
+      "direction": "server -> initiator",
+      "transport": "written on the initiator-opened bi-stream that carried ConfigEdit",
+      "requiredFields": ["request_id", "ok"],
+      "optionalFields": ["new_revision", "error"],
+      "fields": {
+        "request_id": {"type": "string", "ref": "transport.requestId"},
+        "ok": {"type": "boolean"},
+        "new_revision": {"type": "uint64", "requiredWhen": "ok == true", "forbiddenWhen": "ok == false"},
+        "error": {"type": "object", "ref": "error", "requiredWhen": "ok == false", "forbiddenWhen": "ok == true"}
+      }
+    },
+    "ConfigEditState": {
+      "tag": 36,
+      "tagHex": "0x24",
+      "constant": "CONTROL_CONFIG_EDIT_STATE",
+      "direction": "target -> server",
+      "transport": "target-opened control bi-stream; no response frame (server shuts down the stream)",
+      "requiredFields": ["editable", "revision"],
+      "optionalFields": [],
+      "fields": {
+        "editable": {"type": "boolean"},
+        "revision": {"type": "uint64"}
+      }
+    }
+  },
+  "error": {
+    "requiredFields": ["kind"],
+    "optionalFields": ["message", "current_revision"],
+    "fields": {
+      "kind": {"type": "string", "ref": "errors"},
+      "message": {"type": "string", "maxLength": 256, "forbiddenContent": ["shared_secret", "uuid", "tokens", "private keys", "full payload"]},
+      "current_revision": {"type": "uint64", "requiredWhen": "kind == stale_revision", "forbiddenOtherwise": true}
+    }
+  },
+  "payload": {
+    "type": "object",
+    "denyUnknownFields": true,
+    "requiredFields": ["schemaVersion", "ops"],
+    "optionalFields": [],
+    "fields": {
+      "schemaVersion": {"type": "uint32", "const": 1},
+      "ops": {"type": "array", "minItems": 1, "maxItems": 64, "itemsRef": "ops.kinds"}
+    }
+  },
+  "tables": {
+    "expose": {
+      "storeKey": "expose-services",
+      "engineTable": "expose",
+      "rowKey": "name",
+      "editableFields": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "maxLength": 32,
+          "validator": "common::alpn::validate_service_name ([a-z0-9-], no leading/trailing/double dash, not reserved)",
+          "reservedNamesRef": "tests/contracts/service-names.json"
+        },
+        "local_addr": {
+          "type": "string",
+          "required": true,
+          "minLength": 7,
+          "maxLength": 64,
+          "validator": "SocketAddr ip:port with 1 <= port <= 65535"
+        },
+        "enabled": {"type": "boolean", "required": true}
+      },
+      "preservedOnUpdate": ["shared_secret", "uuid", "groups"],
+      "generatedOnAdd": {
+        "shared_secret": "32 lowercase hex characters from the target local CSPRNG",
+        "uuid": null,
+        "groups": []
+      },
+      "forbiddenFields": ["shared_secret", "uuid", "groups", "public_uuid", "store_key"]
+    },
+    "static": {
+      "storeKey": "static-folders",
+      "engineTable": "static",
+      "rowKey": "name",
+      "editableFields": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "maxLength": 32,
+          "validator": "common::alpn::validate_service_name ([a-z0-9-], no leading/trailing/double dash, not reserved)",
+          "reservedNamesRef": "tests/contracts/service-names.json"
+        },
+        "root_dir": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "maxLength": 4096,
+          "validator": "absolute normalized UTF-8 path with no NUL or control characters; target resolves it and requires an existing directory; MUST NOT equal, be inside, or be an ancestor of the target desktop config directory or the target meshly-core identity/state directory (including via symlink resolution)"
+        },
+        "allow_directory_listing": {"type": "boolean", "required": true}
+      },
+      "preservedOnUpdate": ["shared_secret", "uuid", "groups"],
+      "generatedOnAdd": {
+        "shared_secret": "32 lowercase hex characters from the target local CSPRNG",
+        "uuid": null,
+        "groups": []
+      },
+      "forbiddenFields": ["shared_secret", "uuid", "groups", "public_uuid", "enabled", "store_key"]
+    },
+    "ssh": {
+      "storeKey": "ssh-servers",
+      "engineTable": "ssh",
+      "rowKey": "name",
+      "editableFields": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "minLength": 1,
+          "maxLength": 32,
+          "validator": "common::alpn::validate_service_name ([a-z0-9-], no leading/trailing/double dash, not reserved)",
+          "reservedNamesRef": "tests/contracts/service-names.json"
+        },
+        "local_addr": {
+          "type": "string",
+          "required": true,
+          "minLength": 7,
+          "maxLength": 64,
+          "validator": "SocketAddr ip:port with 1 <= port <= 65535"
+        },
+        "user": {
+          "type": "string",
+          "required": false,
+          "maxLength": 64,
+          "validator": "non-empty when present; no whitespace or control characters"
+        },
+        "keepalive_secs": {
+          "type": "uint64",
+          "required": false,
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "enabled": {"type": "boolean", "required": true}
+      },
+      "preservedOnUpdate": ["shared_secret", "groups"],
+      "generatedOnAdd": {
+        "shared_secret": "32 lowercase hex characters from the target local CSPRNG",
+        "groups": []
+      },
+      "forbiddenFields": ["shared_secret", "uuid", "groups", "public_uuid", "store_key"]
+    }
+  },
+  "forbiddenPayloadPaths": [
+    "shared_secret",
+    "uuid",
+    "public_uuid",
+    "groups",
+    "group_token",
+    "scope_key",
+    "auth_token",
+    "identity",
+    "private_key",
+    "consume",
+    "ssh_forward",
+    "server",
+    "updater",
+    "telemetry"
+  ],
+  "ops": {
+    "kinds": {
+      "upsert": {
+        "requiredFields": ["op", "table", "row"],
+        "optionalFields": [],
+        "fields": {
+          "op": {"const": "upsert"},
+          "table": {"type": "string", "enum": ["expose", "static", "ssh"]},
+          "row": {"type": "object", "denyUnknownFields": true, "fieldsRef": "tables.<table>.editableFields"}
+        }
+      },
+      "delete": {
+        "requiredFields": ["op", "table", "name"],
+        "optionalFields": [],
+        "fields": {
+          "op": {"const": "delete"},
+          "table": {"type": "string", "enum": ["expose", "static", "ssh"]},
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "validator": "common::alpn::validate_service_name"
+          }
+        }
+      }
+    },
+    "semantics": {
+      "order": "applied sequentially as listed to one working copy of the three exposure tables",
+      "upsertExisting": "match by (table, name); update editable fields only; preserve existing shared_secret, uuid and legacy groups",
+      "upsertNew": "add a new row in that table with a locally generated shared_secret, uuid=null and no groups; a name already used in another table is invalid_config",
+      "delete": "remove the row matching (table, name); deleting a missing row is invalid_config",
+      "rename": "not supported; delete + upsert creates a new row and a new secret",
+      "atomicity": "any failure rejects the whole request; no partial row, revision, audit, keychain or engine change is kept"
+    },
+    "limits": {
+      "maxOpsPerRequest": 64,
+      "maxRowsPerTable": 256
+    }
+  },
+  "errors": {
+    "not_authorized": {
+      "retryable": false,
+      "producedBy": ["server"],
+      "meaning": "initiator or target is not an authenticated verified-entitlement account-group (u1:) session, or the two sessions are not in the same account group"
+    },
+    "target_offline": {
+      "retryable": true,
+      "producedBy": ["server"],
+      "meaning": "target has no live control session in the initiator account group or the forwarded request failed or timed out before a response"
+    },
+    "capability_unsupported": {
+      "retryable": false,
+      "producedBy": ["server", "target"],
+      "meaning": "server does not advertise config-edit (client MUST NOT send), target did not advertise it in Hello, or target has no handler"
+    },
+    "disabled": {
+      "retryable": false,
+      "producedBy": ["server", "target"],
+      "meaning": "target local opt-in switch allow_same_account_edits is false"
+    },
+    "stale_revision": {
+      "retryable": true,
+      "retryRequiresRefresh": true,
+      "producedBy": ["target"],
+      "meaning": "base_revision does not equal the target current exposure revision; current_revision is returned and nothing is applied"
+    },
+    "invalid_payload": {
+      "retryable": false,
+      "producedBy": ["server", "target"],
+      "meaning": "outer request fields are malformed, payload is not a JSON object, unknown fields are present, op/row schema is invalid, or forbidden fields appear"
+    },
+    "invalid_config": {
+      "retryable": false,
+      "producedBy": ["target"],
+      "meaning": "the resulting whole exposure configuration fails local validation (service name, address, keepalive, static path, duplicate/cross-table name, uuid/secret preservation, or delete of a missing row)"
+    },
+    "too_large": {
+      "retryable": false,
+      "producedBy": ["server", "target"],
+      "meaning": "payload exceeds maxPayloadBytes, ops exceed maxOpsPerRequest, or a resulting table exceeds maxRowsPerTable"
+    },
+    "persist_failed": {
+      "retryable": true,
+      "producedBy": ["target"],
+      "meaning": "atomic store/keychain commit or engine activation failed; nothing was persisted or applied"
+    },
+    "rate_limited": {
+      "retryable": true,
+      "producedBy": ["server"],
+      "meaning": "the initiator session exceeded the config-edit request rate limit"
+    },
+    "internal_error": {
+      "retryable": true,
+      "producedBy": ["target"],
+      "meaning": "unexpected local failure while processing the request; no partial state was kept"
+    }
+  },
+  "revision": {
+    "type": "uint64",
+    "initial": 0,
+    "sourceOfTruth": "target persistent exposure-config revision",
+    "increment": "+1 on every committed change to expose/static/ssh rows, local or remote; overflow rejects the change",
+    "conflict": "base_revision != current revision => stale_revision with current_revision; no last-write-wins, no merge",
+    "success": "new_revision == base_revision + 1"
+  },
+  "consent": {
+    "storeSettingsKey": "config-edit",
+    "field": "allow_same_account_edits",
+    "default": false,
+    "whenOff": [
+      "target MUST NOT advertise config_editable=true",
+      "server MUST reject with disabled without forwarding",
+      "target MUST reject with disabled if a request arrives"
+    ]
+  },
+  "audit": {
+    "on": "applied edit only",
+    "storeKey": "config-edit-audit",
+    "maxEntries": 256,
+    "entryFields": ["at_ms", "actor_node_id", "request_id", "added", "updated", "deleted", "tables", "new_revision"],
+    "forbiddenContent": ["shared_secret", "uuid", "tokens", "private keys", "full payload", "root_dir contents"]
+  },
+  "limits": {
+    "maxPayloadBytes": 16384,
+    "maxOpsPerRequest": 64,
+    "maxRowsPerTable": 256,
+    "serverForwardTimeoutMs": 15000,
+    "serverRequestRateLimit": {
+      "requests": 10,
+      "windowSeconds": 60,
+      "scope": "per initiator control session"
+    }
+  }
+}

@@ -394,7 +394,7 @@ Data-plane tags (`0x01..=0x0F`):
 | `0x06` | `DATA_AUTH_HELLO` | consumer → provider | trigger the provider's `accept_bi()` before the nonce |
 | `0x07` | `DATA_AUTH_RELAY` | server → provider | relayed public-HTTP peer; empty payload, replaces `AuthHello` |
 
-Control-plane tags (`0x10..=0x1F`):
+Control-plane tags (`0x10..=0x1F`, extended by `0x20..=0x2F` in section 8):
 
 | Tag | Constant | Purpose |
 | --- | --- | --- |
@@ -412,6 +412,11 @@ Control-plane tags (`0x10..=0x1F`):
 | `0x1B` | `CONTROL_DISCOVER` | this group's online peers and their services (group directory) |
 | `0x1C` | `CONTROL_DISCOVER_OK` | the group snapshot answering a `Discover` |
 | `0x1F` | `CONTROL_ERROR` | `{ code, message }` |
+| `0x20` | `CONTROL_CONFIG_EDIT` | initiator → server remote exposure-config edit request (section 8) |
+| `0x21` | `CONTROL_CONFIG_EDIT_REQUEST` | server → target forwarded edit request (section 8) |
+| `0x22` | `CONTROL_CONFIG_EDIT_RESPONSE` | target → server edit response on the forwarded bi-stream (section 8) |
+| `0x23` | `CONTROL_CONFIG_EDIT_RESULT` | server → initiator edit result on the request bi-stream (section 8) |
+| `0x24` | `CONTROL_CONFIG_EDIT_STATE` | target → server editable/revision advertisement (section 8) |
 
 Adding a tag means: a `Frame` variant, an `encode_payload` arm, a `decode` arm,
 and an entry in `frame_round_trip_all_variants` in `common/src/protocol.rs`.
@@ -578,3 +583,460 @@ Control-plane errors use `CONTROL_ERROR` with a `u16` code (`6` auth required,
 `crates/common/src/protocol.rs` for the full list and
 [`policy-and-licensing.md`](policy-and-licensing.md) for which gate produces
 which.
+
+## 8. Remote exposure-config editing (`config-edit`, G4)
+
+This section is normative for the cross-repo contract in
+`tests/contracts/config-edit.json`, which is byte-identical in `meshly-core`,
+the umbrella and `meshly-desktop`. Where the two disagree, the contract fixture
+wins and both copies MUST be corrected in the same change.
+
+**Scope (G1 unchanged, G4).** A same-account device may add, update or delete
+rows in exactly three exposure tables: local TCP expose services
+(`expose-services` / `[[expose]]`), static folders (`static-folders` /
+`[[static]]`), and SSH servers (`ssh-servers` / `[[ssh]]`). It MUST NOT touch
+`consume`, `ssh_forward`, identity or keys, server selection, updater,
+telemetry, store paths or any other store key. Exposure remains unbound to
+groups: this permission only decides who may edit the target's configuration,
+not who may access an exposed service. The target owns `shared_secret`, public
+`uuid` and legacy group fields; the payload never carries them.
+
+### 8.1 Capability negotiation and peer advertisement
+
+The protocol capability string is `"config-edit"`
+(`CAPABILITY_CONFIG_EDIT`). Negotiation follows the existing optional-capability
+convention:
+
+- **Server capability.** A server that implements forwarding MUST include
+  `"config-edit"` in `HelloOk.capabilities` (alongside `"discover"` when
+  present). When the string is absent, a client MUST treat the server as
+  incapable and MUST NOT send `ConfigEdit` or `ConfigEditState`. An old server
+  has no decode arm for the new tags: `Frame::decode` returns `UnknownTag`, the
+  control read loop fails and closes the session. The `HelloOk` gate is the
+  only thing that prevents an old server from being disconnected by a new
+  client.
+- **Client target capability.** A client that can act as a target (it installs
+  a `ConfigEditRequest` handler) MUST include `"config-edit"` in
+  `Hello.capabilities`. A node that only initiates edits MAY omit it. A target
+  that omits it MUST NOT receive forwarded requests; the server MUST answer
+  `capability_unsupported`. Old servers ignore unknown entries in the existing
+  `Hello.capabilities` list.
+- **Peer advertisement.** `DiscoverOk.peers[]` (`PeerInfo`) gains two optional
+  fields:
+
+  ```json
+  {
+    "node_id": "<64 lowercase hex>",
+    "label": "laptop",
+    "services": [],
+    "config_editable": true,
+    "config_revision": 7
+  }
+  ```
+
+  - `config_editable` (`bool`, default `false`, omitted when `false`): true only
+    when the target session advertised `"config-edit"` in `Hello`, the server
+    advertises `"config-edit"`, the session is an authenticated account-group
+    (`u1:`) session, and the target's latest `ConfigEditState` reported
+    `editable: true`. It MUST be false or omitted for every manual (`g1:` or
+    legacy) and unauthenticated session.
+  - `config_revision` (`u64`, optional, omitted when `config_editable` is not
+    true): the target's last reported exposure revision. It is advisory; the
+    target's check against `base_revision` is authoritative.
+  - Old clients ignore the unknown `PeerInfo` fields and treat absence as
+    `config_editable = false`, `config_revision = null`. New clients MUST treat
+    a response from an old server the same way. Neither field changes the bytes
+    of a peer entry that is not editable (`serde` default + skip when false /
+    `None`).
+- **Target state update.** The target reports its switch and revision with a
+  new `ConfigEditState` frame on a target-opened bi-stream:
+
+  ```json
+  {"editable": true, "revision": 7}
+  ```
+
+  The server updates the stored advertisement for that live session and closes
+  the stream without a response frame. The target MUST send it: after a
+  successful `Hello`/`HelloOk` handshake when the server advertises
+  `"config-edit"`, whenever the local opt-in switch changes, whenever the
+  exposure revision changes (local or remote edit), and after every reconnect.
+  The server MUST ignore it (and MUST NOT advertise editable) for sessions that
+  are not authenticated account-group sessions, and MUST clear the state when
+  the session ends. A server-side bookkeeping update from an applied
+  `ConfigEditResponse` (`new_revision`) is required as well, so the advertised
+  revision cannot lag a successful edit.
+
+The opt-in switch is local to the target, defaults to **off**, and is stored as
+`config-edit.allow_same_account_edits` in the desktop document. When it is off
+the target MUST NOT report `editable: true`, the server MUST reject requests
+with `disabled` without forwarding, and the target MUST re-check and reject
+with `disabled` if a request still arrives.
+
+### 8.2 Tags and wire frames
+
+The new frames occupy the next control-plane block `0x20..=0x24` (the control
+range is extended to `0x20..=0x2F`; `0x25..=0x2F` remain reserved). The exact
+constants implementation MUST add to `common::protocol` are:
+
+| Tag | Constant | Direction | Bi-stream |
+| --- | --- | --- | --- |
+| `0x20` | `CONTROL_CONFIG_EDIT` | initiator → server | initiator-opened; result returns on it |
+| `0x21` | `CONTROL_CONFIG_EDIT_REQUEST` | server → target | server-opened; response returns on it |
+| `0x22` | `CONTROL_CONFIG_EDIT_RESPONSE` | target → server | same stream as `ConfigEditRequest` |
+| `0x23` | `CONTROL_CONFIG_EDIT_RESULT` | server → initiator | same stream as `ConfigEdit` |
+| `0x24` | `CONTROL_CONFIG_EDIT_STATE` | target → server | target-opened; no response frame |
+
+All five payloads are UTF-8 JSON, like `Discover`/`DiscoverOk`, and are subject
+to the existing framing (`tag: u8`, `len: u16 LE`, `MAX_FRAME_PAYLOAD = 32768`).
+Every frame struct follows existing serde conventions: field names are
+snake_case, missing optional fields use `#[serde(default)]`, and unknown outer
+fields are ignored for forward compatibility. The nested edit `payload` is the
+exception: its schema is closed (`deny_unknown_fields` semantics) and MUST be
+validated strictly by the target. `node_id` values are canonical 64-character
+lowercase hex. `request_id` is a string matching
+`^[A-Za-z0-9_-]{1,64}$`, generated by the initiator and copied unchanged across
+all four request/result frames.
+
+Exact payload JSON shapes:
+
+```json
+// ConfigEdit (0x20), initiator -> server
+{
+  "target_node_id": "<64 lowercase hex>",
+  "request_id": "<request id>",
+  "base_revision": 7,
+  "payload": {
+    "schemaVersion": 1,
+    "ops": [{"op": "delete", "table": "ssh", "name": "old-ssh"}]
+  }
+}
+
+// ConfigEditRequest (0x21), server -> target
+{
+  "from_node_id": "<64 lowercase hex>",
+  "request_id": "<request id>",
+  "base_revision": 7,
+  "payload": {
+    "schemaVersion": 1,
+    "ops": [{"op": "delete", "table": "ssh", "name": "old-ssh"}]
+  }
+}
+
+// ConfigEditResponse (0x22), target -> server
+{"request_id": "<request id>", "ok": true, "new_revision": 8}
+{"request_id": "<request id>", "ok": false,
+ "error": {"kind": "stale_revision", "message": "...", "current_revision": 7}}
+
+// ConfigEditResult (0x23), server -> initiator (identical shape)
+{"request_id": "<request id>", "ok": true, "new_revision": 8}
+{"request_id": "<request id>", "ok": false,
+ "error": {"kind": "not_authorized", "message": "..."}}
+
+// ConfigEditState (0x24), target -> server
+{"editable": true, "revision": 7}
+```
+
+`base_revision` MUST be present in both `ConfigEdit` and `ConfigEditRequest`.
+The server sets `from_node_id` from the initiator's authenticated connection
+identity (`Connection::remote_id()`); it MUST NOT copy a client-supplied value,
+and there is no `from_node_id` field in `ConfigEdit`. On `ok: true`,
+`new_revision` MUST be present and `error` MUST be absent; on `ok: false`,
+`error` MUST be present and `new_revision` MUST be absent. `error.message` is
+optional, at most 256 bytes, and MUST NOT contain secrets, uuids or the payload.
+`error.current_revision` is present if and only if `kind == "stale_revision"`.
+
+### 8.3 Edit payload and table allowlists
+
+The edit payload is a closed JSON object:
+
+```json
+{
+  "schemaVersion": 1,
+  "ops": [
+    {
+      "op": "upsert",
+      "table": "expose",
+      "row": {"name": "web", "local_addr": "127.0.0.1:8080", "enabled": true}
+    },
+    {"op": "delete", "table": "ssh", "name": "old-ssh"}
+  ]
+}
+```
+
+- `schemaVersion` MUST be `1`; `ops` MUST have 1..=64 items; the compact UTF-8
+  JSON size of `payload` MUST be <= 16384 bytes; each resulting table MUST have
+  <= 256 rows. Larger inputs are `too_large`.
+- Every object is closed: unknown fields at payload, op or row level are
+  `invalid_payload`. `op` is exactly `"upsert"` or `"delete"`; `table` is
+  exactly `"expose"`, `"static"` or `"ssh"`.
+- `upsert.row` carries ONLY the editable fields below; `name` is required in
+  every row and is the row identity within its table. `delete` carries only
+  `op`, `table` and `name`.
+
+| Table | Store key | Editable fields | Preserved on update | Generated on add |
+| --- | --- | --- | --- | --- |
+| `expose` | `expose-services` | `name`, `local_addr`, `enabled` | `shared_secret`, `uuid`, legacy `groups` | local `shared_secret`, `uuid = null` |
+| `static` | `static-folders` | `name`, `root_dir`, `allow_directory_listing` | `shared_secret`, `uuid`, legacy `groups` | local `shared_secret`, `uuid = null` |
+| `ssh` | `ssh-servers` | `name`, `local_addr`, `user` (optional), `keepalive_secs` (optional), `enabled` | `shared_secret`, legacy `groups` | local `shared_secret` |
+
+Field rules (authoritative copy in the contract fixture):
+
+- `name`: 1..=32 chars, `[a-z0-9-]`, no leading/trailing dash, no `--`, not
+  reserved — exactly `common::alpn::validate_service_name` and
+  `tests/contracts/service-names.json`. Names are unique across all three
+  tables; a cross-table collision from an upsert is `invalid_config`.
+- `local_addr`: string that parses as an IP `SocketAddr` with port `1..=65535`.
+- `enabled`: boolean (expose and ssh only; `static` has no enabled field and
+  MUST reject one).
+- `root_dir` (static): 1..=4096 byte absolute normalized UTF-8 path with no NUL
+  or control characters. The target resolves it on its own filesystem and it
+  MUST exist and be a directory. It MUST NOT equal, be inside, or be an
+  ancestor of the desktop config directory or the meshly-core identity/state
+  directory, including via symlink resolution. It is target-local semantics; the initiator sends the path
+  string, never directory contents.
+- `user` (ssh): optional; when present non-empty, at most 64 chars, no
+  whitespace or control characters.
+- `keepalive_secs` (ssh): optional integer `0..=3600` (`0` means unset).
+
+Forbidden everywhere in the payload: `shared_secret`, `uuid`, `public_uuid`,
+`groups`, `group_token`, `scope_key`, `auth_token`, identity/private-key fields,
+`consume`, `ssh_forward`, server/updater/telemetry settings, and any store key
+other than the three table row objects above. A forbidden or unknown field MUST
+be rejected as `invalid_payload`; it MUST NOT be silently ignored.
+
+Op semantics: ops are applied in order to one working copy of the three tables.
+`upsert` matches an existing row by `(table, name)` and replaces only its
+editable fields, preserving the existing `shared_secret`, `uuid` and legacy
+`groups`. A new `(table, name)` adds a row with a fresh locally generated
+32-lowercase-hex `shared_secret` and `uuid = null` (never publicly published by
+a remote edit). `delete` removes an existing row by `(table, name)`; deleting a
+missing row is `invalid_config`. Renames are not supported: delete + upsert is
+an add of a new row with a new secret. After applying all ops to the working
+copy, the target validates the entire resulting three-table configuration
+(including the engine's local validation) before anything is persisted.
+
+### 8.4 Responsibility split
+
+**Initiator (client).** MUST only send `ConfigEdit` when `HelloOk.capabilities`
+contains `"config-edit"` and it has a live authenticated account-group session;
+MUST only target a peer whose `Discover` entry has `config_editable == true`
+(and an authenticated same-account session); MUST generate a fresh `request_id`;
+MUST read `base_revision` from the latest known target revision (refreshing
+`Discover` after `stale_revision`); MUST NOT put secrets, uuids or forbidden
+fields in the payload; MUST tolerate all result errors and MUST NOT
+blind-retry `not_authorized`, `disabled`, `capability_unsupported`,
+`invalid_payload`, `invalid_config` or `too_large`.
+
+**Server.** MUST check, in order: capability enabled (else `ControlError` code
+`7`); outer frame fields (`request_id` shape, canonical `target_node_id`,
+`base_revision` integer, `payload` is a JSON object); payload compact size
+(too large -> `too_large`); initiator session is an authenticated
+verified-entitlement session in an account group `u1:` (else `not_authorized`);
+target `target_node_id` has a live session in the SAME account group (missing
+or other group -> `target_offline`; do not distinguish nonexistent from
+offline); target advertised `"config-edit"` in `Hello` (else
+`capability_unsupported`); target's latest `ConfigEditState` says
+`editable: true` (else `disabled`); per-session rate limit (default 10 requests
+per 60 s, else `rate_limited`); then open a bi-stream to the target and forward
+`ConfigEditRequest` with `from_node_id` set from the connection identity and
+`base_revision`/`payload` copied. The server waits for `ConfigEditResponse` on
+that stream with a bounded timeout (default 15 s); absence, transport failure or
+timeout is `target_offline`. It then writes `ConfigEditResult` on the
+initiator's stream and, on `ok: true`, updates the target session's advertised
+revision.
+
+The server MUST NOT parse or inspect `payload` semantics (ops, tables, rows,
+fields), MUST NOT store or queue configuration or edits, MUST NOT forward to a
+target in another group or to an unauthenticated/manual-group session, and MUST
+NOT trust any client-supplied `from_node_id` (that field exists only on the
+server-to-target frame). When the target is offline it MUST return
+`target_offline` immediately; there is no queue and no control-plane copy.
+
+**Target (core client hook + desktop handler).** MUST re-check the local opt-in
+switch (off -> `disabled`); MUST require that the request arrived on a
+server-opened bi-stream of its own authenticated control session (there is no
+other entry point); MUST check `base_revision` equals its current exposure
+revision (mismatch -> `stale_revision` with `current_revision`); MUST parse the
+closed payload schema, enforce op/row limits and allowlists, reject forbidden
+fields with `invalid_payload`, apply ops to a working copy, validate the whole
+resulting three-table configuration (name uniqueness, addresses, keepalive,
+static path, preserved uuids/secrets, generated secrets for added rows), and
+reject failures as `invalid_config`. Only then may it persist atomically and
+apply to the engine. It MUST process at most one remote edit at a time, MUST
+return `new_revision` only after both persistence and engine application
+succeed, and MUST return `persist_failed` or `internal_error` with nothing
+persisted or applied if any step fails. On success the revision is
+`base_revision + 1` (checked addition).
+
+### 8.5 Sequences
+
+Success:
+
+```text
+initiator                         server                              target
+    | Hello(auth_token) ------------> |                                    |
+    | <-------------- HelloOk(capabilities=["discover","config-edit"], authenticated=true)
+    |                               | <--- Hello(capabilities=["config-edit"]) ---|
+    |                               | <--- ConfigEditState(editable=true, rev=7) --|
+    | Discover -------------------> |                                    |
+    | <--- DiscoverOk(peer: config_editable=true, config_revision=7) ----|
+    | ConfigEdit(target, req, base=7, payload) ==> |                    |
+    |                               | check auth/group/online/cap/switch/size/rate
+    |                               | --- ConfigEditRequest(from, req, base=7, payload) --> |
+    |                               |                                    | validate switch+rev+schema
+    |                               |                                    | validate whole tables
+    |                               |                                    | store commit (rev 8 + audit)
+    |                               |                                    | engine Apply(Services)
+    |                               | <--- ConfigEditResponse(req, ok=true, new_revision=8) --|
+    | <== ConfigEditResult(req, ok=true, new_revision=8)           |
+```
+
+Denial (server-side or target-side; no payload execution on server):
+
+```text
+initiator                         server                              target
+    | ConfigEdit(...) -------------> | auth/group/online/cap/switch/size/rate fails
+    | <--- ConfigEditResult(ok=false, error={kind:not_authorized|target_offline|
+    |      capability_unsupported|disabled|rate_limited|too_large|invalid_payload})
+    |
+    | (target-side denial after forwarding:)
+    |                               | --- ConfigEditRequest ------------> | switch off or schema invalid
+    |                               | <--- ConfigEditResponse(ok=false, error={kind:disabled|invalid_payload|...})
+    | <--- ConfigEditResult(ok=false, error=same)                  |
+```
+
+Conflict (stale revision, no last-write-wins, no merge):
+
+```text
+initiator                         server                              target (revision 8, initiator thinks 7)
+    | ConfigEdit(target, req, base=7, payload) ==> |                    |
+    |                               | --- ConfigEditRequest(base=7) ----> |
+    |                               |                                    | base_revision != 8 -> reject
+    |                               | <--- ConfigEditResponse(ok=false, error={kind:stale_revision, current_revision=8})
+    | <--- ConfigEditResult(ok=false, error=same)                  |
+    | refresh Discover / read config_revision=8, reapply intent, retry with base=8
+```
+
+Offline (no queue):
+
+```text
+initiator                         server                              target (no live session)
+    | ConfigEdit(target, req, base=7, payload) ==> |                    |
+    |                               | target not in account-group sessions -> target_offline (no storage, no queue)
+    | <--- ConfigEditResult(ok=false, error={kind:target_offline})      |
+```
+
+Timeout/lost response: if the target applied an edit but its response or the
+server's result is lost, the initiator observes `target_offline` or a transport
+error. Retrying with the old `base_revision` yields `stale_revision` with the
+new revision; the initiator MUST refresh and MUST NOT assume the retry applies
+twice.
+
+### 8.6 Error mapping and retryability
+
+Semantic failures after a request has been accepted for forwarding are carried
+as `ConfigEditResult.error.kind` (and `ConfigEditResponse.error.kind` on the
+target hop):
+
+| Kind | Produced by | Retryable | Notes |
+| --- | --- | --- | --- |
+| `not_authorized` | server | no | not both verified-entitlement same-account (`u1:`) sessions; manual `g1:`, anonymous, revoked/expired, cross-account |
+| `target_offline` | server | yes | target absent from the same account group, or forward failed/timed out; no queue |
+| `capability_unsupported` | server/target | no | target did not advertise `"config-edit"` or has no handler |
+| `disabled` | server/target | no | target opt-in switch is off; target re-checks |
+| `stale_revision` | target | yes, after refresh | carries `current_revision`; nothing applied |
+| `invalid_payload` | server/target | no | malformed outer fields, non-object payload, unknown/forbidden fields, bad op/row schema |
+| `invalid_config` | target | no | whole-table local validation failed or delete of a missing row |
+| `too_large` | server/target | no | payload > 16384 bytes, ops > 64, or a table > 256 rows |
+| `persist_failed` | target | yes | atomic store/keychain commit or engine activation failed; nothing kept |
+| `rate_limited` | server | yes | per-session request rate limit exceeded |
+| `internal_error` | target | yes | unexpected local failure; nothing kept |
+
+Frame-level behavior: if the server receives a `ConfigEdit` frame while its
+`"config-edit"` capability is not enabled, it MUST reply with
+`CONTROL_ERROR` code `7` (`CONTROL_ERR_CAPABILITY_DENIED`) on that bi-stream and
+close it; a client maps this to `capability_unsupported`. A malformed or
+oversized frame (bad JSON, trailing bytes, length over `MAX_FRAME_PAYLOAD`) is
+a transport protocol error under the existing rule (`FrameError`) and closes
+the reading session/stream; it is never partially applied. A well-formed outer
+frame whose `request_id` is missing or fails the pattern, or whose payload is
+not an object / exceeds the payload limit, is rejected with `ConfigEditResult`
+`invalid_payload`/`too_large` when a valid `request_id` is available;
+otherwise the bi-stream is closed without mutating state. A malformed flag or
+field inside a nested payload that decodes as JSON is `invalid_payload` from
+the target.
+
+### 8.7 Concurrency, atomicity and revision
+
+The target persists one monotonic `u64` exposure revision
+(`config-edit.revision`, initial `0`) together with the three tables in the
+single settings document. Every committed change to those three tables — local
+UI edit or remote edit — MUST increment it by exactly `1` (checked; overflow
+rejects the change). Unrelated settings changes MUST NOT bump it. The initiator
+sends its last observed revision as `base_revision`; the target compares it to
+the current revision and rejects a mismatch with `stale_revision` and the
+current value. There is no last-write-wins and no merge.
+
+The target serializes remote edit requests: at most one remote edit is in
+progress at a time. If a local edit changes the revision while a remote edit is
+between validation and commit, the commit MUST re-check `base_revision` and
+fail with `stale_revision` without persisting. The commit order is: validate
+the whole resulting configuration (including a local engine validation without
+tearing down the running engine) -> write any newly generated keychain secrets
+-> atomically write the settings document (temp file + fsync + rename +
+parent-directory fsync, `0600`) containing the new tables, incremented revision
+and audit entry -> activate the prevalidated configuration in the engine. On
+any failure before the atomic document write, newly written secrets MUST be
+rolled back and nothing is persisted or applied. If engine activation fails
+after the document write, the prior document and secrets MUST be restored and
+the engine kept on the prior configuration; the response is `invalid_config`
+or `persist_failed` with nothing kept. Deleted-row keychain cleanup runs best
+effort after the document commit; a cleanup failure never leaves an unreferenced
+secret in the document.
+
+### 8.8 Audit and logging
+
+Every applied remote edit MUST write a local audit entry in the same atomic
+document commit (bounded ring of the last 256 entries under
+`config-edit-audit`):
+
+```json
+{
+  "at_ms": 1700000000000,
+  "actor_node_id": "<64 lowercase hex>",
+  "request_id": "<request id>",
+  "added": 1,
+  "updated": 0,
+  "deleted": 1,
+  "tables": ["expose", "ssh"],
+  "new_revision": 8
+}
+```
+
+Audit entries, protocol error messages and logs MUST NOT contain any
+`shared_secret`, public `uuid`, entitlement token, private key, full payload or
+static directory contents. Server and client logs use `request_id`, shortened
+node IDs, table/op counts, revision values and the error kind only. `Debug`
+implementations for frames MUST redact `payload` or print only metadata, the
+same rule the existing `Hello`/secret types follow.
+
+### 8.9 Backward compatibility
+
+- Old servers: no new tags decode (`UnknownTag` closes the session). New clients
+  therefore MUST gate every config-edit frame on `HelloOk.capabilities`
+  containing `"config-edit"`; no new frame is sent to an old server. Old
+  servers omit `PeerInfo` config-edit fields; new clients show no editable
+  peers.
+- Old clients: they ignore the extra `"config-edit"` string in
+  `HelloOk.capabilities` and the extra `PeerInfo` fields (no
+  `deny_unknown_fields`), never send new tags, and never receive
+  `ConfigEditRequest` (the server sends it only to sessions that advertised
+  `"config-edit"`).
+- New server + old target: target lacks `"config-edit"` in `Hello`, so the
+  server returns `capability_unsupported` and never opens a stream to it.
+- New server + new client that only initiates: the client need not advertise
+  `"config-edit"`; it can still send `ConfigEdit` when the server advertises
+  the capability and the target peer is editable.
+- All new optional fields on existing frames (`PeerInfo.config_editable`,
+  `PeerInfo.config_revision`) MUST use serde defaults and omit-when-default so
+  bytes for old/uneditable peers are unchanged.
