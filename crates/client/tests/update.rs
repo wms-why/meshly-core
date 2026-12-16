@@ -345,14 +345,21 @@ async fn happy_path_installs_through_a_symlink_and_keeps_a_backup() {
         std::fs::read(&target).expect("read installed"),
         b"NEW-BINARY-BYTES"
     );
-    let backup = report.backup_path.clone().expect("a backup must be kept");
-    assert_eq!(
-        std::fs::read(&backup).expect("read backup"),
-        b"OLD-BINARY-BYTES"
-    );
-    // `dir.path()` may itself run through a symlink (macOS `/var` ->
-    // `/private/var`); the engine works on the canonical path.
-    assert_eq!(backup, target.canonicalize().unwrap().with_extension("bak"));
+    #[cfg(unix)]
+    {
+        let backup = report.backup_path.clone().expect("a backup must be kept");
+        assert_eq!(
+            std::fs::read(&backup).expect("read backup"),
+            b"OLD-BINARY-BYTES"
+        );
+        // `dir.path()` may itself run through a symlink (macOS `/var` ->
+        // `/private/var`); the engine works on the canonical path.
+        assert_eq!(backup, target.canonicalize().unwrap().with_extension("bak"));
+    }
+    // Windows swaps the running executable through `.old`, which it cannot
+    // promise to keep; no backup path is reported there.
+    #[cfg(not(unix))]
+    assert!(report.backup_path.is_none());
     assert_eq!(report.bytes, release.archive.len() as u64);
     assert_eq!(report.sha256, sha256(&release.archive));
     assert!(report.checksum_verified);
@@ -753,7 +760,10 @@ async fn latest_tag_is_discovered_by_following_the_redirect() {
         .await
         .expect("install through the latest/ redirect");
     assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+    #[cfg(unix)]
     assert!(report.backup_path.is_some());
+    #[cfg(not(unix))]
+    assert!(report.backup_path.is_none());
     drop(dir);
 }
 
