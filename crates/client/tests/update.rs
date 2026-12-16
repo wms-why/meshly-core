@@ -185,6 +185,27 @@ fn sha256(bytes: &[u8]) -> String {
 
 /// A `.tar.gz` with one member, laid out the way the release workflow builds it
 /// (`tar -czf <archive> -C dist <binary>`).
+#[cfg(windows)]
+fn release_archive(member: &str, payload: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(member, options).expect("start zip member");
+        writer.write_all(payload).expect("write zip member");
+        writer.finish().expect("finish zip");
+    }
+    cursor.into_inner()
+}
+
+#[cfg(not(windows))]
+fn release_archive(member: &str, payload: &[u8]) -> Vec<u8> {
+    tar_gz(member, payload)
+}
+
+#[cfg(not(windows))]
 fn tar_gz(member: &str, payload: &[u8]) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     {
@@ -216,7 +237,7 @@ impl Release {
     fn new(tag: &str, binary_bytes: &[u8]) -> Self {
         let asset = update::current_asset(Binary::Client).expect("supported test platform");
         let member = Binary::Client.member_name();
-        let archive = tar_gz(&member, binary_bytes);
+        let archive = release_archive(&member, binary_bytes);
         let checksums = format!("{}  {}\n", sha256(&archive), asset);
         let signature = sign_manifest(&checksums);
         Self {

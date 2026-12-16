@@ -131,3 +131,8 @@ sha2.workspace = true
 # minisign key: the manifest has to be signed by *something* the test can hold,
 # and that something is a throwaway key generated per test process.
 minisign = "0.10"
+
+[target.'cfg(windows)'.dev-dependencies]
+# The self-update test fixture must package a `.zip` on Windows to match what
+# the release workflow publishes there; same crate/version as common's reader.
+zip = { version = "9", default-features = false, features = ["deflate"] }
