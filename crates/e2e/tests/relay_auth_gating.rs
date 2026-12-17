@@ -42,7 +42,6 @@ fn registration(services: Vec<ServiceRegistration>) -> Registration {
         client_info: "relay-auth-test/0.1".into(),
         node_label: None,
         services,
-        publishes: Vec::new(),
     }
 }
 

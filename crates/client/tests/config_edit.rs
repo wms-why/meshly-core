@@ -41,7 +41,6 @@ fn registration() -> Registration {
         client_info: "config-edit-client-test/0.1".into(),
         node_label: None,
         services: Vec::new(),
-        publishes: Vec::new(),
     }
 }
 

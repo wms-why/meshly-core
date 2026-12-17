@@ -1,5 +1,5 @@
 //! Client-side control plane: the session one group's consumers share, the
-//! registrations and publishes sent over it, and the loop that keeps it alive.
+//! registrations sent over it, and the loop that keeps it alive.
 //!
 //! Flow on startup (one `Registration` per joined group):
 //!
@@ -7,16 +7,12 @@
 //! 2. Send `Hello { group_token, client_info }`, wait for `HelloOk`.
 //! 3. For each service in the group, send `Register { service }` and receive
 //!    `RegisterOk`.
-//! 4. For each entry that asked for a public `uuid`, send `Publish` and record
-//!    the URL from `PublishOk`. A refusal is a warning, never fatal: an old
-//!    server without `[http]` must leave the group features working.
 //!
 //! The session then serves two purposes: it is the keep-alive whose death
 //! makes the client reconnect, and it is what each group's consumers
 //! `Subscribe` over instead of opening a control connection per dial.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -35,7 +31,6 @@ use meshly_core_common::protocol::{
     ConfigEditResult, ConfigEditState, Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo,
     Register, RegisterOk, Subscribe, SubscribeOk,
 };
-use meshly_core_common::uuid::{redact_public_uuid, redact_public_uuid_in_url};
 
 use crate::status::{self, AuthStatus, ControlState, RuntimeStatus};
 use crate::{ClientEvent, ClientPhase, emit};
@@ -71,10 +66,6 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// control plane at the same instant after a restart.
 const CONTROL_RECONNECT_INITIAL_MS: u64 = 1_000;
 const CONTROL_RECONNECT_MAX_MS: u64 = 60_000;
-
-/// Consecutive transport-level `Publish` failures tolerated before
-/// publishing is disabled for the process.
-const MAX_PUBLISH_TRANSPORT_FAILURES: u32 = 3;
 
 /// Upper bound on a config-edit target handler call. Shorter than the
 /// server's 15 s forward timeout so a response still makes it back.
@@ -574,8 +565,6 @@ pub struct Registration {
     pub node_label: Option<String>,
     /// Services scoped to this group, in config order.
     pub services: Vec<ServiceRegistration>,
-    /// Services that asked for a public uuid and belong to this group.
-    pub publishes: Vec<PublishRequest>,
 }
 
 /// A live, authenticated control session.
@@ -587,8 +576,6 @@ pub struct ControlSession {
     /// `HelloOk.capabilities`. Empty means the server is older than groups
     /// and must not be sent `Discover`.
     pub capabilities: Vec<String>,
-    /// Per-service `Publish` outcomes (empty when nothing asked for a uuid).
-    pub outcomes: Vec<PublishOutcome>,
 }
 
 impl std::fmt::Debug for Registration {
@@ -601,7 +588,6 @@ impl std::fmt::Debug for Registration {
             .field("client_info", &self.client_info)
             .field("node_label", &self.node_label)
             .field("services", &self.services)
-            .field("publishes", &self.publishes)
             .finish()
     }
 }
@@ -641,16 +627,12 @@ impl ControlSession {
     }
 }
 
-/// Open a control connection to the server, send `Hello`, register the
-/// group's services, then publish the ones that carry a `uuid`.
+/// Open a control connection to the server, send `Hello`, and register the
+/// group's services.
 ///
 /// One `Registration` corresponds to exactly one joined group: a client with
 /// two `[[join]]` entries calls this twice, separately, so a failure in one
 /// group never touches the other.
-///
-/// A failed `Publish` is **not** fatal: an old server without `[http]`
-/// answers with `ControlError`, and the group functionality must keep
-/// working. The caller warns and moves on.
 ///
 /// `server` accepts either a bare [`iroh::EndpointId`] (identity only, resolved
 /// through n0's DNS/pkarr) or a full [`EndpointAddr`] carrying the
@@ -764,39 +746,10 @@ async fn register_with_server_inner(
         drop(r);
     }
 
-    // 3. Publish each service that asked for a public uuid. Errors are
-    //    recorded, never fatal: "public not available" must not take the
-    //    group features down with it.
-    let mut outcomes = Vec::with_capacity(registration.publishes.len());
-    for req in &registration.publishes {
-        let mut outcome = PublishOutcome {
-            service: req.service.clone(),
-            uuid: req.uuid.clone(),
-            url: None,
-            error: None,
-            refused: false,
-            code: None,
-        };
-        match publish_one(&conn, req).await {
-            Ok(url) => outcome.url = Some(url),
-            Err(e) => {
-                outcome.error = Some(e.message);
-                // An explicit `ControlError` (not enabled / uuid taken /
-                // not the owner) will not change by reconnecting. A
-                // transport failure might, so the caller retries it a few
-                // times before giving up.
-                outcome.refused = e.refused;
-                outcome.code = e.code;
-            }
-        }
-        outcomes.push(outcome);
-    }
-
     Ok(ControlSession {
         conn,
         authenticated,
         capabilities,
-        outcomes,
     })
 }
 
@@ -1074,162 +1027,6 @@ impl ControlWait {
     const TIMEOUT: Duration = Duration::from_secs(5);
 }
 
-/// One already-registered service to publish.
-#[derive(Clone)]
-pub struct PublishRequest {
-    pub service: String,
-    pub uuid: String,
-}
-
-impl std::fmt::Debug for PublishRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PublishRequest")
-            .field("service", &self.service)
-            .field("uuid", &redact_public_uuid(&self.uuid))
-            .finish()
-    }
-}
-
-/// Result of one `Publish` attempt.
-#[derive(Clone)]
-pub struct PublishOutcome {
-    pub service: String,
-    pub uuid: String,
-    /// Authoritative public URL, when the server accepted.
-    pub url: Option<String>,
-    /// Why the server refused (old server, uuid collision, bad uuid, ...).
-    pub error: Option<String>,
-    /// True when the server answered with `ControlError` rather than the
-    /// connection dying. Such a failure is permanent for this config and
-    /// must not be retried on every reconnect.
-    pub refused: bool,
-    /// `ControlError.code` when the server refused (e.g. 6 sign-in required).
-    pub code: Option<u16>,
-}
-
-impl std::fmt::Debug for PublishOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PublishOutcome")
-            .field("service", &self.service)
-            .field("uuid", &redact_public_uuid(&self.uuid))
-            .field(
-                "url",
-                &self
-                    .url
-                    .as_deref()
-                    .map(|url| redact_public_uuid_in_url(url, &self.uuid)),
-            )
-            .field("error", &self.error)
-            .field("refused", &self.refused)
-            .field("code", &self.code)
-            .finish()
-    }
-}
-
-/// A failed `Publish`, split into "the server said no" and "the wire broke".
-struct PublishError {
-    message: String,
-    refused: bool,
-    code: Option<u16>,
-}
-
-#[allow(dead_code)]
-impl PublishError {
-    fn refused(message: String) -> Self {
-        Self {
-            code: None,
-            message,
-            refused: true,
-        }
-    }
-
-    fn transport(error: impl std::fmt::Display) -> Self {
-        Self {
-            message: format!("{error}"),
-            refused: false,
-            code: None,
-        }
-    }
-}
-
-async fn publish_one(
-    conn: &Connection,
-    req: &PublishRequest,
-) -> std::result::Result<String, PublishError> {
-    use meshly_core_common::protocol::Publish;
-    let (mut s, mut r) = conn.open_bi().await.map_err(PublishError::transport)?;
-    Frame::Publish(Publish {
-        service: req.service.clone(),
-        uuid: req.uuid.clone(),
-    })
-    .write_to(&mut s)
-    .await
-    .map_err(PublishError::transport)?;
-    let resp = Frame::read_from(&mut r)
-        .await
-        .map_err(PublishError::transport)?;
-    let _ = s.shutdown().await;
-    match resp {
-        Frame::PublishOk(ok) => {
-            let redacted_url = redact_public_uuid_in_url(&ok.url, &ok.uuid);
-            info!(
-                service = %ok.service,
-                url = %redacted_url,
-                "public endpoint published"
-            );
-            Ok(ok.url)
-        }
-        Frame::ControlError { code, reason } => {
-            // 6 = CONTROL_ERR_AUTH_REQUIRED. Give the user the one action
-            // that fixes it, and keep the group mesh untouched.
-            let message = if code == meshly_core_common::protocol::CONTROL_ERR_AUTH_REQUIRED {
-                "sign-in required (run 'meshly-core-client login')".to_string()
-            } else if code == meshly_core_common::protocol::CONTROL_ERR_CAPABILITY_DENIED {
-                "account plan does not entitle public publishing".to_string()
-            } else {
-                format!(
-                    "server rejected publish({}): code={code} reason={reason}",
-                    req.service
-                )
-            };
-            Err(PublishError {
-                message,
-                refused: true,
-                code: Some(code),
-            })
-        }
-        other => Err(PublishError::transport(anyhow::anyhow!(
-            "unexpected frame after publish: {other:?}"
-        ))),
-    }
-}
-
-/// Best-effort withdrawal of every published endpoint.
-///
-/// Called on shutdown only. A failure is irrelevant (the process is going
-/// away, and the server drops published endpoints with the session anyway),
-/// so this never propagates an error and each attempt is time-bounded.
-pub async fn unpublish_all(conn: &Connection, services: &[String]) {
-    use meshly_core_common::protocol::Unpublish;
-    for service in services {
-        let attempt = async {
-            let (mut s, mut r) = conn.open_bi().await?;
-            Frame::Unpublish(Unpublish {
-                service: service.clone(),
-            })
-            .write_to(&mut s)
-            .await?;
-            let _ = Frame::read_from(&mut r).await;
-            let _ = s.shutdown().await;
-            Ok::<(), anyhow::Error>(())
-        };
-        match tokio::time::timeout(Duration::from_secs(2), attempt).await {
-            Ok(Ok(())) => debug!(service = %service, "public endpoint withdrawn"),
-            _ => debug!(service = %service, "unpublish failed or timed out; ignoring"),
-        }
-    }
-}
-
 /// Everything one group's control-plane task needs, so it does not borrow
 /// from the engine.
 pub(crate) struct ControlContext {
@@ -1241,17 +1038,6 @@ pub(crate) struct ControlContext {
     pub(crate) control: Arc<GroupControl>,
     pub(crate) registration: Registration,
     pub(crate) group_name: String,
-    /// Flipped once publishing is given up for this process: immediately on
-    /// an explicit `ControlError` (permanent: not enabled / uuid taken / not
-    /// the owner), or after [`MAX_PUBLISH_TRANSPORT_FAILURES`] consecutive
-    /// transport failures (an old server closes the session when it sees tag
-    /// 0x17, so retrying forever would churn the control connection). A
-    /// single transient EOF does not disable it. A restart of the client
-    /// retries from zero.
-    pub(crate) publish_disabled: Arc<AtomicBool>,
-    /// Consecutive rounds in which at least one `Publish` failed at the
-    /// transport level. Reset by a round with no failures.
-    pub(crate) publish_failures: Arc<AtomicU32>,
     pub(crate) status: Arc<RuntimeStatus>,
     pub(crate) events: tokio::sync::mpsc::Sender<ClientEvent>,
     pub(crate) cancel: crate::CancellationToken,
@@ -1306,19 +1092,9 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
         // `login` that happened while the loop was reconnecting.
         let auth_token = ctx.auth.resolve();
         if auth_token != last_auth_token {
-            // A credential change invalidates an earlier auth refusal;
-            // retry Publish so a `login` performed while running recovers.
-            ctx.publish_disabled.store(false, Ordering::Relaxed);
             last_auth_token = auth_token.clone();
         }
         update_auth_status(&ctx, auth_token.as_deref()).await;
-
-        // A refused Publish disables publishing for the rest of this
-        // process. Group registration is unaffected.
-        let mut registration = ctx.registration.clone();
-        if ctx.publish_disabled.load(Ordering::Relaxed) {
-            registration.publishes.clear();
-        }
 
         let server_addr = ctx.server_addr.read().await.clone();
         let registered = tokio::select! {
@@ -1327,7 +1103,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
             r = register_with_server_inner(
                 &ctx.endpoint,
                 server_addr,
-                &registration,
+                &ctx.registration,
                 auth_token.as_deref(),
                 ctx.config_edit.is_some(),
             ) => r,
@@ -1395,21 +1171,7 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                     .set_group_control_state(&ctx.group_name, ControlState::Registered, None)
                     .await;
 
-                apply_publish_outcomes(&ctx, &session.outcomes).await;
                 emit(&ctx.events, ClientEvent::Phase(ClientPhase::Registered));
-
-                let published: Vec<String> = ctx
-                    .registration
-                    .publishes
-                    .iter()
-                    .filter(|p| {
-                        session
-                            .outcomes
-                            .iter()
-                            .any(|o| o.service == p.service && o.url.is_some())
-                    })
-                    .map(|p| p.service.clone())
-                    .collect();
 
                 if !discovery {
                     debug!(
@@ -1422,7 +1184,6 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                     &ctx.group_name,
                     discovery,
                     &ctx.status,
-                    &published,
                     &ctx.cancel,
                     ctx.config_edit.clone(),
                     supports_config_edit,
@@ -1504,54 +1265,6 @@ async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
     ctx.status.set_auth(auth).await;
 }
 
-/// Fold one publish round into the status snapshot and the failure budget.
-async fn apply_publish_outcomes(ctx: &ControlContext, outcomes: &[PublishOutcome]) {
-    let any_error = outcomes.iter().any(|o| o.error.is_some());
-    let refused = outcomes.iter().any(|o| o.refused);
-    if any_error {
-        // A server refusal is permanent; a transport error gets a few
-        // reconnect attempts first.
-        let failures = if refused {
-            ctx.publish_failures.load(Ordering::Relaxed)
-        } else {
-            ctx.publish_failures.fetch_add(1, Ordering::Relaxed) + 1
-        };
-        if should_disable_publishing(refused, failures) {
-            ctx.publish_disabled.store(true, Ordering::Relaxed);
-            warn!(
-                group = %ctx.group_name,
-                refused,
-                consecutive_transport_failures = failures,
-                "public publishing disabled for this process; \
-                 group features are unaffected. Restart the client to retry publishing."
-            );
-        }
-    } else if !outcomes.is_empty() {
-        // A clean round resets the transient-failure budget.
-        ctx.publish_failures.store(0, Ordering::Relaxed);
-    }
-    for outcome in outcomes {
-        match (&outcome.url, &outcome.error) {
-            (Some(url), _) => {
-                ctx.status.set_publisher_url(&outcome.service, url).await;
-            }
-            (None, Some(err)) => {
-                // Degradation, not failure: an old server, or a uuid
-                // collision, must not stop the group path.
-                warn!(
-                    group = %ctx.group_name,
-                    service = %outcome.service,
-                    uuid_prefix = %redact_public_uuid(&outcome.uuid),
-                    err = %err,
-                    "public endpoint unavailable; group access continues"
-                );
-                ctx.status.set_publisher_error(&outcome.service, err).await;
-            }
-            (None, None) => {}
-        }
-    }
-}
-
 /// Hold one registered control session open until it dies or we are cancelled.
 ///
 /// Two things must happen concurrently on the same connection: the server
@@ -1564,7 +1277,6 @@ async fn keep_session(
     group_name: &str,
     discovery: bool,
     status: &Arc<RuntimeStatus>,
-    published: &[String],
     cancel: &crate::CancellationToken,
     config_edit: Option<Arc<ConfigEditEndpoint>>,
     supports_config_edit: bool,
@@ -1706,13 +1418,6 @@ async fn keep_session(
         }
     }
 
-    // Best-effort withdrawal before dropping the connection. The server
-    // also GCs published endpoints when the session dies, so this only makes
-    // a clean shutdown immediate; a failure is ignored on purpose.
-    if cancel.is_cancelled() && !published.is_empty() {
-        unpublish_all(&conn, published).await;
-    }
-
     // Nothing may outlive the session: the drain loop holds the connection.
     if !drain_finished {
         drain.abort();
@@ -1770,33 +1475,9 @@ async fn refresh_peers(
     }
 }
 
-/// Whether a `Publish` round should stop future attempts.
-///
-/// `refused` means the server answered with `ControlError`: that will not
-/// change until the config or the server does, so stop at once. Transport
-/// failures are retried up to the threshold so a blip does not silently
-/// kill a live public endpoint.
-fn should_disable_publishing(refused: bool, consecutive_transport_failures: u32) -> bool {
-    refused || consecutive_transport_failures >= MAX_PUBLISH_TRANSPORT_FAILURES
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn publishing_is_disabled_immediately_on_a_server_refusal() {
-        assert!(should_disable_publishing(true, 0));
-        assert!(should_disable_publishing(true, 1));
-    }
-
-    #[test]
-    fn publishing_tolerates_transient_failures_up_to_the_threshold() {
-        assert!(!should_disable_publishing(false, 0));
-        assert!(!should_disable_publishing(false, 1));
-        assert!(!should_disable_publishing(false, 2));
-        assert!(should_disable_publishing(false, 3));
-    }
 
     #[test]
     fn control_reconnect_backoff_grows_caps_and_is_jittered() {
@@ -1831,35 +1512,17 @@ mod tests {
     }
 
     #[test]
-    fn control_debug_output_never_prints_secrets_or_uuids() {
-        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+    fn control_debug_output_never_prints_secrets() {
         let secret = "super-secret-scope-key";
         let registration = Registration {
             scope_key: secret.into(),
             client_info: "test".into(),
             node_label: None,
             services: Vec::new(),
-            publishes: vec![PublishRequest {
-                service: "web".into(),
-                uuid: uuid.into(),
-            }],
         };
         let control = GroupControl::new("home", secret);
-        let outcome = PublishOutcome {
-            service: "web".into(),
-            uuid: uuid.into(),
-            url: Some(format!("https://{uuid}.mesh.example.com")),
-            error: None,
-            refused: false,
-            code: None,
-        };
-        for debug in [
-            format!("{registration:?}"),
-            format!("{control:?}"),
-            format!("{outcome:?}"),
-        ] {
+        for debug in [format!("{registration:?}"), format!("{control:?}")] {
             assert!(!debug.contains(secret), "Debug leaked secret: {debug}");
-            assert!(!debug.contains(uuid), "Debug leaked uuid: {debug}");
         }
     }
 }

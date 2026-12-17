@@ -20,8 +20,8 @@ pub mod config;
 /// Consumer engine internals, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod consume;
-/// Control-plane sessions, registrations, publishing and the per-group control
-/// loop, needed by the cross-crate end-to-end suites.
+/// Control-plane sessions, registrations and the per-group control loop,
+/// needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod control_client;
 /// `meshly server {set,reset,status,trust}`: which control plane to dial, and
@@ -61,8 +61,7 @@ pub use consume::{
 };
 pub use control_client::{
     CLIENT_CONFIG_EDIT_HANDLER_TIMEOUT, CLIENT_CONFIG_EDIT_TIMEOUT, CLIENT_HEARTBEAT_INTERVAL,
-    ConfigEditEndpoint, ConfigEditHandler, ConfigEditStateHandle, GroupControl, PublishOutcome,
-    PublishRequest,
+    ConfigEditEndpoint, ConfigEditHandler, ConfigEditStateHandle, GroupControl,
 };
 #[doc(hidden)]
 pub use control_client::{
@@ -81,7 +80,7 @@ pub use pair::decode_image;
 pub use pair::{PairError, PairingPayload, decode};
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
-    PeerStatus, PublisherState, PublisherStatus, RuntimeSnapshot, RuntimeStatus,
+    PeerStatus, RuntimeSnapshot, RuntimeStatus,
 };
 pub use tokio_util::sync::CancellationToken;
 
@@ -89,7 +88,6 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -101,7 +99,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::config::{ClientConfig, GroupCredential};
+use meshly_core_common::config::ClientConfig;
 
 use control_client::{ControlContext, control_loop};
 
@@ -523,29 +521,53 @@ pub const ACCOUNT_GROUP_NAME: &str = "account";
 /// Poll interval for a login performed while a group-less engine is already
 /// running. `AuthCredential::File` is re-read here until an account session
 /// can be created, after which its control loop owns credential refreshes.
-const LOGIN_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+const LOGIN_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// An authenticated session in the automatic account group. Present only
-/// when the config joins no manual group and a stored entitlement token
-/// resolves at startup.
-struct AccountSession {
+/// Which kind of session a [`Session`] represents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SessionKind {
+    Joined,
+    Legacy,
+    Account,
+    Direct,
+}
+
+/// One local session: its group name, wire identity, data-plane key and
+/// shared control handle.
+struct Session {
+    /// Local group name (`default` for legacy, `account` for the implicit
+    /// account group, `direct` for a direct consumer).
+    name: String,
+    kind: SessionKind,
+    /// `Hello.group_token`; empty for account (the server derives `u1:`)
+    /// and direct sessions.
+    scope_key: String,
+    /// The group data-plane key, when the session derives one.
+    data_key: Option<[u8; 32]>,
     control: Arc<GroupControl>,
 }
 
 /// Everything the `[[join]]` / legacy-token section contributes to a run.
 struct Groups {
-    /// Joined groups in config order; one control loop per entry.
-    joined: Vec<GroupCredential>,
-    /// The same credentials indexed by group name, for secret derivation.
-    credentials: HashMap<String, GroupCredential>,
-    /// Derived `scope_key` per group, computed once here.
-    scope_keys: HashMap<String, String>,
-    /// Live control-session handle per group, shared with that group's
-    /// consumers.
-    controls: HashMap<String, Arc<GroupControl>>,
-    /// Zero-config authenticated account session (group-less config + sign-in).
-    account: Option<AccountSession>,
+    /// Joined/legacy sessions in config order, an account session last.
+    sessions: Vec<Session>,
     status: Arc<RuntimeStatus>,
+}
+
+impl Groups {
+    fn session(&self, name: &str) -> Option<&Session> {
+        self.sessions.iter().find(|session| session.name == name)
+    }
+
+    fn account(&self) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .find(|session| session.kind == SessionKind::Account)
+    }
+
+    fn has_account(&self) -> bool {
+        self.account().is_some()
+    }
 }
 
 /// Startup gate: the engine may run only if the control plane answers on the
@@ -595,24 +617,20 @@ async fn probe_control_plane(endpoint: &Endpoint, server_addr: &EndpointAddr) ->
 /// exposes direct-only services and waits.
 async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) -> Result<Groups> {
     let joined = config.group_credentials();
+    let status = RuntimeStatus::new(config.consume.iter().map(|c| c.name.clone()));
+    let mut sessions = Vec::with_capacity(joined.len() + 1);
 
-    let mut credentials = HashMap::new();
-    let mut scope_keys = HashMap::new();
-    let mut controls = HashMap::new();
     for cred in &joined {
         let name = cred.name().to_string();
         let scope_key = cred
             .scope_key()
             .map_err(|e| anyhow::anyhow!("derive scope_key for group {name:?}: {e}"))?;
-        controls.insert(name.clone(), GroupControl::new(&name, &scope_key));
-        scope_keys.insert(name.clone(), scope_key);
-        credentials.insert(name, cred.clone());
-    }
-
-    let status = RuntimeStatus::new(config.consume.iter().map(|c| c.name.clone()));
-    for cred in &joined {
-        let name = cred.name().to_string();
-        let scope_key = &scope_keys[&name];
+        let control = GroupControl::new(&name, &scope_key);
+        let kind = if cred.is_legacy() {
+            SessionKind::Legacy
+        } else {
+            SessionKind::Joined
+        };
         status
             .describe_group(
                 &name,
@@ -621,9 +639,16 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
                 } else {
                     "derived"
                 },
-                &meshly_core_common::group::redact_scope_key(scope_key),
+                &meshly_core_common::group::redact_scope_key(&scope_key),
             )
             .await;
+        sessions.push(Session {
+            name,
+            kind,
+            scope_key,
+            data_key: cred.data_key(),
+            control,
+        });
     }
 
     // Zero-config sign-in: with no `[[join]]` / `group_token`, a stored
@@ -631,32 +656,29 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
     // derives the account group (`u1:<sha256(sub)>`) from the verified token
     // and rejects that prefix in `Hello.group_token`, so the wire token is
     // empty; the derived scope is local only (status/debug).
-    let mut account = None;
     if joined.is_empty()
         && let Some(token) = auth.resolve()
         && let Ok(claims) = meshly_core_common::auth::decode_unverified_claims(&token)
     {
-        let scope_key = meshly_core_common::group::account_group_scope(&claims.sub);
-        let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
-        controls.insert(ACCOUNT_GROUP_NAME.to_string(), control.clone());
+        let derived_scope = meshly_core_common::group::account_group_scope(&claims.sub);
+        let control = GroupControl::new(ACCOUNT_GROUP_NAME, &derived_scope);
         status
             .describe_group(
                 ACCOUNT_GROUP_NAME,
                 "account",
-                &meshly_core_common::group::redact_scope_key(&scope_key),
+                &meshly_core_common::group::redact_scope_key(&derived_scope),
             )
             .await;
-        account = Some(AccountSession { control });
+        sessions.push(Session {
+            name: ACCOUNT_GROUP_NAME.to_string(),
+            kind: SessionKind::Account,
+            scope_key: String::new(),
+            data_key: None,
+            control,
+        });
     }
 
-    Ok(Groups {
-        joined,
-        credentials,
-        scope_keys,
-        controls,
-        account,
-        status,
-    })
+    Ok(Groups { sessions, status })
 }
 
 /// The router plus what each group's control session must register.
@@ -664,9 +686,71 @@ struct Providers {
     router: Router,
     /// Services scoped to each group, in config order.
     registrations: HashMap<String, Vec<ServiceRegistration>>,
-    /// Services that asked for a public uuid, grouped by the one group they
-    /// publish through.
-    publishes: HashMap<String, Vec<PublishRequest>>,
+}
+
+/// The group names a provider table entry registers into.
+///
+/// Config groups come from [`ClientConfig::provider_groups`]. A group-less
+/// provider on a signed-in client registers into the automatic account group,
+/// so other same-account nodes discover and subscribe to it through the
+/// server.
+fn provider_targets(config: &ClientConfig, groups: &Groups, declared: &[String]) -> Vec<String> {
+    let mut target = config.provider_groups(declared);
+    if target.is_empty() && groups.has_account() {
+        target = vec![ACCOUNT_GROUP_NAME.to_string()];
+    }
+    target
+}
+
+/// Map every provider table entry onto its target groups.
+///
+/// Shared by startup registration and the hot-login account path so the
+/// expose / static / ssh → `ServiceRegistration` mapping exists once.
+fn provider_registrations<F>(
+    config: &ClientConfig,
+    mut targets: F,
+) -> HashMap<String, Vec<ServiceRegistration>>
+where
+    F: FnMut(&[String]) -> Vec<String>,
+{
+    let mut registrations: HashMap<String, Vec<ServiceRegistration>> = HashMap::new();
+    let mut push = |groups: Vec<String>, name: &str, kind: &str, requires_service_secret: bool| {
+        for group in groups {
+            registrations
+                .entry(group)
+                .or_default()
+                .push(ServiceRegistration {
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                    requires_service_secret,
+                });
+        }
+    };
+    for e in &config.expose {
+        push(
+            targets(&e.groups),
+            &e.name,
+            "tcp",
+            e.shared_secret.is_some(),
+        );
+    }
+    for s in &config.static_services {
+        push(
+            targets(&s.groups),
+            &s.name,
+            "static",
+            s.shared_secret.is_some(),
+        );
+    }
+    for s in &config.ssh {
+        push(
+            targets(&s.groups),
+            &s.name,
+            "ssh",
+            s.shared_secret.is_some(),
+        );
+    }
+    registrations
 }
 
 /// Validate and wire every provider table onto the router.
@@ -681,8 +765,9 @@ async fn register_providers(
     endpoint: &Endpoint,
     server_node_id: EndpointId,
 ) -> Result<Providers> {
-    let mut registrations: HashMap<String, Vec<ServiceRegistration>> = HashMap::new();
-    let publishes: HashMap<String, Vec<PublishRequest>> = HashMap::new();
+    let registrations = provider_registrations(config, |declared| {
+        provider_targets(config, groups, declared)
+    });
 
     // Public endpoints: uuid publish was removed together with the `uuid`
     // schema field. The server-side publish protocol is kept for a future
@@ -694,41 +779,13 @@ async fn register_providers(
     let mut router_builder: RouterBuilder = Router::builder(endpoint.clone())
         .accept(alpn_control(), control_client::ControlResponseHandler);
 
-    let provider = |name: &str,
-                    declared_groups: &[String],
-                    explicit_secret: Option<&str>,
-                    kind: &str,
-                    entry: &mut HashMap<String, Vec<ServiceRegistration>>|
-     -> Vec<Vec<u8>> {
-        let mut target = config.provider_groups(declared_groups);
-        if target.is_empty() && groups.account.is_some() {
-            // A group-less provider that is signed in publishes into the
-            // automatic account group, so other same-account nodes discover
-            // and subscribe to it through the server.
-            target = vec![ACCOUNT_GROUP_NAME.to_string()];
-        }
-        let accepted = accepted_secrets(explicit_secret, &target, &groups.credentials);
-        for group in &target {
-            entry
-                .entry(group.clone())
-                .or_default()
-                .push(ServiceRegistration {
-                    name: name.to_string(),
-                    kind: kind.to_string(),
-                    requires_service_secret: explicit_secret.is_some(),
-                });
-        }
-        accepted
+    let provider = |declared_groups: &[String], explicit_secret: Option<&str>| -> Vec<Vec<u8>> {
+        let target = provider_targets(config, groups, declared_groups);
+        accepted_secrets(explicit_secret, &target, groups)
     };
 
     for e in &config.expose {
-        let accepted = provider(
-            &e.name,
-            &e.groups,
-            e.shared_secret.as_deref(),
-            "tcp",
-            &mut registrations,
-        );
+        let accepted = provider(&e.groups, e.shared_secret.as_deref());
         let spec = Arc::new(expose::ExposeSpec {
             name: e.name.clone(),
             local_addr: e.local_addr,
@@ -746,13 +803,7 @@ async fn register_providers(
         );
     }
     for s in &config.static_services {
-        let accepted = provider(
-            &s.name,
-            &s.groups,
-            s.shared_secret.as_deref(),
-            "static",
-            &mut registrations,
-        );
+        let accepted = provider(&s.groups, s.shared_secret.as_deref());
         let spec = Arc::new(static_http::StaticSpec {
             name: s.name.clone(),
             root_dir: s.root_dir.clone(),
@@ -772,13 +823,7 @@ async fn register_providers(
         );
     }
     for s in &config.ssh {
-        let accepted = provider(
-            &s.name,
-            &s.groups,
-            s.shared_secret.as_deref(),
-            "ssh",
-            &mut registrations,
-        );
+        let accepted = provider(&s.groups, s.shared_secret.as_deref());
         let spec = Arc::new(ssh::SshSpec {
             name: s.name.clone(),
             local_addr: s.local_addr,
@@ -800,7 +845,6 @@ async fn register_providers(
     Ok(Providers {
         router: router_builder.spawn(),
         registrations,
-        publishes,
     })
 }
 
@@ -827,33 +871,26 @@ fn spawn_control_loops(
     engine: &Engine<'_>,
     groups: &Groups,
     mut registrations: HashMap<String, Vec<ServiceRegistration>>,
-    mut publishes: HashMap<String, Vec<PublishRequest>>,
 ) -> JoinSet<()> {
     // Control loops live outside the consumer `JoinSet`: they get a bounded
-    // grace window on shutdown so a best-effort `Unpublish` can reach the
-    // server.
+    // grace window on shutdown.
     let mut control_tasks: JoinSet<()> = JoinSet::new();
-    for cred in &groups.joined {
-        let name = cred.name().to_string();
-        let control = groups
-            .controls
-            .get(&name)
-            .cloned()
-            .expect("every credential has a control handle");
+    for session in &groups.sessions {
+        if !matches!(session.kind, SessionKind::Joined | SessionKind::Legacy) {
+            continue;
+        }
+        let name = session.name.clone();
         control_tasks.spawn(control_loop(ControlContext {
             endpoint: engine.endpoint.clone(),
             server_addr: engine.server_addr_shared.clone(),
-            control,
+            control: session.control.clone(),
             registration: Registration {
-                scope_key: groups.scope_keys[&name].clone(),
+                scope_key: session.scope_key.clone(),
                 client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
                 node_label: node_label_for_this_host(),
                 services: registrations.remove(&name).unwrap_or_default(),
-                publishes: publishes.remove(&name).unwrap_or_default(),
             },
             group_name: name,
-            publish_disabled: Arc::new(AtomicBool::new(false)),
-            publish_failures: Arc::new(AtomicU32::new(0)),
             status: groups.status.clone(),
             events: engine.events.clone(),
             cancel: engine.cancel.clone(),
@@ -862,18 +899,9 @@ fn spawn_control_loops(
         }));
     }
 
-    if let Some(account) = &groups.account {
-        let name = account.control.name.clone();
-        let services = registrations.remove(&name).unwrap_or_default();
-        let publishes = publishes.remove(&name).unwrap_or_default();
-        spawn_account_control_loop(
-            &mut control_tasks,
-            engine,
-            groups,
-            account.control.clone(),
-            services,
-            publishes,
-        );
+    if let Some(account) = groups.account() {
+        let services = registrations.remove(&account.name).unwrap_or_default();
+        spawn_account_control_loop(&mut control_tasks, engine, groups, account, services);
     }
     control_tasks
 }
@@ -887,61 +915,26 @@ fn spawn_account_control_loop(
     control_tasks: &mut JoinSet<()>,
     engine: &Engine<'_>,
     groups: &Groups,
-    control: Arc<GroupControl>,
+    account: &Session,
     services: Vec<ServiceRegistration>,
-    publishes: Vec<PublishRequest>,
 ) {
     control_tasks.spawn(control_loop(ControlContext {
         endpoint: engine.endpoint.clone(),
         server_addr: engine.server_addr_shared.clone(),
-        control,
+        control: account.control.clone(),
         registration: Registration {
-            scope_key: String::new(),
+            scope_key: account.scope_key.clone(),
             client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
             node_label: node_label_for_this_host(),
             services,
-            publishes,
         },
-        group_name: ACCOUNT_GROUP_NAME.to_string(),
-        publish_disabled: Arc::new(AtomicBool::new(false)),
-        publish_failures: Arc::new(AtomicU32::new(0)),
+        group_name: account.name.clone(),
         status: groups.status.clone(),
         events: engine.events.clone(),
         cancel: engine.cancel.clone(),
         auth: engine.auth.clone(),
         config_edit: engine.config_edit.cloned(),
     }));
-}
-
-/// Provider registrations a group-less signed-in client publishes into its
-/// implicit account group.
-///
-/// `register_providers` builds these at startup when a token was already
-/// present; this mirrors that mapping for a login performed after startup.
-fn account_service_registrations(config: &ClientConfig) -> Vec<ServiceRegistration> {
-    let mut services = Vec::new();
-    for e in &config.expose {
-        services.push(ServiceRegistration {
-            name: e.name.clone(),
-            kind: "tcp".to_string(),
-            requires_service_secret: e.shared_secret.is_some(),
-        });
-    }
-    for s in &config.static_services {
-        services.push(ServiceRegistration {
-            name: s.name.clone(),
-            kind: "static".to_string(),
-            requires_service_secret: s.shared_secret.is_some(),
-        });
-    }
-    for s in &config.ssh {
-        services.push(ServiceRegistration {
-            name: s.name.clone(),
-            kind: "ssh".to_string(),
-            requires_service_secret: s.shared_secret.is_some(),
-        });
-    }
-    services
 }
 
 /// One `[[consume]]` / `[[ssh_forward]]` row, normalised.
@@ -1020,7 +1013,7 @@ async fn spawn_consumer_entry(
     groups: &Groups,
     reconnect: &consume::ReconnectConfig,
     tasks: &mut JoinSet<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let direct_provider = match entry.node_id {
         Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
             format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
@@ -1037,28 +1030,23 @@ async fn spawn_consumer_entry(
         // Direct node-to-node pairing needs no server session: an inert
         // control handle is kept only because `ConsumeState` shares one
         // type with group consumers.
-        let secret = entry.shared_secret.ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} {:?}: direct node_id requires an explicit shared_secret",
-                entry.table,
-                entry.name
-            )
-        })?;
-        (
-            GroupControl::new("direct", ""),
-            secret.as_bytes().to_vec(),
-            "direct".to_string(),
-        )
+        let session = Session {
+            name: "direct".to_string(),
+            kind: SessionKind::Direct,
+            scope_key: String::new(),
+            data_key: None,
+            control: GroupControl::new("direct", ""),
+        };
+        let secret = resolve_consumer_secret(&session, entry.shared_secret)
+            .with_context(|| format!("{} {:?}", entry.table, entry.name))?;
+        (session.control, secret, session.name)
     } else {
         // A group-less consumer uses the automatic account group when
         // signed in; otherwise there is no control session and it stays
         // deferred (no listener).
-        let resolved = config.consumer_group(entry.group).or_else(|| {
-            groups
-                .account
-                .as_ref()
-                .map(|account| account.control.name.clone())
-        });
+        let resolved = config
+            .consumer_group(entry.group)
+            .or_else(|| groups.account().map(|account| account.name.clone()));
         let Some(group_name) = resolved else {
             groups
                 .status
@@ -1069,10 +1057,10 @@ async fn spawn_consumer_entry(
                     Some("not started: no control session (add [[join]] or sign in)"),
                 )
                 .await;
-            return Ok(());
+            return Ok(true);
         };
-        let Some(control) = groups.controls.get(&group_name).cloned() else {
-            if groups.controls.is_empty() {
+        let Some(session) = groups.session(&group_name) else {
+            if groups.sessions.is_empty() {
                 groups
                     .status
                     .set_consumer_state(
@@ -1082,7 +1070,7 @@ async fn spawn_consumer_entry(
                         Some("not started: no control session (add [[join]] or sign in)"),
                     )
                     .await;
-                return Ok(());
+                return Ok(true);
             }
             anyhow::bail!(
                 "{} {:?}: unknown group {group_name:?}",
@@ -1090,9 +1078,8 @@ async fn spawn_consumer_entry(
                 entry.name
             );
         };
-        let secret =
-            resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
-        (control, secret, group_name)
+        let secret = resolve_consumer_secret(session, entry.shared_secret)?;
+        (session.control.clone(), secret, group_name)
     };
 
     groups
@@ -1124,35 +1111,42 @@ async fn spawn_consumer_entry(
             warn!(service = %name, err = %e, "consumer task ended");
         }
     });
-    Ok(())
+    Ok(false)
 }
 
 /// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
+///
+/// The returned names are the entries that stayed deferred for lack of a
+/// control session, so a hot login only needs to start those again.
 async fn spawn_consumers(
     config: &ClientConfig,
     engine: &Engine<'_>,
     groups: &Groups,
-) -> Result<JoinSet<()>> {
+) -> Result<(JoinSet<()>, Vec<String>)> {
     let reconnect = consumer_reconnect_config(config);
     let mut tasks = JoinSet::new();
+    let mut deferred = Vec::new();
     for entry in consumer_entries(config) {
-        spawn_consumer_entry(entry, config, engine, groups, &reconnect, &mut tasks).await?;
+        let name = entry.name.to_string();
+        if spawn_consumer_entry(entry, config, engine, groups, &reconnect, &mut tasks).await? {
+            deferred.push(name);
+        }
     }
-    Ok(tasks)
+    Ok((tasks, deferred))
 }
 
-/// Spawn the group-less consumers that were deferred until a login appeared
-/// while the engine was already running. Only non-direct entries with no
-/// configured group belong to the implicit account group.
-async fn spawn_account_consumers(
+/// Spawn the consumers that were deferred at startup once a hot login creates
+/// the account session.
+async fn spawn_deferred_consumers(
     config: &ClientConfig,
     engine: &Engine<'_>,
     groups: &Groups,
+    deferred: &[String],
     tasks: &mut JoinSet<()>,
 ) -> Result<()> {
     let reconnect = consumer_reconnect_config(config);
     for entry in consumer_entries(config) {
-        if entry.node_id.is_some() || config.consumer_group(entry.group).is_some() {
+        if !deferred.iter().any(|name| name == entry.name) {
             continue;
         }
         spawn_consumer_entry(entry, config, engine, groups, &reconnect, tasks).await?;
@@ -1163,7 +1157,7 @@ async fn spawn_account_consumers(
 /// Tear the engine down in the one order that does not strand a stream.
 ///
 /// Consumers go first (they hold streams on the endpoint), then the control
-/// loops get a bounded window to withdraw public endpoints, and only then does
+/// loops get a bounded window to finish in-flight frames, and only then does
 /// the router drop the connections.
 async fn shutdown_engine(
     tasks: &mut JoinSet<()>,
@@ -1177,10 +1171,9 @@ async fn shutdown_engine(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 
-    // Give the control loops a bounded window to withdraw public endpoints
-    // (`Unpublish`). Past the deadline we abort them and let
-    // `router.shutdown()` close the connections, which makes the server GC
-    // the published endpoints anyway.
+    // Give the control loops a bounded window to finish in-flight frames.
+    // Past the deadline we abort them and let `router.shutdown()` close the
+    // connections, which makes the server release the session anyway.
     let grace = tokio::time::sleep(Duration::from_secs(2));
     tokio::pin!(grace);
     loop {
@@ -1350,13 +1343,16 @@ async fn run_inner(
     let Providers {
         router,
         registrations,
-        publishes,
     } = register_providers(&config, &groups, &endpoint, server_node_id).await?;
 
     info!(
         node_id = %node_id,
         server = %server_node_id.fmt_short(),
-        groups = groups.joined.len(),
+        groups = groups
+            .sessions
+            .iter()
+            .filter(|session| matches!(session.kind, SessionKind::Joined | SessionKind::Legacy))
+            .count(),
         exposes = config.expose.len(),
         static_services = config.static_services.len(),
         ssh = config.ssh.len(),
@@ -1383,19 +1379,13 @@ async fn run_inner(
         config_edit: config_edit.as_ref(),
     };
 
-    let mut control_tasks = spawn_control_loops(&engine, &groups, registrations, publishes);
+    let mut control_tasks = spawn_control_loops(&engine, &groups, registrations);
     let mut command_controls: Vec<Arc<GroupControl>> = groups
-        .joined
+        .sessions
         .iter()
-        .filter_map(|cred| {
-            let name = cred.name().to_string();
-            groups.controls.get(&name).cloned()
-        })
+        .map(|session| session.control.clone())
         .collect();
-    if let Some(account) = &groups.account {
-        command_controls.push(account.control.clone());
-    }
-    let mut tasks = spawn_consumers(&config, &engine, &groups).await?;
+    let (mut tasks, deferred_consumers) = spawn_consumers(&config, &engine, &groups).await?;
 
     // One snapshot per actual state change, plus the initial state.
     tasks.spawn(watch_status(
@@ -1446,8 +1436,7 @@ async fn run_inner(
             biased;
             _ = cancel.cancelled() => break,
             _ = account_login_tick.tick(),
-                if groups.joined.is_empty()
-                    && groups.account.is_none()
+                if groups.sessions.is_empty()
                     && matches!(auth, AuthCredential::File(_)) =>
             {
                 let token = auth.resolve();
@@ -1461,9 +1450,6 @@ async fn run_inner(
                             meshly_core_common::group::account_group_scope(&claims.sub);
                         let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
                         groups
-                            .controls
-                            .insert(ACCOUNT_GROUP_NAME.to_string(), control.clone());
-                        groups
                             .status
                             .describe_group(
                                 ACCOUNT_GROUP_NAME,
@@ -1471,20 +1457,39 @@ async fn run_inner(
                                 &meshly_core_common::group::redact_scope_key(&scope_key),
                             )
                             .await;
-                        groups.account = Some(AccountSession {
+                        groups.sessions.push(Session {
+                            name: ACCOUNT_GROUP_NAME.to_string(),
+                            kind: SessionKind::Account,
+                            scope_key: String::new(),
+                            data_key: None,
                             control: control.clone(),
                         });
-                        command_controls.push(control.clone());
+                        command_controls.push(control);
+                        let mut registrations =
+                            provider_registrations(&config, |_: &[String]| {
+                                vec![ACCOUNT_GROUP_NAME.to_string()]
+                            });
+                        let services = registrations
+                            .remove(ACCOUNT_GROUP_NAME)
+                            .unwrap_or_default();
+                        let account = groups
+                            .account()
+                            .expect("account session was just added");
                         spawn_account_control_loop(
                             &mut control_tasks,
                             &engine,
                             &groups,
-                            control,
-                            account_service_registrations(&config),
-                            Vec::new(),
+                            account,
+                            services,
                         );
-                        if let Err(e) =
-                            spawn_account_consumers(&config, &engine, &groups, &mut tasks).await
+                        if let Err(e) = spawn_deferred_consumers(
+                            &config,
+                            &engine,
+                            &groups,
+                            &deferred_consumers,
+                            &mut tasks,
+                        )
+                        .await
                         {
                             warn!(err = %e, "failed to start account consumers after login");
                         }
@@ -1634,41 +1639,49 @@ async fn run_config_edit_command(
 fn accepted_secrets(
     explicit: Option<&str>,
     target_groups: &[String],
-    credentials: &HashMap<String, GroupCredential>,
+    groups: &Groups,
 ) -> Vec<Vec<u8>> {
     if let Some(secret) = explicit {
         return vec![secret.as_bytes().to_vec()];
     }
     target_groups
         .iter()
-        .filter_map(|name| credentials.get(name).and_then(|c| c.data_key()))
+        .filter_map(|name| groups.session(name).and_then(|session| session.data_key))
         .map(|key| key.to_vec())
         .collect()
 }
 
-/// The HMAC secret a consumer uses for a service in `group_name`.
+/// The HMAC secret a consumer uses for a service in `session`.
 ///
-/// An explicit `shared_secret` wins; otherwise the group `data_key` is the
-/// default. A legacy token group has no `data_key`, so a missing secret there
-/// is a config error (`validate_client` already rejects it).
-fn resolve_consumer_secret(
-    credentials: &HashMap<String, GroupCredential>,
-    group_name: &str,
-    explicit: Option<&str>,
-) -> Result<Vec<u8>> {
+/// An explicit `shared_secret` wins; otherwise the session `data_key` is the
+/// default. Legacy, account and direct sessions have no `data_key`, so a
+/// missing secret there is a config error.
+fn resolve_consumer_secret(session: &Session, explicit: Option<&str>) -> Result<Vec<u8>> {
     if let Some(secret) = explicit {
         return Ok(secret.as_bytes().to_vec());
     }
-    credentials
-        .get(group_name)
-        .and_then(|c| c.data_key())
-        .map(|key| key.to_vec())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "group {group_name:?} has no data_key (legacy group_token); \
-                 set an explicit shared_secret on the consumer"
-            )
-        })
+    if let Some(key) = session.data_key {
+        return Ok(key.to_vec());
+    }
+    let message = match session.kind {
+        SessionKind::Legacy => format!(
+            "group {:?} has no data_key (legacy group_token); \
+             set an explicit shared_secret on the consumer",
+            session.name
+        ),
+        SessionKind::Account => format!(
+            "group {:?} has no data_key (account session); \
+             set an explicit shared_secret on the consumer",
+            session.name
+        ),
+        SessionKind::Direct => "direct node_id requires an explicit shared_secret".to_string(),
+        SessionKind::Joined => format!(
+            "group {:?} has no data_key (joined session); \
+             set an explicit shared_secret on the consumer",
+            session.name
+        ),
+    };
+    Err(anyhow::anyhow!(message))
 }
 
 /// A human-readable label for this node, used in `Discover` results.

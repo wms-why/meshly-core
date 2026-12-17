@@ -254,9 +254,8 @@ codes. Nothing else. New engine behaviour goes in the library, never in
 `main.rs`.
 
 Inside `crates/client` the two halves of a provider are separate modules:
-`control_client` owns the control plane (session, `Registration`,
-`PublishRequest`, and the per-group control loop) while `expose` owns only the
-TCP provider handler. `lib.rs::run_inner` is then a short sequence —
+`control_client` owns the control plane (session, `Registration`, and the
+per-group control loop) while `expose` owns only the TCP provider handler. `lib.rs::run_inner` is then a short sequence —
 `init_groups` → `register_providers` → `spawn_control_loops` →
 `spawn_consumers` → `shutdown_engine` — with no policy of its own.
 
@@ -277,8 +276,7 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   emitted once per actual change (`RuntimeStatus::changed()`), never on a
   timer.
 - Public for embedders: `RuntimeStatus` / `RuntimeSnapshot` /
-  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus` /
-  `PublisherState` / `PublisherStatus`,
+  `ControlState` / `ControlStatus` / `ConsumerState` / `ConsumerStatus`,
   `status::{ClientState, state_file_path, state_file_path_for_identity,
   read_state}`, `pair::{decode, decode_image, PairingPayload, PairError}`
   (`decode_image` and the QR renderers live behind `pair-image`), and
@@ -297,8 +295,8 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   `status::state_file_path_for_identity` from an explicit key.
   `run_with_auth_and_config_path` exists only to record which TOML the process
   used; a `None` path still writes the file.
-- **`RuntimeSnapshot` grows.** It gained `publishers` and then `groups`
-  (per-group control state + discovered peers). `control` is an aggregate for
+- **`RuntimeSnapshot` grows.** It gained `groups` (per-group control state
+  + discovered peers). `control` is an aggregate for
   embedders that predate multi-group support: `Registered` only when every
   joined group is registered. A future field is another source-level break for
   an embedder building the struct with an exhaustive literal.

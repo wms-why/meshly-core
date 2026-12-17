@@ -84,32 +84,6 @@ pub struct ControlStatus {
     pub last_error: Option<String>,
 }
 
-/// State of one public (`uuid`) endpoint requested by this client.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PublisherState {
-    /// Declared in the config, not yet acknowledged by the server.
-    #[default]
-    Pending,
-    /// `PublishOk` received; `public_url` is live.
-    Published,
-    /// The server refused (old server, uuid collision, ...). Group access is
-    /// unaffected.
-    Failed,
-}
-
-/// Status of one public endpoint, keyed by service name.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PublisherStatus {
-    pub state: PublisherState,
-    /// The uuid from the config. This is the client's own endpoint, so
-    /// showing it in `--status` is fine (unlike the server audit log).
-    pub uuid: Option<String>,
-    /// Authoritative URL from the server's `PublishOk`.
-    pub public_url: Option<String>,
-    pub last_error: Option<String>,
-}
-
 /// One online peer in the same group, as reported by the server's
 /// `Discover` capability.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -242,7 +216,6 @@ pub struct RuntimeStatus {
     control: RwLock<ControlStatus>,
     groups: RwLock<BTreeMap<String, GroupStatus>>,
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
-    publishers: RwLock<BTreeMap<String, PublisherStatus>>,
     auth: RwLock<AuthStatus>,
     /// How the control plane was resolved; written once at startup.
     control_plane: RwLock<ControlPlaneStatus>,
@@ -267,7 +240,6 @@ impl RuntimeStatus {
             control: RwLock::new(ControlStatus::default()),
             groups: RwLock::new(BTreeMap::new()),
             consumers: RwLock::new(consumers),
-            publishers: RwLock::new(BTreeMap::new()),
             auth: RwLock::new(AuthStatus::default()),
             control_plane: RwLock::new(ControlPlaneStatus::default()),
             changed: Notify::new(),
@@ -289,7 +261,6 @@ impl RuntimeStatus {
             control: self.control.read().await.clone(),
             groups: self.groups.read().await.clone(),
             consumers: self.consumers.read().await.clone(),
-            publishers: self.publishers.read().await.clone(),
             auth: self.auth.read().await.clone(),
             control_plane: self.control_plane.read().await.clone(),
         }
@@ -383,42 +354,6 @@ impl RuntimeStatus {
     pub async fn set_group_peers(&self, name: &str, peers: Vec<PeerStatus>) {
         let mut g = self.groups.write().await;
         g.entry(name.to_string()).or_default().peers = peers;
-        drop(g);
-        self.touch();
-    }
-
-    /// Record a service that the config marked with a `uuid`, before the
-    /// first `Publish` attempt.
-    pub async fn describe_publisher(&self, name: &str, uuid: &str) {
-        let mut g = self.publishers.write().await;
-        let entry = g.entry(name.to_string()).or_default();
-        entry.uuid = Some(uuid.to_string());
-        entry.state = PublisherState::Pending;
-        entry.last_error = None;
-        drop(g);
-        self.touch();
-    }
-
-    /// The server accepted the publish; `url` is the authoritative public
-    /// address. Repeats after a control-plane reconnect with the same URL.
-    pub async fn set_publisher_url(&self, name: &str, url: &str) {
-        let mut g = self.publishers.write().await;
-        let entry = g.entry(name.to_string()).or_default();
-        entry.state = PublisherState::Published;
-        entry.public_url = Some(url.to_string());
-        entry.last_error = None;
-        drop(g);
-        self.touch();
-    }
-
-    /// The server refused (or could not be reached). Non-fatal by design:
-    /// the service remains usable through the group.
-    pub async fn set_publisher_error(&self, name: &str, err: &str) {
-        let mut g = self.publishers.write().await;
-        let entry = g.entry(name.to_string()).or_default();
-        entry.state = PublisherState::Failed;
-        entry.public_url = None;
-        entry.last_error = Some(err.to_string());
         drop(g);
         self.touch();
     }
@@ -520,9 +455,6 @@ pub struct RuntimeSnapshot {
     /// is described before its first connection attempt.
     pub groups: BTreeMap<String, GroupStatus>,
     pub consumers: BTreeMap<String, ConsumerStatus>,
-    /// Public (`uuid`) endpoints requested by this client, keyed by service
-    /// name. Empty for a client that never set `uuid`.
-    pub publishers: BTreeMap<String, PublisherStatus>,
     /// Managed-auth sign-in / entitlement status; default `signed_in: false`.
     pub auth: AuthStatus,
 }
@@ -1501,16 +1433,6 @@ mod tests {
                 },
             )]
             .into(),
-            publishers: [(
-                "web".to_string(),
-                PublisherStatus {
-                    state: PublisherState::Published,
-                    uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_string()),
-                    public_url: Some("https://web.example".to_string()),
-                    last_error: None,
-                },
-            )]
-            .into(),
             ..Default::default()
         };
         let state = ClientState {
@@ -1583,34 +1505,6 @@ mod tests {
         assert!(rt.snapshot().await.control.last_registered_at_ms.is_some());
         rt.record_heartbeat().await;
         assert!(rt.snapshot().await.control.last_heartbeat_at_ms.is_some());
-    }
-
-    #[tokio::test]
-    async fn publisher_transitions_are_reported() {
-        let rt = RuntimeStatus::new(std::iter::empty());
-        rt.describe_publisher("web", "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70")
-            .await;
-        let p = &rt.snapshot().await.publishers["web"];
-        assert_eq!(p.state, PublisherState::Pending);
-        assert_eq!(
-            p.uuid.as_deref(),
-            Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70")
-        );
-        assert!(p.public_url.is_none());
-
-        rt.set_publisher_url("web", "https://web.example").await;
-        let p = &rt.snapshot().await.publishers["web"];
-        assert_eq!(p.state, PublisherState::Published);
-        assert_eq!(p.public_url.as_deref(), Some("https://web.example"));
-        assert!(p.last_error.is_none());
-
-        // A later refusal clears the URL: the endpoint is no longer live.
-        rt.set_publisher_error("web", "uuid is already in use")
-            .await;
-        let p = &rt.snapshot().await.publishers["web"];
-        assert_eq!(p.state, PublisherState::Failed);
-        assert!(p.public_url.is_none());
-        assert!(p.last_error.as_deref().unwrap_or("").contains("uuid"));
     }
 
     #[tokio::test]

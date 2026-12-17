@@ -34,7 +34,6 @@ fn registration(services: &[&str]) -> Registration {
                 requires_service_secret: false,
             })
             .collect(),
-        publishes: Vec::new(),
     }
 }
 
