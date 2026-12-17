@@ -85,10 +85,15 @@ tables, because `toml` cannot emit a bare key after a table header.
   may coexist.
 - `meshly-core-client id` — print or generate this host's iroh NodeID.
 - `meshly-core-client pair` — emit a pairing QR for one published service, or
-  read one back. Group configs carry the legacy group token + secret; a
-  group-less provider emits a direct invite (`direct = true`, `srv` is the
-  provider's own NodeID, no control plane or group) that imports as a
-  `[[consume]]` with `node_id`.
+  read one back. A `[[join]]` config emits a `group` + `password` service
+  invite (`--group` selects when several groups are joined); a legacy
+  `group_token` config keeps the legacy token + secret shape; a group-less
+  provider emits a direct invite (`direct = true`, `srv` is the provider's own
+  NodeID, no control plane or group) carrying `--addr` / `--relay-url` dial
+  hints (relay defaults to `[server].relay_url`) that imports as
+  `[[consume]]` / `[[ssh_forward]]` with `node_id`, `addrs` and `relay_url`.
+  `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`, absent = `tcp`);
+  `import` picks `[[ssh_forward]]` for `ssh` and `[[consume]]` otherwise.
 - `meshly-core-client import <code|file|->` — apply an invite code to
   `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
   stdin. One code can carry the control plane, a group and a service, so this
@@ -546,13 +551,16 @@ bridge):
   `ServiceInvite.direct`) does not use the control plane: it does not register,
   has no group session and never falls back to relay. It **still needs address
   discovery**, defaulting to n0 or a configured relay; `[[consume]]` /
-  `[[ssh_forward]]` accept optional `addrs` / `relay_url` dial hints, which a
-  pairing code (`ServiceInvite`) may carry too. A direct consumer makes a
-  single dial attempt and returns its error (no six-attempt backoff retry);
-  retries are left to the next local connection. `group` and `node_id` are
-  mutually exclusive and a direct consumer requires an explicit
-  `shared_secret`. Direct entries bypass group resolution even in multi-group
-  configs.
+  `[[ssh_forward]]` accept optional `addrs` / `relay_url` dial hints (only
+  valid together with `node_id`), which a pairing code (`ServiceInvite`) may
+  carry as `ServiceInvite.addrs` / `ServiceInvite.relay` (only when
+  `direct = true`). `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
+  absent = `tcp`); `import` picks `[[ssh_forward]]` for `ssh` and `[[consume]]`
+  otherwise. A direct consumer makes a single dial attempt and returns its
+  error (no six-attempt backoff retry); retries are left to the next local
+  connection. `group` and `node_id` are mutually exclusive and a direct
+  consumer requires an explicit `shared_secret`. Direct entries bypass group
+  resolution even in multi-group configs.
 
 ### Planned config table convergence
 

@@ -130,6 +130,8 @@ fn ssh_forward_state(
             local_bind: "127.0.0.1:0".parse().unwrap(),
             shared_secret: TEST_SECRET.to_vec(),
             provider_node_id: None,
+            provider_addrs: Vec::new(),
+            provider_relay: None,
         },
         server_addr: ServerAddrCell::new(
             ResolvedServerTarget {

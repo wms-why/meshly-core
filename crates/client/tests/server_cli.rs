@@ -122,6 +122,9 @@ fn service_code(srv: &str, group: &str, service: &str, bind: Option<&str>) -> St
         sec: Some(SERVICE_SECRET.to_string()),
         bind: bind.map(str::to_string),
         label: None,
+        kind: None,
+        addrs: Vec::new(),
+        relay: None,
     }))
     .expect("encode service code")
 }

@@ -38,8 +38,12 @@
 //! code would make every re-pairing necessary after an application restart.
 //! Consumers fetch those through the tunnel once it is up.
 
+use std::net::SocketAddr;
+
+use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use meshly_core_common::config::ClientConfig;
 use meshly_core_common::invite::{
     self, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError, InvitePayload, ServiceInvite,
 };
@@ -100,6 +104,15 @@ pub struct PairingPayload {
     /// Free-text hint for the human scanning, e.g. `"macbook dsh"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Advisory service kind: `"tcp"` / `"ssh"` / `"static"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Direct dial hints for the provider; only valid with `direct`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Custom relay URL for the direct dial; only valid with `direct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 /// Why a payload or a QR code could not be produced or read.
@@ -173,6 +186,19 @@ impl PairingPayload {
         bind: Option<String>,
         label: Option<String>,
     ) -> Result<Self, PairError> {
+        Self::new_with_kind(srv, grp, svc, sec, bind, label, None)
+    }
+
+    /// Like [`Self::new`], plus the advisory service `kind`.
+    pub fn new_with_kind(
+        srv: impl Into<String>,
+        grp: impl Into<String>,
+        svc: impl Into<String>,
+        sec: impl Into<String>,
+        bind: Option<String>,
+        label: Option<String>,
+        kind: Option<&str>,
+    ) -> Result<Self, PairError> {
         let payload = Self {
             v: PAYLOAD_VERSION,
             srv: srv.into(),
@@ -182,6 +208,9 @@ impl PairingPayload {
             sec: sec.into(),
             bind,
             label,
+            kind: kind.map(str::to_string),
+            addrs: Vec::new(),
+            relay: None,
         };
         payload.validate()?;
         Ok(payload)
@@ -196,6 +225,22 @@ impl PairingPayload {
         bind: Option<String>,
         label: Option<String>,
     ) -> Result<Self, PairError> {
+        Self::new_direct_with_hints(provider, svc, sec, bind, label, None, Vec::new(), None)
+    }
+
+    /// Build a direct pairing that also carries the advisory service `kind`
+    /// and the provider's direct dial hints (`addrs` / `relay`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_direct_with_hints(
+        provider: impl Into<String>,
+        svc: impl Into<String>,
+        sec: impl Into<String>,
+        bind: Option<String>,
+        label: Option<String>,
+        kind: Option<&str>,
+        addrs: Vec<SocketAddr>,
+        relay: Option<String>,
+    ) -> Result<Self, PairError> {
         let payload = Self {
             v: PAYLOAD_VERSION,
             srv: provider.into(),
@@ -205,13 +250,16 @@ impl PairingPayload {
             sec: sec.into(),
             bind,
             label,
+            kind: kind.map(str::to_string),
+            addrs,
+            relay,
         };
         payload.validate()?;
         Ok(payload)
     }
 
     /// The invite payload this pairing code stands for.
-    fn as_invite(&self) -> InvitePayload {
+    pub fn as_invite(&self) -> InvitePayload {
         InvitePayload::Service(ServiceInvite {
             v: self.v,
             srv: self.srv.clone(),
@@ -228,6 +276,9 @@ impl PairingPayload {
             sec: Some(self.sec.clone()),
             bind: self.bind.clone(),
             label: self.label.clone(),
+            kind: self.kind.clone(),
+            addrs: self.addrs.clone(),
+            relay: self.relay.clone(),
         })
     }
 
@@ -278,6 +329,9 @@ impl PairingPayload {
                 sec,
                 bind: service.bind,
                 label: service.label,
+                kind: service.kind,
+                addrs: service.addrs,
+                relay: service.relay,
             });
         }
         // A `group` + `password` code describes a derived credential, which
@@ -298,6 +352,9 @@ impl PairingPayload {
             sec,
             bind: service.bind,
             label: service.label,
+            kind: service.kind,
+            addrs: service.addrs,
+            relay: service.relay,
         })
     }
 
@@ -308,39 +365,54 @@ impl PairingPayload {
     /// a web page — which is exactly how the DSH plugin shows it.
     #[cfg(feature = "pair-image")]
     pub fn to_svg(&self) -> Result<String, PairError> {
-        let text = self.encode()?;
-        let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
-        Ok(code
-            .render::<qrcode::render::svg::Color<'_>>()
-            .min_dimensions(256, 256)
-            .quiet_zone(true)
-            .build())
+        render_svg_text(&self.encode()?)
     }
 
     /// Render this payload as half-block Unicode, for terminals.
     #[cfg(feature = "pair-image")]
     pub fn to_ansi(&self) -> Result<String, PairError> {
-        let text = self.encode()?;
-        let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
-        Ok(code
-            .render::<qrcode::render::unicode::Dense1x2>()
-            .quiet_zone(true)
-            .build())
+        render_ansi_text(&self.encode()?)
     }
 
     /// Render this payload as a raster image, for callers that cannot use SVG —
     /// a camera preview, a PNG written next to a log, an encode→decode test.
     #[cfg(feature = "pair-image")]
     pub fn to_image(&self) -> Result<image::DynamicImage, PairError> {
-        let text = self.encode()?;
-        let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
-        let buffer: image::ImageBuffer<image::Luma<u8>, Vec<u8>> = code
-            .render::<image::Luma<u8>>()
-            .quiet_zone(true)
-            .min_dimensions(256, 256)
-            .build();
-        Ok(image::DynamicImage::ImageLuma8(buffer))
+        render_image_text(&self.encode()?)
     }
+}
+
+/// Render an already-encoded invite string as a standalone SVG document.
+#[cfg(feature = "pair-image")]
+pub fn render_svg_text(text: &str) -> Result<String, PairError> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
+    Ok(code
+        .render::<qrcode::render::svg::Color<'_>>()
+        .min_dimensions(256, 256)
+        .quiet_zone(true)
+        .build())
+}
+
+/// Render an already-encoded invite string as half-block Unicode.
+#[cfg(feature = "pair-image")]
+pub fn render_ansi_text(text: &str) -> Result<String, PairError> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
+    Ok(code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build())
+}
+
+/// Render an already-encoded invite string as a raster image.
+#[cfg(feature = "pair-image")]
+pub fn render_image_text(text: &str) -> Result<image::DynamicImage, PairError> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), ERROR_CORRECTION)?;
+    let buffer: image::ImageBuffer<image::Luma<u8>, Vec<u8>> = code
+        .render::<image::Luma<u8>>()
+        .quiet_zone(true)
+        .min_dimensions(256, 256)
+        .build();
+    Ok(image::DynamicImage::ImageLuma8(buffer))
 }
 
 /// Decode a pairing payload from a pasted payload string.
@@ -377,6 +449,168 @@ pub fn decode_image_text(bytes: &[u8]) -> Result<String, PairError> {
     Err(PairError::NoQr)
 }
 
+/// Build the service invite `meshly-core-client pair show` emits for one
+/// published service.
+///
+/// The credential shape follows the config: a group-less config gets a direct
+/// node-to-node invite for this host's NodeID, a legacy `group_token` config
+/// keeps the legacy token shape, and a `[[join]]` config gets a
+/// `group` + `password` service invite for the selected join entry.
+#[allow(clippy::too_many_arguments)]
+pub fn invite_for_published_service(
+    cfg: &ClientConfig,
+    wanted_service: Option<&str>,
+    bind: Option<String>,
+    label: Option<String>,
+    group: Option<&str>,
+    addrs: Vec<SocketAddr>,
+    relay_url: Option<String>,
+) -> anyhow::Result<InvitePayload> {
+    let (svc, sec, kind) = find_published(cfg, wanted_service)?;
+
+    if cfg.group_credentials().is_empty() {
+        // Group-less config: a direct node-to-node pairing. `srv` is replaced
+        // by this provider host's own NodeID; the provider's `shared_secret`
+        // is mandatory in this mode.
+        let provider = crate::node_id(cfg.common.identity_path.as_deref())?;
+        let relay = relay_url.or_else(|| cfg.resolved_server_target().relay_url);
+        let payload = PairingPayload::new_direct_with_hints(
+            provider,
+            svc,
+            sec,
+            bind,
+            label,
+            Some(kind),
+            addrs,
+            relay,
+        )
+        .context("build direct pairing payload")?;
+        return Ok(payload.as_invite());
+    }
+
+    let srv = resolved_control_server_node_id(cfg)?;
+
+    if cfg.join.is_empty() {
+        // Legacy `group_token` config: keep the old shape, carrying `kind`.
+        let grp = cfg.group_token.clone().ok_or_else(|| {
+            anyhow!("config uses [[join]]; pairing requires a `group_token` or a [[join]] entry")
+        })?;
+        let payload = PairingPayload::new_with_kind(srv, grp, svc, sec, bind, label, Some(kind))
+            .context("build pairing payload")?;
+        return Ok(payload.as_invite());
+    }
+
+    // `[[join]]` config: a service invite carrying `group` + `password` for
+    // the selected join entry.
+    let join = select_join(cfg, group)?;
+    let payload = InvitePayload::Service(ServiceInvite {
+        v: INVITE_SCHEMA_VERSION,
+        srv,
+        direct: false,
+        url: None,
+        group: Some(join.name.clone()),
+        password: Some(join.password.clone()),
+        grp: None,
+        svc,
+        sec: Some(sec),
+        bind,
+        label,
+        kind: Some(kind.to_string()),
+        addrs: Vec::new(),
+        relay: None,
+    });
+    payload
+        .validate()
+        .map_err(from_invite_error)
+        .context("build pairing payload")?;
+    Ok(payload)
+}
+
+fn resolved_control_server_node_id(cfg: &ClientConfig) -> anyhow::Result<String> {
+    cfg.resolved_server_target().node_id.ok_or_else(|| {
+        anyhow!(
+            "config names no control-plane NodeID; pairing needs one. Set `[server].node_id` \
+             (or the legacy top-level `server_node_id`) to the value printed by \
+             `meshly-core-server id`"
+        )
+    })
+}
+
+fn select_join<'a>(
+    cfg: &'a ClientConfig,
+    wanted: Option<&str>,
+) -> anyhow::Result<&'a meshly_core_common::config::JoinGroupConfig> {
+    if cfg.join.len() == 1 && wanted.is_none() {
+        return Ok(&cfg.join[0]);
+    }
+    let names = cfg
+        .join
+        .iter()
+        .map(|j| j.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    match wanted {
+        Some(name) => cfg.join.iter().find(|j| j.name == name).ok_or_else(|| {
+            anyhow!("no [[join]] group named {name:?} in this config (declared: {names})")
+        }),
+        None => bail!(
+            "config joins {} groups ({names}); pass --group to choose one",
+            cfg.join.len()
+        ),
+    }
+}
+
+/// Resolve `(service, shared_secret, kind)` from whichever provider table
+/// declares it. `kind` is `"tcp"` for `[[expose]]`, `"static"` for
+/// `[[static]]` and `"ssh"` for `[[ssh]]`.
+fn find_published(
+    cfg: &ClientConfig,
+    wanted: Option<&str>,
+) -> anyhow::Result<(String, String, &'static str)> {
+    let mut found: Vec<(String, Option<String>, &'static str)> = Vec::new();
+    for e in &cfg.expose {
+        found.push((e.name.clone(), e.shared_secret.clone(), "tcp"));
+    }
+    for s in &cfg.static_services {
+        found.push((s.name.clone(), s.shared_secret.clone(), "static"));
+    }
+    for s in &cfg.ssh {
+        found.push((s.name.clone(), s.shared_secret.clone(), "ssh"));
+    }
+    // A service without an explicit `shared_secret` authenticates consumers
+    // with the group `data_key`, which cannot be embedded in a pairing code.
+    let found: Vec<(String, String, &'static str)> = found
+        .into_iter()
+        .map(|(name, secret, kind)| {
+            secret.map(|s| (name.clone(), s, kind)).ok_or_else(|| {
+                anyhow!(
+                    "service {name:?} has no explicit shared_secret; it uses the group \
+                     data_key and cannot be paired with a QR code"
+                )
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    match wanted {
+        Some(name) => found
+            .into_iter()
+            .find(|(n, _, _)| n == name)
+            .ok_or_else(|| anyhow!("no published service named {name:?} in this config")),
+        None => match found.len() {
+            1 => Ok(found.into_iter().next().expect("length checked")),
+            0 => bail!("config publishes no services, so there is nothing to pair"),
+            n => bail!(
+                "config publishes {n} services ({}); pass --service to choose one",
+                found
+                    .iter()
+                    .map(|(name, _, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +645,49 @@ mod tests {
         let decoded = PairingPayload::decode(&text).unwrap();
         assert_eq!(decoded, payload);
         assert!(decoded.direct);
+    }
+
+    #[test]
+    fn direct_with_hints_round_trips() {
+        let addrs = vec!["203.0.113.9:4433".parse::<SocketAddr>().unwrap()];
+        let payload = PairingPayload::new_direct_with_hints(
+            SERVER,
+            "office-ssh",
+            "per-service-secret",
+            Some("127.0.0.1:2222".into()),
+            Some("direct ssh".into()),
+            Some("ssh"),
+            addrs.clone(),
+            Some("https://relay.example.com".into()),
+        )
+        .expect("valid direct payload with hints");
+        assert_eq!(payload.kind.as_deref(), Some("ssh"));
+        assert_eq!(payload.addrs, addrs);
+        assert_eq!(payload.relay.as_deref(), Some("https://relay.example.com"));
+        let text = payload.encode().unwrap();
+        let decoded = PairingPayload::decode(&text).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.kind.as_deref(), Some("ssh"));
+        assert_eq!(decoded.addrs, addrs);
+        assert_eq!(decoded.relay.as_deref(), Some("https://relay.example.com"));
+    }
+
+    #[test]
+    fn group_payload_carries_kind() {
+        let payload = PairingPayload::new_with_kind(
+            SERVER,
+            "group-token-value",
+            "nas-web",
+            "per-service-secret",
+            None,
+            None,
+            Some("ssh"),
+        )
+        .expect("valid group payload");
+        assert_eq!(payload.kind.as_deref(), Some("ssh"));
+        let decoded = PairingPayload::decode(&payload.encode().unwrap()).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.kind.as_deref(), Some("ssh"));
     }
 
     #[test]

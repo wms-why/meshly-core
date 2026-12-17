@@ -54,6 +54,11 @@ pub struct ConsumeSpec {
     /// consumer skips server discovery (`Subscribe`) and relay entirely and
     /// dials this node directly. `None` resolves through the group session.
     pub provider_node_id: Option<EndpointId>,
+    /// Direct dial hints for the provider (`[[consume]]` / `[[ssh_forward]]`
+    /// `addrs`). Only used on the direct path.
+    pub provider_addrs: Vec<SocketAddr>,
+    /// Custom relay URL for the direct dial. Only used on the direct path.
+    pub provider_relay: Option<String>,
 }
 
 impl std::fmt::Debug for ConsumeSpec {
@@ -568,17 +573,22 @@ pub async fn dial_direct(
     // be upgraded to 0-RTT); the second `.await` is what yields the
     // `Connection`. Both stages report the same context, since from the
     // caller's point of view it is one operation.
+    let provider_addr = provider_endpoint_addr(
+        provider_id,
+        &state.spec.provider_addrs,
+        state.spec.provider_relay.as_deref(),
+    )?;
     let conn = match transport_config_for(state.keepalive_secs) {
         Some(cfg) => state
             .endpoint
-            .connect_with_opts(EndpointAddr::new(provider_id), &alpn, connect_opts(cfg))
+            .connect_with_opts(provider_addr, &alpn, connect_opts(cfg))
             .await
             .context("connect to provider")?
             .await
             .context("connect to provider")?,
         None => state
             .endpoint
-            .connect(EndpointAddr::new(provider_id), &alpn)
+            .connect(provider_addr, &alpn)
             .await
             .context("connect to provider")?,
     };
@@ -592,6 +602,24 @@ pub async fn dial_direct(
         .map_err(direct_handshake_error)?;
     debug!(service = %service_name, "direct auth ok");
     Ok((conn, send, recv))
+}
+
+/// Build the `EndpointAddr` for a direct provider: its NodeID plus any
+/// configured `addrs` / `relay_url` dial hints.
+fn provider_endpoint_addr(
+    provider_id: EndpointId,
+    addrs: &[SocketAddr],
+    relay: Option<&str>,
+) -> Result<EndpointAddr> {
+    use iroh::TransportAddr;
+    let mut transports: Vec<TransportAddr> = addrs.iter().copied().map(TransportAddr::Ip).collect();
+    if let Some(relay) = relay {
+        let relay: iroh::RelayUrl = relay
+            .parse()
+            .with_context(|| format!("parse relay URL {relay:?}"))?;
+        transports.push(TransportAddr::Relay(relay));
+    }
+    Ok(EndpointAddr::from_parts(provider_id, transports))
 }
 
 /// Map a handshake failure onto the dial error the reconnect loop sees.
@@ -906,6 +934,8 @@ mod tests {
                 local_bind,
                 shared_secret: b"super-secret-consumer-key".to_vec(),
                 provider_node_id: None,
+                provider_addrs: Vec::new(),
+                provider_relay: None,
             },
             server_addr: server_addr_cell(EndpointAddr::new(node_id(3))),
             group: GroupControl::new("test", "g1:test"),
@@ -931,6 +961,8 @@ mod tests {
             local_bind: "127.0.0.1:3307".parse().unwrap(),
             shared_secret: b"super-secret-consumer-key".to_vec(),
             provider_node_id: None,
+            provider_addrs: Vec::new(),
+            provider_relay: None,
         };
         let debug = format!("{spec:?}");
         assert!(
@@ -938,6 +970,32 @@ mod tests {
             "{debug}"
         );
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn provider_endpoint_addr_carries_ip_and_relay_hints() {
+        use iroh::TransportAddr;
+        let id = node_id(5);
+        let ip: SocketAddr = "203.0.113.9:4433".parse().unwrap();
+        let addr = provider_endpoint_addr(id, &[ip], Some("https://relay.example.com"))
+            .expect("valid hints");
+        assert_eq!(addr.id, id);
+        assert!(
+            addr.addrs.contains(&TransportAddr::Ip(ip)),
+            "missing IP hint: {:?}",
+            addr.addrs
+        );
+        assert!(
+            addr.addrs
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Relay(_))),
+            "missing relay hint: {:?}",
+            addr.addrs
+        );
+
+        let bare = provider_endpoint_addr(id, &[], None).expect("no hints");
+        assert_eq!(bare.id, id);
+        assert!(bare.addrs.is_empty());
     }
 
     #[test]

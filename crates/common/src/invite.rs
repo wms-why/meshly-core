@@ -204,6 +204,22 @@ pub struct ServiceInvite {
     /// Human-readable hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Advisory service kind: "tcp" | "ssh" | "static". Absent means "tcp".
+    ///
+    /// Serialised as `service_kind` because `InvitePayload` already uses the
+    /// `kind` key as its payload tag (`server` / `group` / `service`).
+    #[serde(
+        default,
+        rename = "service_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kind: Option<String>,
+    /// Direct dial hints for the provider. Only valid when `direct` is true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Custom relay URL for the direct dial. Only valid when `direct` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 impl std::fmt::Debug for ServiceInvite {
@@ -220,6 +236,9 @@ impl std::fmt::Debug for ServiceInvite {
             .field("sec", &self.sec.as_ref().map(|_| "<redacted>"))
             .field("bind", &self.bind)
             .field("label", &self.label)
+            .field("kind", &self.kind)
+            .field("addrs", &self.addrs)
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -339,6 +358,30 @@ impl InvitePayload {
         }
     }
 
+    /// Advisory service kind, for the `service` kind only.
+    pub fn service_kind(&self) -> Option<&str> {
+        match self {
+            InvitePayload::Service(p) => p.kind.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Provider direct dial hints, for the `service` kind only.
+    pub fn provider_addrs(&self) -> &[SocketAddr] {
+        match self {
+            InvitePayload::Service(p) => &p.addrs,
+            _ => &[],
+        }
+    }
+
+    /// Provider custom relay URL, for the `service` kind only.
+    pub fn provider_relay(&self) -> Option<&str> {
+        match self {
+            InvitePayload::Service(p) => p.relay.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Direct provider NodeID when this is a direct `service` invite.
     pub fn direct_provider(&self) -> Option<&str> {
         match self {
@@ -412,6 +455,12 @@ fn validate_service(payload: &ServiceInvite) -> Result<(), InviteError> {
     validate_target(payload.v, &payload.srv, payload.url.as_deref(), None)?;
     validate_label(payload.label.as_deref())?;
 
+    if let Some(kind) = payload.kind.as_deref()
+        && !matches!(kind, "tcp" | "ssh" | "static")
+    {
+        return Err(InviteError::BadServiceKind(kind.to_string()));
+    }
+
     if payload.svc.trim().is_empty() {
         return Err(InviteError::EmptyField("svc"));
     }
@@ -426,6 +475,9 @@ fn validate_service(payload: &ServiceInvite) -> Result<(), InviteError> {
         {
             return Err(InviteError::DirectConflicts);
         }
+        if let Some(relay) = payload.relay.as_deref() {
+            validate_relay_url(relay).map_err(|_| InviteError::BadRelayUrl(relay.to_string()))?;
+        }
         let has_secret = payload
             .sec
             .as_deref()
@@ -439,6 +491,10 @@ fn validate_service(payload: &ServiceInvite) -> Result<(), InviteError> {
             return Err(InviteError::BadBind(bind.clone()));
         }
         return Ok(());
+    }
+
+    if !payload.addrs.is_empty() || payload.relay.is_some() {
+        return Err(InviteError::ServiceHintsRequireDirect);
     }
 
     match (&payload.group, &payload.grp) {
@@ -526,6 +582,10 @@ pub enum InviteError {
     MissingServiceSecret,
     #[error("a direct service invite must not carry a URL or group credential")]
     DirectConflicts,
+    #[error("invite code declares an unsupported service kind {0:?} (expected tcp, ssh or static)")]
+    BadServiceKind(String),
+    #[error("a non-direct service invite must not carry provider dial hints (`addrs` / `relay`)")]
+    ServiceHintsRequireDirect,
     #[error("invite code is {len} bytes, over the {max}-byte scannable limit")]
     TooLarge { len: usize, max: usize },
 }
@@ -642,6 +702,9 @@ impl LegacyPairingPayload {
             sec: Some(self.sec),
             bind: self.bind,
             label: self.label,
+            kind: None,
+            addrs: Vec::new(),
+            relay: None,
         }
     }
 }
@@ -721,6 +784,9 @@ mod tests {
             sec: Some("optional-per-service-secret".into()),
             bind: Some("127.0.0.1:8080".into()),
             label: Some("MacBook NAS".into()),
+            kind: Some("tcp".into()),
+            addrs: Vec::new(),
+            relay: None,
         })
     }
 
@@ -737,6 +803,9 @@ mod tests {
             sec: Some("per-service-secret".into()),
             bind: Some("127.0.0.1:8080".into()),
             label: Some("direct laptop".into()),
+            kind: Some("ssh".into()),
+            addrs: vec!["203.0.113.9:4433".parse().unwrap()],
+            relay: Some("https://relay.example.com".into()),
         })
     }
 
@@ -753,6 +822,9 @@ mod tests {
             sec: Some("per-service-secret".into()),
             bind: Some("127.0.0.1:19093".into()),
             label: Some("macbook dsh".into()),
+            kind: None,
+            addrs: Vec::new(),
+            relay: None,
         })
     }
 
@@ -1099,6 +1171,104 @@ mod tests {
         assert_eq!(service.service(), Some("nas-web"));
         assert_eq!(service.relay(), None);
         assert_eq!(service.addrs().len(), 0);
+    }
+
+    #[test]
+    fn direct_service_carries_kind_and_dial_hints() {
+        let payload = direct_service_payload();
+        assert_eq!(payload.service_kind(), Some("ssh"));
+        assert_eq!(
+            payload.provider_addrs(),
+            &["203.0.113.9:4433".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(payload.provider_relay(), Some("https://relay.example.com"));
+        let encoded = encode(&payload).expect("encode");
+        let decoded = decode_invite(&encoded).expect("decode");
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.service_kind(), Some("ssh"));
+        assert_eq!(decoded.provider_addrs().len(), 1);
+        assert_eq!(decoded.provider_relay(), Some("https://relay.example.com"));
+    }
+
+    #[test]
+    fn an_old_service_code_without_the_new_fields_still_decodes() {
+        // Byte-for-byte a code emitted before `kind` / `addrs` / `relay`.
+        let json = serde_json::json!({
+            "kind": "service",
+            "v": INVITE_SCHEMA_VERSION,
+            "srv": server_hex(),
+            "group": "home",
+            "password": "my-group-password",
+            "svc": "nas-web",
+            "sec": "per-service-secret",
+            "bind": "127.0.0.1:8080",
+            "label": "MacBook NAS",
+        });
+        let encoded = format!(
+            "{INVITE_PREFIX_V2}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
+        );
+        let decoded = decode_invite(&encoded).expect("old code decodes");
+        assert_eq!(decoded.service_kind(), None);
+        assert!(decoded.provider_addrs().is_empty());
+        assert_eq!(decoded.provider_relay(), None);
+        assert_eq!(decoded.service(), Some("nas-web"));
+    }
+
+    #[test]
+    fn service_kind_is_limited_to_the_three_advisory_kinds() {
+        let mut payload = service_payload();
+        if let InvitePayload::Service(inner) = &mut payload {
+            inner.kind = Some("udp".into());
+        }
+        assert_eq!(
+            payload.validate(),
+            Err(InviteError::BadServiceKind("udp".into()))
+        );
+        for kind in ["tcp", "ssh", "static"] {
+            let mut payload = service_payload();
+            if let InvitePayload::Service(inner) = &mut payload {
+                inner.kind = Some(kind.into());
+            }
+            payload.validate().expect("one of the three kinds is fine");
+        }
+    }
+
+    #[test]
+    fn provider_hints_require_a_direct_service_invite() {
+        let mut with_addrs = service_payload();
+        if let InvitePayload::Service(inner) = &mut with_addrs {
+            inner.addrs = vec!["203.0.113.9:4433".parse().unwrap()];
+        }
+        assert_eq!(
+            with_addrs.validate(),
+            Err(InviteError::ServiceHintsRequireDirect)
+        );
+
+        let mut with_relay = service_payload();
+        if let InvitePayload::Service(inner) = &mut with_relay {
+            inner.relay = Some("https://relay.example.com".into());
+        }
+        assert_eq!(
+            with_relay.validate(),
+            Err(InviteError::ServiceHintsRequireDirect)
+        );
+
+        direct_service_payload()
+            .validate()
+            .expect("direct invites may carry hints");
+    }
+
+    #[test]
+    fn a_direct_service_bad_relay_url_is_rejected() {
+        let mut payload = direct_service_payload();
+        if let InvitePayload::Service(inner) = &mut payload {
+            inner.relay = Some("ftp://relay.example.com".into());
+        }
+        assert_eq!(
+            payload.validate(),
+            Err(InviteError::BadRelayUrl("ftp://relay.example.com".into()))
+        );
     }
 
     #[test]

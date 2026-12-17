@@ -148,6 +148,8 @@ async fn make_consume_state(
         local_bind,
         shared_secret: secret.to_vec(),
         provider_node_id: None,
+        provider_addrs: Vec::new(),
+        provider_relay: None,
     };
     let status = RuntimeStatus::new(vec![service.to_string()]);
     Arc::new(ConsumeState {

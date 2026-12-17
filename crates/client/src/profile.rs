@@ -288,6 +288,8 @@ mod tests {
                 shared_secret: Some("service-secret".into()),
                 group: Some("home".into()),
                 node_id: None,
+                addrs: Vec::new(),
+                relay_url: None,
             }],
             ..Default::default()
         }

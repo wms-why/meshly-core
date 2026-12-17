@@ -156,6 +156,8 @@ async fn direct_consumer_starts_when_the_control_plane_is_unreachable() {
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: Some(provider.to_string()),
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -219,6 +221,8 @@ async fn group_less_signed_out_config_starts_without_a_reachable_control_plane()
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -396,6 +400,8 @@ async fn engine_rejects_unvalidated_multi_group_config_with_unknown_group() {
             shared_secret: None,
             group: Some("typo".into()),
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -446,6 +452,8 @@ async fn engine_accepts_unvalidated_multi_group_consumer_with_valid_group() {
             shared_secret: None,
             group: Some("home".into()),
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -572,6 +580,8 @@ async fn group_less_config_starts_and_defers_consumers() {
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -638,6 +648,8 @@ async fn direct_consumer_starts_without_a_group_or_session() {
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: Some(provider.to_string()),
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -846,6 +858,8 @@ async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
             shared_secret: Some("direct-secret".into()),
             group: None,
             node_id: Some(provider.id().to_string()),
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),

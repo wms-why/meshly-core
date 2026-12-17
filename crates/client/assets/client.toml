@@ -104,6 +104,9 @@
 # provider's NodeID instead of `group`, plus an explicit `shared_secret`.
 # Direct entries start without a control session and work in any config.
 # node_id    = "<64-hex provider NodeID>"
+# Optional direct dial hints (only valid with `node_id`):
+# addrs      = ["203.0.113.9:4433"]
+# relay_url  = "https://relay.example.com"
 
 # SSH forwarding: same machinery, plus an ephemeral-port bind (`port 0`) and a
 # keep-alive knob. The resolved port is logged and reported by `--status`.
@@ -112,6 +115,8 @@
 # local_bind = "127.0.0.1:0"
 # group      = "home"        # or set node_id for a direct pairing
 # node_id    = "<64-hex provider NodeID>"
+# addrs      = ["203.0.113.9:4433"]   # optional, only with node_id
+# relay_url  = "https://relay.example.com"  # optional, only with node_id
 # shared_secret = "long-random-string"
 # user       = "root"
 # keepalive_secs = 15

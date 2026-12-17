@@ -35,9 +35,10 @@ use anyhow::{Context, Result, bail};
 
 use meshly_core_common::config::{
     ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, ServerTargetMode,
+    SshForwardConfig,
 };
 use meshly_core_common::discovery::{normalize_node_id, normalize_server_url};
-use meshly_core_common::invite::{self, InviteKind, InvitePayload};
+use meshly_core_common::invite::{self, InviteKind, InvitePayload, ServiceInvite};
 
 use crate::profile::{Profile, confirm};
 
@@ -317,14 +318,16 @@ fn apply(
         && service.direct
     {
         let bind = resolve_bind(options.bind.as_deref(), service.bind.as_deref())?;
-        upsert_consume(
+        upsert_service(
             config,
-            &service.svc,
+            payload,
+            service,
             bind,
-            service.sec.clone(),
             ConsumeTarget {
                 group: None,
                 node_id: Some(incoming.to_string()),
+                addrs: payload.provider_addrs().to_vec(),
+                relay_url: payload.provider_relay().map(str::to_string),
             },
             options,
             changes,
@@ -435,15 +438,16 @@ fn apply(
             };
 
             let bind = resolve_bind(options.bind.as_deref(), service.bind.as_deref())?;
-            let secret = service.sec.clone();
-            upsert_consume(
+            upsert_service(
                 config,
-                &service.svc,
+                payload,
+                service,
                 bind,
-                secret,
                 ConsumeTarget {
                     group: group_name,
                     node_id: None,
+                    addrs: Vec::new(),
+                    relay_url: None,
                 },
                 options,
                 changes,
@@ -513,11 +517,46 @@ fn upsert_join(
     }
 }
 
-/// Which peer a `[[consume]]` targets: a group (server discovery) or a
-/// direct provider NodeID.
+/// Which peer a consumer targets: a group (server discovery) or a direct
+/// provider NodeID, plus optional direct dial hints.
 struct ConsumeTarget {
     group: Option<String>,
     node_id: Option<String>,
+    addrs: Vec<SocketAddr>,
+    relay_url: Option<String>,
+}
+
+/// Write one imported service into the table its advisory `kind` names:
+/// `"ssh"` → `[[ssh_forward]]`, anything else → `[[consume]]`.
+fn upsert_service(
+    config: &mut ClientConfig,
+    payload: &InvitePayload,
+    service: &ServiceInvite,
+    bind: SocketAddr,
+    target: ConsumeTarget,
+    options: &ImportOptions,
+    changes: &mut Vec<String>,
+) -> Result<()> {
+    match payload.service_kind() {
+        Some("ssh") => upsert_ssh_forward(
+            config,
+            &service.svc,
+            bind,
+            service.sec.clone(),
+            target,
+            options,
+            changes,
+        ),
+        _ => upsert_consume(
+            config,
+            &service.svc,
+            bind,
+            service.sec.clone(),
+            target,
+            options,
+            changes,
+        ),
+    }
 }
 
 fn upsert_consume(
@@ -529,7 +568,12 @@ fn upsert_consume(
     options: &ImportOptions,
     changes: &mut Vec<String>,
 ) -> Result<()> {
-    let ConsumeTarget { group, node_id } = target;
+    let ConsumeTarget {
+        group,
+        node_id,
+        addrs,
+        relay_url,
+    } = target;
     match config
         .consume
         .iter_mut()
@@ -539,13 +583,16 @@ fn upsert_consume(
             let changed = existing.local_bind != bind
                 || existing.shared_secret != secret
                 || existing.group != group
-                || existing.node_id != node_id;
+                || existing.node_id != node_id
+                || existing.addrs != addrs
+                || existing.relay_url != relay_url;
             if changed {
                 if !options.dry_run {
                     confirm(
                         options.yes,
                         &format!(
-                            "[[consume]] {name:?} would change its bind, group, node_id or secret"
+                            "[[consume]] {name:?} would change its bind, group, node_id, addrs, \
+                             relay_url or secret"
                         ),
                     )?;
                 }
@@ -553,6 +600,8 @@ fn upsert_consume(
                 existing.shared_secret = secret;
                 existing.group = group;
                 existing.node_id = node_id;
+                existing.addrs = addrs;
+                existing.relay_url = relay_url;
                 changes.push(format!(
                     "[[consume]] {name:?} updated on {bind} (secret hidden)"
                 ));
@@ -567,9 +616,81 @@ fn upsert_consume(
                 shared_secret: secret,
                 group,
                 node_id,
+                addrs,
+                relay_url,
             });
             changes.push(format!(
                 "[[consume]] {name:?} added on {bind} (secret hidden)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_ssh_forward(
+    config: &mut ClientConfig,
+    name: &str,
+    bind: SocketAddr,
+    secret: Option<String>,
+    target: ConsumeTarget,
+    options: &ImportOptions,
+    changes: &mut Vec<String>,
+) -> Result<()> {
+    let ConsumeTarget {
+        group,
+        node_id,
+        addrs,
+        relay_url,
+    } = target;
+    match config
+        .ssh_forward
+        .iter_mut()
+        .find(|forward| forward.name == name)
+    {
+        Some(existing) => {
+            let changed = existing.local_bind != bind
+                || existing.shared_secret != secret
+                || existing.group != group
+                || existing.node_id != node_id
+                || existing.addrs != addrs
+                || existing.relay_url != relay_url;
+            if changed {
+                if !options.dry_run {
+                    confirm(
+                        options.yes,
+                        &format!(
+                            "[[ssh_forward]] {name:?} would change its bind, group, node_id, \
+                             addrs, relay_url or secret"
+                        ),
+                    )?;
+                }
+                existing.local_bind = bind;
+                existing.shared_secret = secret;
+                existing.group = group;
+                existing.node_id = node_id;
+                existing.addrs = addrs;
+                existing.relay_url = relay_url;
+                changes.push(format!(
+                    "[[ssh_forward]] {name:?} updated on {bind} (secret hidden)"
+                ));
+            } else {
+                changes.push(format!("[[ssh_forward]] {name:?} unchanged"));
+            }
+        }
+        None => {
+            config.ssh_forward.push(SshForwardConfig {
+                name: name.to_string(),
+                local_bind: bind,
+                shared_secret: secret,
+                group,
+                node_id,
+                addrs,
+                relay_url,
+                keepalive_secs: None,
+                user: None,
+            });
+            changes.push(format!(
+                "[[ssh_forward]] {name:?} added on {bind} (secret hidden)"
             ));
         }
     }
@@ -666,6 +787,9 @@ mod tests {
             sec: Some("service-secret".into()),
             bind: bind.map(str::to_string),
             label: None,
+            kind: None,
+            addrs: Vec::new(),
+            relay: None,
         }))
         .unwrap()
     }
@@ -683,6 +807,35 @@ mod tests {
             sec: Some("service-secret".into()),
             bind: bind.map(str::to_string),
             label: None,
+            kind: None,
+            addrs: Vec::new(),
+            relay: None,
+        }))
+        .unwrap()
+    }
+
+    fn direct_service_code_with(
+        provider: &str,
+        svc: &str,
+        kind: Option<&str>,
+        addrs: Vec<SocketAddr>,
+        relay: Option<&str>,
+    ) -> String {
+        encode(&InvitePayload::Service(ServiceInvite {
+            v: 2,
+            srv: provider.to_string(),
+            direct: true,
+            url: None,
+            group: None,
+            password: None,
+            grp: None,
+            svc: svc.to_string(),
+            sec: Some("service-secret".into()),
+            bind: Some("127.0.0.1:2222".into()),
+            label: None,
+            kind: kind.map(str::to_string),
+            addrs,
+            relay: relay.map(str::to_string),
         }))
         .unwrap()
     }
@@ -759,6 +912,84 @@ mod tests {
         // Round-trip through disk keeps the new field.
         let reloaded = Profile::load_or_default(&outcome.path).unwrap();
         assert_eq!(reloaded.config().consume[0].node_id.as_deref(), Some(OTHER));
+    }
+
+    #[test]
+    fn a_direct_ssh_invite_writes_ssh_forward_with_hints() {
+        let (_dir, mut profile) = temp_profile();
+        let addrs = vec!["203.0.113.9:4433".parse::<SocketAddr>().unwrap()];
+        let code = direct_service_code_with(
+            OTHER,
+            "office-ssh",
+            Some("ssh"),
+            addrs.clone(),
+            Some("https://relay.example.com"),
+        );
+        let outcome = run(&mut profile, &options(code)).expect("import direct ssh");
+        assert!(outcome.direct);
+
+        let cfg = profile.config();
+        assert!(cfg.consume.is_empty(), "ssh kind must not use [[consume]]");
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        let f = &cfg.ssh_forward[0];
+        assert_eq!(f.name, "office-ssh");
+        assert_eq!(
+            f.local_bind,
+            "127.0.0.1:2222".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(f.node_id.as_deref(), Some(OTHER));
+        assert_eq!(f.group, None);
+        assert_eq!(f.shared_secret.as_deref(), Some("service-secret"));
+        assert_eq!(f.addrs, addrs);
+        assert_eq!(f.relay_url.as_deref(), Some("https://relay.example.com"));
+        assert_eq!(f.user, None);
+        assert_eq!(f.keepalive_secs, None);
+
+        let reloaded = Profile::load_or_default(&outcome.path).unwrap();
+        assert_eq!(reloaded.config().ssh_forward.len(), 1);
+        assert_eq!(reloaded.config().ssh_forward[0].addrs, addrs);
+        assert_eq!(
+            reloaded.config().ssh_forward[0].relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+    }
+
+    #[test]
+    fn a_direct_tcp_invite_still_writes_consume() {
+        let (_dir, mut profile) = temp_profile();
+        let code = direct_service_code_with(OTHER, "nas-web", Some("tcp"), Vec::new(), None);
+        run(&mut profile, &options(code)).expect("import direct tcp");
+        let cfg = profile.config();
+        assert_eq!(cfg.consume.len(), 1);
+        assert!(cfg.ssh_forward.is_empty());
+        assert_eq!(cfg.consume[0].node_id.as_deref(), Some(OTHER));
+    }
+
+    #[test]
+    fn a_direct_invite_round_trips_addrs_and_relay_url() {
+        let (_dir, mut profile) = temp_profile();
+        let addrs = vec!["203.0.113.9:4433".parse::<SocketAddr>().unwrap()];
+        let code = encode(&InvitePayload::Service(ServiceInvite {
+            v: 2,
+            srv: OTHER.to_string(),
+            direct: true,
+            url: None,
+            group: None,
+            password: None,
+            grp: None,
+            svc: "nas-web".into(),
+            sec: Some("service-secret".into()),
+            bind: Some("127.0.0.1:2222".into()),
+            label: None,
+            kind: Some("tcp".into()),
+            addrs: addrs.clone(),
+            relay: Some("https://relay.example.com".into()),
+        }))
+        .unwrap();
+        run(&mut profile, &options(code)).expect("import direct");
+        let c = &profile.config().consume[0];
+        assert_eq!(c.addrs, addrs);
+        assert_eq!(c.relay_url.as_deref(), Some("https://relay.example.com"));
     }
 
     #[test]

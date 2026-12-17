@@ -115,6 +115,12 @@ pub struct ConsumeConfig {
     /// `shared_secret`. The consumer dials this NodeID directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Direct dial hints; only valid together with `node_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Custom relay URL for the direct dial; only valid together with `node_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 /// Client-side: an SSH service to publish to the group (`[[ssh]]`).
@@ -201,6 +207,12 @@ pub struct SshForwardConfig {
     /// requires an explicit `shared_secret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Direct dial hints; only valid together with `node_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<SocketAddr>,
+    /// Custom relay URL for the direct dial; only valid together with `node_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     /// QUIC keep-alive interval for this service's tunnels, in seconds.
     ///
     /// Same semantics as [`SshExposeConfig::keepalive_secs`]: absent or
@@ -271,6 +283,8 @@ impl std::fmt::Debug for ConsumeConfig {
             )
             .field("group", &self.group)
             .field("node_id", &self.node_id)
+            .field("addrs", &self.addrs)
+            .field("relay_url", &self.relay_url)
             .finish()
     }
 }
@@ -286,6 +300,8 @@ impl std::fmt::Debug for SshForwardConfig {
             )
             .field("group", &self.group)
             .field("node_id", &self.node_id)
+            .field("addrs", &self.addrs)
+            .field("relay_url", &self.relay_url)
             .field("keepalive_secs", &self.keepalive_secs)
             .field("user", &self.user)
             .finish()
@@ -589,6 +605,7 @@ fn validate_direct_consumer_target(
     group: Option<&str>,
     node_id: &str,
     shared_secret: Option<&str>,
+    relay_url: Option<&str>,
 ) -> Result<(), String> {
     if normalize_node_id(node_id).is_none() {
         return Err(format!(
@@ -600,7 +617,25 @@ fn validate_direct_consumer_target(
             "{table} {name:?}: `group` and `node_id` are mutually exclusive"
         ));
     }
+    if let Some(relay) = relay_url {
+        validate_relay_url(relay)
+            .map_err(|reason| format!("{table} {name:?}: relay_url: {reason}"))?;
+    }
     validate_optional_secret(table, name, shared_secret, true)
+}
+
+fn validate_no_dial_hints(
+    table: &str,
+    name: &str,
+    addrs: &[SocketAddr],
+    relay_url: Option<&str>,
+) -> Result<(), String> {
+    if !addrs.is_empty() || relay_url.is_some() {
+        return Err(format!(
+            "{table} {name:?}: addrs / relay_url dial hints are only valid with `node_id`"
+        ));
+    }
+    Ok(())
 }
 
 /// Implementation helpers on `ClientConfig` that turn `groups` / `group` into
@@ -893,10 +928,13 @@ impl ClientConfig {
                         c.group.as_deref(),
                         node_id,
                         c.shared_secret.as_deref(),
+                        c.relay_url.as_deref(),
                     )
                     .map_err(v)?;
                 }
                 None => {
+                    validate_no_dial_hints("consume", &c.name, &c.addrs, c.relay_url.as_deref())
+                        .map_err(v)?;
                     self.resolve_consumer_group(c.group.as_deref())
                         .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
                     validate_optional_secret(
@@ -932,10 +970,18 @@ impl ClientConfig {
                         s.group.as_deref(),
                         node_id,
                         s.shared_secret.as_deref(),
+                        s.relay_url.as_deref(),
                     )
                     .map_err(v)?;
                 }
                 None => {
+                    validate_no_dial_hints(
+                        "ssh_forward",
+                        &s.name,
+                        &s.addrs,
+                        s.relay_url.as_deref(),
+                    )
+                    .map_err(v)?;
                     self.resolve_consumer_group(s.group.as_deref())
                         .map_err(|err| v(format!("ssh_forward {:?}: {err}", s.name)))?;
                 }
@@ -2738,5 +2784,117 @@ shared_secret = "service-secret"
             err.to_string().contains("not a NodeID"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn direct_consumer_dial_hints_are_valid_with_node_id() {
+        let cfg = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+addrs = ["203.0.113.9:4433"]
+relay_url = "https://relay.example.com"
+
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+addrs = ["203.0.113.9:4434"]
+relay_url = "https://relay.example.com"
+"#
+        )))
+        .expect("dial hints with node_id are valid");
+        assert_eq!(
+            cfg.consume[0].addrs,
+            vec!["203.0.113.9:4433".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            cfg.consume[0].relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            cfg.ssh_forward[0].addrs,
+            vec!["203.0.113.9:4434".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            cfg.ssh_forward[0].relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+    }
+
+    #[test]
+    fn dial_hints_without_node_id_are_rejected() {
+        for table in [
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "home"
+addrs = ["203.0.113.9:4433"]
+"#,
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "home"
+relay_url = "https://relay.example.com"
+"#,
+            r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+group = "home"
+addrs = ["203.0.113.9:4433"]
+"#,
+            r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+group = "home"
+relay_url = "https://relay.example.com"
+"#,
+        ] {
+            let err = ClientConfig::load_from_str(&multi_group(table)).unwrap_err();
+            assert!(
+                err.to_string().contains("only valid with `node_id`"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_consumer_rejects_an_invalid_relay_url() {
+        for table in [
+            format!(
+                r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+relay_url = "ftp://relay.example.com"
+"#
+            ),
+            format!(
+                r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+relay_url = "ftp://relay.example.com"
+"#
+            ),
+        ] {
+            let err = ClientConfig::load_from_str(&multi_group(&table)).unwrap_err();
+            assert!(
+                err.to_string().contains("relay_url"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

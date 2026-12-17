@@ -4,6 +4,7 @@
 //! `Cli::try_parse_from` through the library, without starting an engine.
 //! `main.rs` keeps dispatch, tracing, config loading and exit codes.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -76,9 +77,12 @@ pub struct PairArgs {
 pub enum PairAction {
     /// Emit a pairing QR for one `[[expose]]` / `[[static]]` / `[[ssh]]` service.
     ///
-    /// The pairing payload carries the group token and the per-service shared
-    /// secret in clear, so treat the output like a password: anyone who
-    /// photographs the QR owns the service until the secret is rotated.
+    /// A group-less config emits a direct invite carrying this host's NodeID
+    /// (plus any `--addr` / `--relay-url` dial hints); a `[[join]]` config emits
+    /// a service invite carrying `group` + `password` (use `--group` when the
+    /// config joins more than one group). The payload carries credentials in
+    /// clear, so treat the output like a password: anyone who photographs the
+    /// QR owns the service until the secret is rotated.
     Show(PairShowArgs),
     /// Read a pairing payload from stdin or from an image file.
     Decode(PairDecodeArgs),
@@ -99,6 +103,16 @@ pub struct PairShowArgs {
     /// Human-readable label embedded in the payload.
     #[arg(long)]
     pub label: Option<String>,
+    /// Direct dial hint (`ip:port`) for a group-less provider; repeatable.
+    #[arg(long = "addr", value_name = "IP:PORT")]
+    pub addr: Vec<SocketAddr>,
+    /// Custom relay URL for a group-less direct pairing. Defaults to
+    /// `[server].relay_url` when the config names one.
+    #[arg(long = "relay-url")]
+    pub relay_url: Option<String>,
+    /// `[[join]]` group to embed when the config joins more than one group.
+    #[arg(long)]
+    pub group: Option<String>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = PairFormat::Svg)]
     pub format: PairFormat,

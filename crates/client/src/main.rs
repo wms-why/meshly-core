@@ -23,8 +23,8 @@ use meshly_core_client::cli::{
 };
 use meshly_core_client::profile::Profile;
 use meshly_core_client::{
-    ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, control_plane, decode,
-    decode_image, import,
+    ClientEvent, ClientPhase, ControlState, RuntimeSnapshot, control_plane, decode, decode_image,
+    import,
 };
 use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_INVALID, EXIT_NOT_READY};
 use tokio::sync::mpsc;
@@ -152,57 +152,37 @@ fn run_pair(args: PairArgs) -> Result<()> {
     }
 }
 
-/// Build a payload from the config's control-plane fields and one published
-/// service, then render it.
+/// Build a service invite from the config and one published service, then
+/// render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
     let cfg = load_client_config_hinted(args.config.as_deref())?;
-    // The three provider tables carry the same three facts; pick the one the
-    // requested name is declared in, and fail loudly rather than guessing.
-    let (svc, sec) = find_published(&cfg, args.service.as_deref())?;
-
-    let payload = if cfg.group_credentials().is_empty() {
-        // Group-less config: a direct node-to-node pairing. `srv`/`grp` are
-        // replaced by this provider host's own NodeID; the provider's
-        // `shared_secret` is mandatory in this mode.
-        let provider = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
-        PairingPayload::new_direct(provider, svc, sec, args.bind, args.label)
-            .context("build direct pairing payload")?
-    } else {
-        // Resolve through the same target logic the engine uses, so a
-        // `[server].node_id`, a legacy top-level `server_node_id` and the
-        // official default all work. Pairing embeds the *identity*, never a
-        // discovered one: a code that changes with DNS would be useless
-        // offline.
-        let srv = cfg.resolved_server_target().node_id.ok_or_else(|| {
-            anyhow!(
-                "config names no control-plane NodeID; pairing needs one. Set `[server].node_id` \
-                 (or the legacy top-level `server_node_id`) to the value printed by \
-                 `meshly-core-server id`"
-            )
-        })?;
-        // Pairing predates `[[join]]`: it embeds one legacy group token plus
-        // one explicit service secret. A derived-group service has no
-        // `group_token` to embed and may rely on the group data key, so those
-        // configs use `--status` / `peers` instead.
-        let grp = cfg.group_token.clone().ok_or_else(|| {
-            anyhow!(
-                "config uses [[join]]; pairing embeds a legacy `group_token`. \
-                 Use `meshly-core-client peers` to inspect group membership instead"
-            )
-        })?;
-        PairingPayload::new(srv, grp, svc, sec, args.bind, args.label)
-            .context("build pairing payload")?
-    };
+    let payload = meshly_core_client::pair::invite_for_published_service(
+        &cfg,
+        args.service.as_deref(),
+        args.bind,
+        args.label,
+        args.group.as_deref(),
+        args.addr,
+        args.relay_url,
+    )?;
+    let text = meshly_core_common::invite::encode(&payload).context("encode pairing payload")?;
 
     match args.format {
-        PairFormat::Svg => println!("{}", payload.to_svg().context("render pairing QR as SVG")?),
-        PairFormat::Ansi => println!("{}", payload.to_ansi().context("render pairing QR")?),
-        PairFormat::Payload => println!("{}", payload.encode().context("encode pairing payload")?),
+        PairFormat::Svg => println!(
+            "{}",
+            meshly_core_client::pair::render_svg_text(&text).context("render pairing QR as SVG")?
+        ),
+        PairFormat::Ansi => println!(
+            "{}",
+            meshly_core_client::pair::render_ansi_text(&text).context("render pairing QR")?
+        ),
+        PairFormat::Payload => println!("{text}"),
         // Binary on stdout: this is the one format a GUI should pipe to a file
         // or an IPC pipe rather than parse.
         PairFormat::Png => {
             use std::io::Write as _;
-            let image = payload.to_image().context("render pairing QR as PNG")?;
+            let image = meshly_core_client::pair::render_image_text(&text)
+                .context("render pairing QR as PNG")?;
             let mut png = Vec::new();
             image
                 .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -213,52 +193,6 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Resolve `(service, shared_secret)` from whichever provider table declares it.
-fn find_published(cfg: &ClientConfig, wanted: Option<&str>) -> Result<(String, String)> {
-    let mut found: Vec<(String, Option<String>)> = Vec::new();
-    for e in &cfg.expose {
-        found.push((e.name.clone(), e.shared_secret.clone()));
-    }
-    for s in &cfg.static_services {
-        found.push((s.name.clone(), s.shared_secret.clone()));
-    }
-    for s in &cfg.ssh {
-        found.push((s.name.clone(), s.shared_secret.clone()));
-    }
-    // A service without an explicit `shared_secret` authenticates consumers
-    // with the group `data_key`, which cannot be embedded in a pairing code.
-    let found: Vec<(String, String)> = found
-        .into_iter()
-        .map(|(name, secret)| {
-            secret.map(|s| (name.clone(), s)).ok_or_else(|| {
-                anyhow!(
-                    "service {name:?} has no explicit shared_secret; it uses the group \
-                     data_key and cannot be paired with a QR code"
-                )
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    match wanted {
-        Some(name) => found
-            .into_iter()
-            .find(|(n, _)| n == name)
-            .ok_or_else(|| anyhow!("no published service named {name:?} in this config")),
-        None => match found.len() {
-            1 => Ok(found.into_iter().next().expect("length checked")),
-            0 => anyhow::bail!("config publishes no services, so there is nothing to pair"),
-            n => anyhow::bail!(
-                "config publishes {n} services ({}); pass --service to choose one",
-                found
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        },
-    }
 }
 
 /// Read a payload from stdin, or one out of an image file.

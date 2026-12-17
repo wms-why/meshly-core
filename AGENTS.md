@@ -149,11 +149,15 @@ Tests in `crates/client/tests/engine.rs`
 **Direct pairing is not "no network".** A direct consumer (`node_id`,
 `ServiceInvite.direct`) never registers with the control plane and never falls
 back to relay, but it still needs address discovery (n0 or a configured relay;
-optional `addrs` / `relay_url` dial hints, also carriable in a pairing code).
-It makes one dial attempt per local connection — no six-attempt backoff inside
-the dialer — and is exempt from the local-provider name-conflict check;
-consumers remain unique among themselves. Provider tables are unique among
-themselves and consumer tables among themselves.
+optional `addrs` / `relay_url` dial hints on `[[consume]]` / `[[ssh_forward]]`,
+carriable in a pairing code as `ServiceInvite.addrs` / `ServiceInvite.relay`,
+and only valid with `node_id` / `direct`). It makes one dial attempt per local
+connection — no six-attempt backoff inside the dialer — and is exempt from the
+local-provider name-conflict check; consumers remain unique among themselves.
+Provider tables are unique among themselves and consumer tables among
+themselves. `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
+absent = `tcp`); `meshly import` writes `[[ssh_forward]]` for `ssh` and
+`[[consume]]` otherwise.
 
 **Account group is discovery-only.** The implicit account group authenticates
 control-plane registration/subscription; it supplies no data-plane key, so
@@ -203,7 +207,9 @@ official NodeID is ever compiled into a binary.
 is the only place an invite is encoded or decoded: `meshly-core-server invite`,
 `meshly import`, `meshly pair show` and the desktop app all call it. A `group`
 invite carries a plaintext password — the server never derives one from a
-`scope_key` it only learned at runtime.
+`scope_key` it only learned at runtime. `meshly pair show` emits a direct
+invite for a group-less config and a `group` + `password` service invite for a
+`[[join]]` config (selecting with `--group` when several groups are joined).
 
 ## Gotchas
 

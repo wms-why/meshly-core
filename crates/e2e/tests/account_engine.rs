@@ -123,6 +123,8 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: CommonConfig {
             identity_path: Some(cfg_dir.path().join("identity.key")),
@@ -261,6 +263,8 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: CommonConfig {
             identity_path: Some(cfg_dir.path().join("identity.key")),
@@ -407,6 +411,8 @@ async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() 
             shared_secret: Some("service-secret".into()),
             group: None,
             node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         }],
         common: CommonConfig {
             identity_path: Some(cfg_dir.path().join("identity.key")),
