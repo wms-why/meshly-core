@@ -28,6 +28,8 @@ use tracing::{debug, info, warn};
 
 use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 
+use crate::provider::AcceptedSecrets;
+
 /// Description of one HTTP static service.
 #[derive(Debug, Clone)]
 pub struct StaticSpec {
@@ -35,7 +37,7 @@ pub struct StaticSpec {
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
     /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
-    pub accepted_secrets: Vec<Vec<u8>>,
+    pub accepted_secrets: AcceptedSecrets,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.
     pub server_node_id: Option<iroh::EndpointId>,
@@ -90,9 +92,10 @@ async fn serve_stream(
     //    consumers) and, when the service is public, the server relay path
     //    (`AuthRelay`) — the latter is what makes https://{uuid}.{domain}
     //    work without a shared secret.
+    let accepted_secrets = spec.accepted_secrets.snapshot().await;
     let ctx = ServeContext {
         service: &spec.name,
-        accepted_secrets: &spec.accepted_secrets,
+        accepted_secrets: &accepted_secrets,
         server_node_id: spec.server_node_id,
         public: spec.public,
     };
@@ -864,7 +867,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -919,7 +922,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -968,7 +971,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1011,7 +1014,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1057,7 +1060,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1102,7 +1105,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1230,7 +1233,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1367,7 +1370,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1407,7 +1410,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1465,7 +1468,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1517,7 +1520,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1587,7 +1590,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
@@ -1640,7 +1643,7 @@ mod tests {
             name: "files".into(),
             root_dir: dir.path().join("missing-root"),
             allow_directory_listing: false,
-            accepted_secrets: vec![b"unused".to_vec()],
+            accepted_secrets: vec![b"unused".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };

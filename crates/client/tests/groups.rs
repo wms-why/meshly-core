@@ -42,7 +42,7 @@ async fn spawn_provider_in(
         spec: Arc::new(ExposeSpec {
             name: SERVICE.to_string(),
             local_addr: backend,
-            accepted_secrets,
+            accepted_secrets: accepted_secrets.into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         }),

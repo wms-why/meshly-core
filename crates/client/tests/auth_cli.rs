@@ -49,6 +49,7 @@ fn token_for(node: &str, exp: i64) -> String {
             plan: "pro".into(),
             iat: now(),
             exp,
+            akid: None,
         },
     )
 }

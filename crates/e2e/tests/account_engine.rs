@@ -12,19 +12,26 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
-    AuthCredential, CancellationToken, ClientEvent, ControlState, RuntimeSnapshot,
-    run_with_auth_and_address_lookup, run_with_auth_discovery_options_and_address_lookup,
+    AuthCredential, CancellationToken, ClientEvent, ConsumerState, ControlState, RuntimeSnapshot,
+    run_with_address_lookup, run_with_auth_and_address_lookup,
+    run_with_auth_discovery_options_and_address_lookup,
 };
+use meshly_core_common::alpn::alpn_for_service;
 use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
 use meshly_core_common::config::{
     AuthMode, ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, GroupsPolicyConfig,
     ServerTargetConfig,
 };
-use meshly_core_common::group::account_group_scope;
+use meshly_core_common::group::{account_group_scope, derive_account_data_key};
+use meshly_core_common::handshake::{HandshakeError, client_hmac_handshake};
 use meshly_core_common::keyset::KeySet;
+use meshly_core_common::protocol::AUTH_ERR_BAD_PROOF;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
@@ -38,6 +45,13 @@ fn signing_key() -> SigningKey {
 }
 
 fn account_token(node_id: &str, sub: &str) -> String {
+    account_token_with_akid(node_id, sub, None)
+}
+
+/// `akid` for 32 bytes of `0x5A`, unpadded base64url (43 chars).
+const AKID_B64: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
+
+fn account_token_with_akid(node_id: &str, sub: &str, akid: Option<&str>) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -51,8 +65,41 @@ fn account_token(node_id: &str, sub: &str) -> String {
         plan: "pro".into(),
         iat: now,
         exp: now + 3600,
+        akid: akid.map(str::to_string),
     };
     sign_entitlement_token(&signing_key(), &claims)
+}
+
+/// A tiny TCP echo backend for forwarding tests.
+async fn spawn_echo_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = tcp.shutdown().await;
+                            return;
+                        }
+                        Ok(n) => {
+                            if tcp.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    addr
 }
 
 async fn wait_for_status<F>(
@@ -486,4 +533,582 @@ async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() 
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
         .expect("engine returned Ok");
+}
+
+/// Two engines signed in to the same account with the same `akid` connect
+/// provider and consumer with **no** explicit `shared_secret` on either side.
+#[tokio::test]
+async fn same_account_akid_connects_provider_and_consumer_without_shared_secret() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, _state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+    let backend = spawn_echo_backend().await;
+
+    let provider_dir = tempdir().unwrap();
+    let provider_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: backend,
+            shared_secret: None,
+            groups: Vec::new(),
+        }],
+        common: CommonConfig {
+            identity_path: Some(provider_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider_cfg
+        .validate()
+        .expect("group-less provider without shared_secret is valid");
+    let provider_id = meshly_core_client::node_id(Some(&provider_dir.path().join("identity.key")))
+        .expect("generate provider identity");
+    let provider_token = account_token_with_akid(&provider_id, "akid-user", Some(AKID_B64));
+
+    let consumer_dir = tempdir().unwrap();
+    let consumer_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "web".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(consumer_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    consumer_cfg
+        .validate()
+        .expect("group-less consumer without shared_secret is valid");
+    let consumer_id = meshly_core_client::node_id(Some(&consumer_dir.path().join("identity.key")))
+        .expect("generate consumer identity");
+    let consumer_token = account_token_with_akid(&consumer_id, "akid-user", Some(AKID_B64));
+
+    let (ptx, mut prx) = mpsc::channel(128);
+    let pcancel = CancellationToken::new();
+    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        provider_cfg,
+        AuthCredential::Bearer(provider_token),
+        pcancel.clone(),
+        ptx,
+        lookup.clone(),
+    ));
+
+    // Wait until the provider is registered before starting the consumer: the
+    // control loop refreshes peers lazily, so a consumer that registers and
+    // discovers before the provider exists would not see it for a while.
+    let provider_snapshot = wait_for_status(
+        &mut prx,
+        "provider account registered with a data key",
+        |snap| {
+            snap.groups.get("account").is_some_and(|group| {
+                group.control.state == ControlState::Registered
+                    && group.has_data_key
+                    && group.peers.iter().any(|peer| {
+                        peer.node_id == provider_id
+                            && peer.services.iter().any(|service| service.name == "web")
+                    })
+            })
+        },
+    )
+    .await;
+    assert!(provider_snapshot.groups["account"].has_data_key);
+
+    let (ctx, mut crx) = mpsc::channel(128);
+    let ccancel = CancellationToken::new();
+    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        consumer_cfg,
+        AuthCredential::Bearer(consumer_token),
+        ccancel.clone(),
+        ctx,
+        lookup.clone(),
+    ));
+
+    let consumer_snapshot = wait_for_status(
+        &mut crx,
+        "consumer account registered, provider discovered and listener bound",
+        |snap| {
+            let account_ready = snap.groups.get("account").is_some_and(|group| {
+                group.control.state == ControlState::Registered
+                    && group.has_data_key
+                    && group.peers.iter().any(|peer| {
+                        peer.node_id == provider_id
+                            && peer.services.iter().any(|service| service.name == "web")
+                    })
+            });
+            let bound = snap
+                .consumers
+                .get("web")
+                .is_some_and(|consumer| consumer.local_addr.is_some());
+            account_ready && bound
+        },
+    )
+    .await;
+    let local_addr: SocketAddr = consumer_snapshot.consumers["web"]
+        .local_addr
+        .as_deref()
+        .expect("consumer bound")
+        .parse()
+        .unwrap();
+
+    let mut tcp = tokio::net::TcpStream::connect(local_addr)
+        .await
+        .expect("connect local consumer");
+    tcp.write_all(b"hello-akid").await.unwrap();
+    let mut got = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(15), tcp.read_exact(&mut got))
+        .await
+        .expect("echo read timed out")
+        .expect("echo read failed");
+    assert_eq!(&got, b"hello-akid");
+
+    pcancel.cancel();
+    ccancel.cancel();
+    for engine in [provider_engine, consumer_engine] {
+        tokio::time::timeout(Duration::from_secs(20), engine)
+            .await
+            .expect("engine returned after cancel")
+            .expect("engine task did not panic")
+            .expect("engine returned Ok");
+    }
+    router.shutdown().await.ok();
+}
+
+/// A token without `akid` leaves the account group discovery-only: the
+/// provider feature is unavailable with a reason, the consumer stays deferred
+/// with a reason, and the engine still starts and registers the session.
+#[tokio::test]
+async fn account_token_without_akid_reports_provider_unavailable_and_defers_consumer() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, _state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: "127.0.0.1:1".parse().unwrap(),
+            shared_secret: None,
+            groups: Vec::new(),
+        }],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("group-less no-secret config valid");
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+    let token = account_token(&node_id, "no-akid-user");
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_and_address_lookup(
+        cfg.clone(),
+        AuthCredential::Bearer(token),
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    let snapshot = wait_for_status(
+        &mut rx,
+        "account registered and consumer deferred for missing akid",
+        |snap| {
+            snap.groups
+                .get("account")
+                .is_some_and(|group| group.control.state == ControlState::Registered)
+                && snap.consumers.get("db").is_some_and(|consumer| {
+                    consumer.state == ConsumerState::Deferred && consumer.last_error.is_some()
+                })
+        },
+    )
+    .await;
+    assert!(!snapshot.groups["account"].has_data_key);
+    let db = &snapshot.consumers["db"];
+    assert_eq!(db.state, ConsumerState::Deferred);
+    assert!(db.local_addr.is_none());
+    let consumer_reason = db.last_error.as_deref().unwrap_or("");
+    assert!(
+        consumer_reason.contains("no shared_secret")
+            && consumer_reason.contains("account data key"),
+        "unexpected consumer reason: {consumer_reason:?}"
+    );
+
+    let features = feature_statuses(&cfg, &snapshot);
+    let web = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Expose && f.name == "web")
+        .expect("expose feature");
+    assert!(!web.available, "{web:?}");
+    let provider_reason = web.reason.as_deref().unwrap_or("");
+    assert!(
+        provider_reason.contains("no shared_secret")
+            && provider_reason.contains("account data key"),
+        "unexpected provider reason: {provider_reason:?}"
+    );
+    assert!(!engine.is_finished(), "engine must keep running");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// Signed out (no token), a group-less config with no explicit secret has the
+/// same shape: provider unavailable with a reason, consumer deferred with a
+/// reason, engine healthy and running.
+#[tokio::test]
+async fn signed_out_group_less_without_shared_secret_starts_and_reports_gaps() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let cfg_dir = tempdir().unwrap();
+    let cfg = ClientConfig {
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: "127.0.0.1:1".parse().unwrap(),
+            shared_secret: None,
+            groups: Vec::new(),
+        }],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("group-less no-secret config valid");
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(
+        cfg.clone(),
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    let snapshot = wait_for_status(&mut rx, "signed-out startup defers consumer", |snap| {
+        snap.groups.is_empty()
+            && snap.consumers.get("db").is_some_and(|consumer| {
+                consumer.state == ConsumerState::Deferred && consumer.last_error.is_some()
+            })
+    })
+    .await;
+    assert!(!snapshot.auth.signed_in);
+    assert!(meshly_core_client::status::is_healthy(&snapshot));
+    let db = &snapshot.consumers["db"];
+    assert!(db.local_addr.is_none());
+    assert!(db.last_error.is_some());
+
+    let features = feature_statuses(&cfg, &snapshot);
+    let web = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Expose && f.name == "web")
+        .expect("expose feature");
+    assert!(!web.available, "{web:?}");
+    let provider_reason = web.reason.as_deref().unwrap_or("");
+    assert!(
+        provider_reason.contains("no shared_secret")
+            && provider_reason.contains("account data key"),
+        "unexpected provider reason: {provider_reason:?}"
+    );
+    assert!(!engine.is_finished(), "engine must keep running");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+}
+
+/// Probe a provider's data-plane handshake with an arbitrary secret.
+async fn probe_handshake(
+    endpoint: &iroh::Endpoint,
+    provider_id: iroh::EndpointId,
+    service: &str,
+    secret: &[u8],
+) -> Result<(), HandshakeError> {
+    let conn = endpoint
+        .connect(
+            iroh::EndpointAddr::new(provider_id),
+            &alpn_for_service(service).unwrap(),
+        )
+        .await
+        .expect("connect to provider");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+    let result = client_hmac_handshake(&mut send, &mut recv, service, secret).await;
+    conn.close(0u32.into(), b"probe");
+    result
+}
+
+/// A group-less engine starts signed out with no `shared_secret` on either
+/// side: the provider rejects handshakes and the consumer stays deferred. A
+/// hot login with an `akid` token refreshes the provider's accepted secrets so
+/// data flows end to end; deleting the auth file drops them back to empty and
+/// defers the consumer again.
+#[tokio::test]
+async fn hot_login_refreshes_provider_secrets_and_logout_drops_them() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, _state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+    let backend = spawn_echo_backend().await;
+
+    let provider_dir = tempdir().unwrap();
+    let provider_auth = provider_dir.path().join("auth.json");
+    let provider_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: backend,
+            shared_secret: None,
+            groups: Vec::new(),
+        }],
+        common: CommonConfig {
+            identity_path: Some(provider_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider_cfg
+        .validate()
+        .expect("group-less provider without shared_secret is valid");
+    let provider_id =
+        meshly_core_client::node_id(Some(&provider_dir.path().join("identity.key")))
+            .expect("generate provider identity");
+    let provider_endpoint_id: iroh::EndpointId = provider_id.parse().unwrap();
+
+    let consumer_dir = tempdir().unwrap();
+    let consumer_auth = consumer_dir.path().join("auth.json");
+    let consumer_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "web".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(consumer_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    consumer_cfg
+        .validate()
+        .expect("group-less consumer without shared_secret is valid");
+    let consumer_id =
+        meshly_core_client::node_id(Some(&consumer_dir.path().join("identity.key")))
+            .expect("generate consumer identity");
+
+    let (ptx, mut prx) = mpsc::channel(128);
+    let pcancel = CancellationToken::new();
+    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        provider_cfg.clone(),
+        AuthCredential::File(provider_auth.clone()),
+        pcancel.clone(),
+        ptx,
+        lookup.clone(),
+    ));
+    let (ctx, mut crx) = mpsc::channel(128);
+    let ccancel = CancellationToken::new();
+    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        consumer_cfg.clone(),
+        AuthCredential::File(consumer_auth.clone()),
+        ccancel.clone(),
+        ctx,
+        lookup.clone(),
+    ));
+
+    let provider_startup = wait_for_status(&mut prx, "provider signed-out startup", |snap| {
+        snap.groups.is_empty()
+    })
+    .await;
+    let features = feature_statuses(&provider_cfg, &provider_startup);
+    let web = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Expose && f.name == "web")
+        .expect("expose feature");
+    assert!(!web.available, "{web:?}");
+    let consumer_startup = wait_for_status(&mut crx, "consumer signed-out startup deferred", |snap| {
+        snap.groups.is_empty()
+            && snap.consumers.get("web").is_some_and(|consumer| {
+                consumer.state == ConsumerState::Deferred && consumer.last_error.is_some()
+            })
+    })
+    .await;
+    assert!(consumer_startup.consumers["web"].local_addr.is_none());
+
+    // Signed out: the provider has no accepted secret, so even the derived
+    // account key is refused on the wire.
+    let probe_dir = tempdir().unwrap();
+    let (probe_ep, _probe_key) =
+        meshly_core_test_support::test_endpoint_in_lookup(probe_dir.path(), lookup.clone())
+            .await
+            .unwrap();
+    let derived_key = derive_account_data_key(&[0x5Au8; 32]);
+    match probe_handshake(&probe_ep, provider_endpoint_id, "web", &derived_key).await {
+        Err(HandshakeError::AuthErr { code, .. }) => assert_eq!(code, AUTH_ERR_BAD_PROOF),
+        other => panic!("expected bad-proof while signed out, got {other:?}"),
+    }
+
+    // Hot login: write tokens carrying the same `akid` for both engines.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let provider_token =
+        account_token_with_akid(&provider_id, "hot-akid-user", Some(AKID_B64));
+    let consumer_token =
+        account_token_with_akid(&consumer_id, "hot-akid-user", Some(AKID_B64));
+    meshly_core_client::auth::login_with_token(
+        &provider_token,
+        ISSUER,
+        &provider_id,
+        &provider_auth,
+        now,
+    )
+    .expect("write provider auth.json");
+
+    // Wait for the provider to register before logging in the consumer: a
+    // consumer that discovers before the provider exists would not see it
+    // until the next peer refresh.
+    let provider_signed_in = wait_for_status(
+        &mut prx,
+        "provider hot-login account session with data key",
+        |snap| {
+            snap.groups.get("account").is_some_and(|group| {
+                group.control.state == ControlState::Registered && group.has_data_key
+            })
+        },
+    )
+    .await;
+    let features = feature_statuses(&provider_cfg, &provider_signed_in);
+    let web = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Expose && f.name == "web")
+        .expect("expose feature");
+    assert!(web.available, "{web:?}");
+
+    meshly_core_client::auth::login_with_token(
+        &consumer_token,
+        ISSUER,
+        &consumer_id,
+        &consumer_auth,
+        now,
+    )
+    .expect("write consumer auth.json");
+
+    let consumer_signed_in = wait_for_status(
+        &mut crx,
+        "consumer hot-login account session, provider discovered and listener bound",
+        |snap| {
+            let account_ready = snap.groups.get("account").is_some_and(|group| {
+                group.control.state == ControlState::Registered
+                    && group.has_data_key
+                    && group.peers.iter().any(|peer| {
+                        peer.node_id == provider_id
+                            && peer.services.iter().any(|service| service.name == "web")
+                    })
+            });
+            let bound = snap
+                .consumers
+                .get("web")
+                .is_some_and(|consumer| consumer.local_addr.is_some());
+            account_ready && bound
+        },
+    )
+    .await;
+    let local_addr: SocketAddr = consumer_signed_in.consumers["web"]
+        .local_addr
+        .as_deref()
+        .expect("consumer bound")
+        .parse()
+        .unwrap();
+
+    let mut tcp = tokio::net::TcpStream::connect(local_addr)
+        .await
+        .expect("connect local consumer");
+    tcp.write_all(b"hello-hot-login").await.unwrap();
+    let mut got = [0u8; 15];
+    tokio::time::timeout(Duration::from_secs(15), tcp.read_exact(&mut got))
+        .await
+        .expect("echo read timed out")
+        .expect("echo read failed");
+    assert_eq!(&got, b"hello-hot-login");
+
+    // Logout: deleting both auth files tears the account sessions down, the
+    // provider's accepted secrets return to empty and the consumer defers.
+    meshly_core_client::auth::remove_auth_file(&provider_auth).expect("remove provider auth");
+    meshly_core_client::auth::remove_auth_file(&consumer_auth).expect("remove consumer auth");
+    let provider_signed_out = wait_for_status(&mut prx, "provider logout removes account", |snap| {
+        snap.groups.is_empty()
+    })
+    .await;
+    let features = feature_statuses(&provider_cfg, &provider_signed_out);
+    let web = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Expose && f.name == "web")
+        .expect("expose feature");
+    assert!(!web.available, "{web:?}");
+
+    let consumer_signed_out = wait_for_status(
+        &mut crx,
+        "consumer logout returns to deferred",
+        |snap| {
+            snap.groups.is_empty()
+                && snap.consumers.get("web").is_some_and(|consumer| {
+                    consumer.state == ConsumerState::Deferred && consumer.local_addr.is_none()
+                })
+        },
+    )
+    .await;
+    assert_eq!(consumer_signed_out.consumers["web"].state, ConsumerState::Deferred);
+
+    match probe_handshake(&probe_ep, provider_endpoint_id, "web", &derived_key).await {
+        Err(HandshakeError::AuthErr { code, .. }) => assert_eq!(code, AUTH_ERR_BAD_PROOF),
+        other => panic!("expected bad-proof after logout, got {other:?}"),
+    }
+
+    pcancel.cancel();
+    ccancel.cancel();
+    for engine in [provider_engine, consumer_engine] {
+        tokio::time::timeout(Duration::from_secs(20), engine)
+            .await
+            .expect("engine returned after cancel")
+            .expect("engine task did not panic")
+            .expect("engine returned Ok");
+    }
+    router.shutdown().await.ok();
 }

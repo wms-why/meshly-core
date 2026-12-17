@@ -76,6 +76,7 @@ fn token_for(node: iroh::EndpointId, sub: &str, jti: &str) -> String {
         plan: "pro".into(),
         iat,
         exp: iat + 3600,
+        akid: None,
     };
     sign_entitlement_token(&signing_key(), &claims)
 }

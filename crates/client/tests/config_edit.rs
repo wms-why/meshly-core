@@ -1127,6 +1127,7 @@ fn bearer_token(node_id: &str, sub: &str) -> String {
         plan: "pro".into(),
         iat: now,
         exp: now + 3600,
+        akid: None,
     };
     sign_entitlement_token(&signing, &claims)
 }

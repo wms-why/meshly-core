@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::provider::dial_backend;
+use crate::provider::{AcceptedSecrets, dial_backend};
 
 /// How long a provider waits for the local backend to accept before giving
 /// up on a stream.
@@ -33,8 +33,9 @@ pub struct ExposeSpec {
     pub name: String,
     pub local_addr: SocketAddr,
     /// Secrets a peer may prove: the explicit `shared_secret` when set, else
-    /// the `data_key` of every group this service is exposed to.
-    pub accepted_secrets: Vec<Vec<u8>>,
+    /// the `data_key` of every group this service is exposed to. Shared with
+    /// the engine so hot login / logout refreshes it in place.
+    pub accepted_secrets: AcceptedSecrets,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.
     pub server_node_id: Option<iroh::EndpointId>,
@@ -89,9 +90,12 @@ async fn serve_stream(
     // The handshake itself is shared with [[static]] / [[ssh]]: it accepts
     // the HMAC path (AuthHello) and, for public services, the server relay
     // path (AuthRelay) after checking the peer NodeID.
+    // Snapshot the accepted secrets before the handshake so the lock is not
+    // held across the await; a hot login / logout applies to the next stream.
+    let accepted_secrets = spec.accepted_secrets.snapshot().await;
     let ctx = ServeContext {
         service: &spec.name,
-        accepted_secrets: &spec.accepted_secrets,
+        accepted_secrets: &accepted_secrets,
         server_node_id: spec.server_node_id,
         public: spec.public,
     };

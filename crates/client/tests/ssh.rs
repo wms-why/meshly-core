@@ -92,7 +92,7 @@ async fn spawn_ssh_provider(
         spec: Arc::new(SshSpec {
             name: service.to_string(),
             local_addr: backend_addr,
-            accepted_secrets: vec![secret.to_vec()],
+            accepted_secrets: vec![secret.to_vec()].into(),
             user: Some("ubuntu".into()),
             server_node_id: Some(iroh::SecretKey::generate().public()),
         }),

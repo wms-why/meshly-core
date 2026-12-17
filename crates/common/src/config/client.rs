@@ -59,9 +59,11 @@ pub struct ExposeConfig {
     /// expose to every joined group. `"*"` may not be mixed with names.
     ///
     /// A config with no group at all (no `[[join]]`, no `group_token`) is a
-    /// direct-node-to-node provider: `shared_secret` is required. Signed out
-    /// it is never registered; signed in to an entitlement token it registers
-    /// in the implicit account group (`account`).
+    /// provider with no derived `data_key`: an explicit `shared_secret` is
+    /// optional when the implicit account group has a data key from the
+    /// token's `akid` claim, otherwise the provider has nothing to accept.
+    /// Signed out it is never registered; signed in to an entitlement token
+    /// it registers in the implicit account group (`account`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
 }
@@ -586,9 +588,8 @@ fn validate_optional_secret(
         Some(_) => Ok(()),
         None if required => Err(format!(
             "{table} {name:?}: shared_secret is required when the target group has no \
-             data_key (group-less config, implicit account group, or legacy group_token); \
-             the account group only provides service discovery, the data plane still needs \
-             an explicit shared_secret"
+             data_key (legacy group_token config or direct node_id); \
+             set an explicit shared_secret"
         )),
         None => Ok(()),
     }
@@ -812,13 +813,13 @@ impl ClientConfig {
                 )));
             }
         }
-        // A legacy config, or a group-less config, has no `data_key`, so every
-        // service must carry an explicit `shared_secret`. Make the empty case
-        // explicit instead of relying on `[].iter().all(..) == true`: signing
-        // in later only adds the discovery-only account group, whose data plane
-        // still requires an explicit secret.
+        // Only a legacy `group_token` config has no `data_key` at all. A
+        // group-less config may now omit `shared_secret`: at runtime the
+        // implicit account session derives its `data_key` from the token's
+        // `akid` claim, and without one the provider/consumer reports a
+        // feature gap instead of failing config validation.
         let credentials = self.group_credentials();
-        let secret_required = credentials.is_empty() || credentials.iter().all(|c| c.is_legacy());
+        let secret_required = credentials.iter().any(|c| c.is_legacy());
 
         // Providers share the `meshly-core/<name>` ALPN namespace with each
         // other, and consumers share their own table namespace. A group
@@ -1572,9 +1573,25 @@ shared_secret = "a"
     }
 
     #[test]
-    fn group_less_expose_without_secret_is_a_config_error() {
+    fn group_less_expose_without_secret_loads_for_runtime_check() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
+"#,
+        )
+        .expect("group-less config may omit shared_secret; runtime reports the gap");
+        assert!(cfg.expose[0].shared_secret.is_none());
+    }
+
+    #[test]
+    fn legacy_group_token_still_requires_explicit_secrets() {
         let bad = r#"
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+group_token = "legacy"
 
 [[expose]]
 name = "ssh"
@@ -1590,25 +1607,22 @@ local_addr = "127.0.0.1:22"
     }
 
     #[test]
-    fn group_less_and_legacy_configs_require_explicit_secrets_on_ssh_forward() {
-        for prefix in [String::new(), "group_token = \"legacy\"\n".to_string()] {
-            let bad = format!(
-                r#"
+    fn legacy_group_token_requires_explicit_secrets_on_ssh_forward() {
+        let bad = r#"
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
-{prefix}
+group_token = "legacy"
+
 [[ssh_forward]]
 name = "shell"
 local_bind = "127.0.0.1:0"
-"#
-            );
-            let err = ClientConfig::load_from_str(&bad).unwrap_err();
-            match err {
-                ConfigError::Validate(s) => {
-                    assert!(s.contains("shared_secret is required"), "{s}");
-                    assert!(s.contains("account group"), "{s}");
-                }
-                other => panic!("expected validate error, got {other:?}"),
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("shared_secret is required"), "{s}");
+                assert!(s.contains("legacy group_token"), "{s}");
             }
+            other => panic!("expected validate error, got {other:?}"),
         }
     }
 

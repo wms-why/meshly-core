@@ -131,6 +131,13 @@ pub struct GroupStatus {
     pub control: ControlStatus,
     /// Online same-group peers from the server's `Discover` snapshot.
     pub peers: Vec<PeerStatus>,
+    /// Whether this session has a data-plane key (`data_key`) to authenticate
+    /// provider/consumer handshakes: always true for a joined group derived
+    /// from `name` + `password`, never for a legacy `group_token`, and for the
+    /// implicit account group true only when the entitlement token carried a
+    /// usable `akid` claim.
+    #[serde(default)]
+    pub has_data_key: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -322,12 +329,19 @@ impl RuntimeStatus {
 
     /// Pre-populate one joined group so `--status` lists it before the first
     /// connection attempt.
-    pub async fn describe_group(&self, name: &str, kind: &str, scope_key_prefix: &str) {
+    pub async fn describe_group(
+        &self,
+        name: &str,
+        kind: &str,
+        scope_key_prefix: &str,
+        has_data_key: bool,
+    ) {
         let mut g = self.groups.write().await;
         let entry = g.entry(name.to_string()).or_default();
         entry.name = name.to_string();
         entry.kind = kind.to_string();
         entry.scope_key_prefix = scope_key_prefix.to_string();
+        entry.has_data_key = has_data_key;
         drop(g);
         self.touch();
     }
@@ -567,14 +581,58 @@ pub struct FeatureStatus {
     pub reason: Option<String>,
 }
 
+/// Reason reported when a provider/consumer has neither an explicit
+/// `shared_secret` nor an account data key from the token's `akid` claim.
+const NO_DATA_KEY_REASON: &str =
+    "no shared_secret and no account data key (sign in with an akid token or set shared_secret)";
+
+/// Whether the session named `name` has a data-plane key.
+///
+/// Joined groups always derive one from `name` + `password`; the implicit
+/// account group reports it in `GroupStatus::has_data_key` (true only when the
+/// token carried a usable `akid` claim); legacy `group_token` has none.
+fn group_has_data_key(cfg: &ClientConfig, snapshot: &RuntimeSnapshot, name: &str) -> bool {
+    if cfg.join.iter().any(|j| j.name == name) {
+        return true;
+    }
+    snapshot
+        .groups
+        .get(name)
+        .is_some_and(|group| group.has_data_key)
+}
+
+/// Whether a provider table entry has a data-plane secret it can accept.
+///
+/// An explicit `shared_secret` wins outright. Otherwise at least one target
+/// group must have a data key: configured joined groups derive one, and the
+/// implicit account group has one only when the token carried `akid`.
+fn provider_has_data_key(
+    cfg: &ClientConfig,
+    snapshot: &RuntimeSnapshot,
+    declared: &[String],
+    explicit_secret: Option<&str>,
+) -> bool {
+    if explicit_secret.is_some() {
+        return true;
+    }
+    let mut targets = cfg.provider_groups(declared);
+    if targets.is_empty() && snapshot.groups.contains_key("account") {
+        targets = vec!["account".to_string()];
+    }
+    targets
+        .iter()
+        .any(|name| group_has_data_key(cfg, snapshot, name))
+}
+
 /// Derive per-feature availability from the runtime snapshot and config.
 ///
-/// Provider handlers are mounted unconditionally once the engine starts, so
-/// every configured provider is available (direct dial always works with its
-/// secret; server discovery is an independent group-session concern). Group
-/// features are available only when that group's control session is
-/// registered. Consumer features are available once their local listener is
-/// bound, and unavailable while deferred (no control session) or failed.
+/// Provider handlers are mounted unconditionally once the engine starts, so a
+/// provider is available when it has a data-plane secret (an explicit
+/// `shared_secret`, or a target group `data_key` from a joined group or the
+/// account token's `akid`). Group features are available only when that
+/// group's control session is registered. Consumer features are available,
+/// once their local listener is bound, and unavailable while deferred (no
+/// control session or no data key) or failed.
 pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<FeatureStatus> {
     let mut out = Vec::new();
 
@@ -625,15 +683,23 @@ pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<F
         });
     }
 
-    // Providers: handlers are mounted up front and are not gated on a session.
-    // A static provider whose `root_dir` is missing or not a directory stays
-    // mounted but is reported unavailable with the concrete filesystem gap.
-    for name in cfg.expose.iter().map(|e| e.name.clone()) {
+    // Providers: handlers are mounted up front and are not gated on a session,
+    // but a provider with no data-plane secret cannot accept any handshake, so
+    // it is reported unavailable with the concrete gap. A static provider
+    // whose `root_dir` is missing or not a directory stays mounted but is
+    // reported unavailable with the filesystem gap first.
+    for e in &cfg.expose {
+        let (available, reason) =
+            if provider_has_data_key(cfg, snapshot, &e.groups, e.shared_secret.as_deref()) {
+                (true, None)
+            } else {
+                (false, Some(NO_DATA_KEY_REASON.to_string()))
+            };
         out.push(FeatureStatus {
             kind: FeatureKind::Expose,
-            name,
-            available: true,
-            reason: None,
+            name: e.name.clone(),
+            available,
+            reason,
         });
     }
     for s in &cfg.static_services {
@@ -650,6 +716,8 @@ pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<F
                     s.root_dir.display()
                 )),
             )
+        } else if !provider_has_data_key(cfg, snapshot, &s.groups, s.shared_secret.as_deref()) {
+            (false, Some(NO_DATA_KEY_REASON.to_string()))
         } else {
             (true, None)
         };
@@ -660,12 +728,18 @@ pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<F
             reason,
         });
     }
-    for name in cfg.ssh.iter().map(|s| s.name.clone()) {
+    for s in &cfg.ssh {
+        let (available, reason) =
+            if provider_has_data_key(cfg, snapshot, &s.groups, s.shared_secret.as_deref()) {
+                (true, None)
+            } else {
+                (false, Some(NO_DATA_KEY_REASON.to_string()))
+            };
         out.push(FeatureStatus {
             kind: FeatureKind::Ssh,
-            name,
-            available: true,
-            reason: None,
+            name: s.name.clone(),
+            available,
+            reason,
         });
     }
 
@@ -1483,6 +1557,7 @@ mod tests {
                         config_editable: false,
                         config_revision: None,
                     }],
+                    has_data_key: true,
                 },
             )]
             .into(),

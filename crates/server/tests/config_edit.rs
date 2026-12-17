@@ -92,6 +92,7 @@ fn token_for_sub_jti(
             plan: "pro".into(),
             iat,
             exp,
+            akid: None,
         },
     )
 }

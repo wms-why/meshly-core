@@ -63,6 +63,14 @@ pub struct EntitlementClaims {
     pub plan: String,
     pub iat: i64,
     pub exp: i64,
+    /// Stable per-account key material (base64url, exactly 32 bytes). Absent on
+    /// tokens minted before this claim existed.
+    ///
+    /// Never derive this from `sub`: anyone who knows `sub` could bypass the
+    /// control plane and pass a provider's HMAC check. `akid` is random secret
+    /// material carried by the bearer token itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub akid: Option<String>,
 }
 
 /// A verified token plus the capabilities its scopes grant.
@@ -159,6 +167,19 @@ pub fn decode_unverified_claims(token: &str) -> Result<EntitlementClaims, Entitl
     };
     let bytes = decode_segment(payload)?;
     serde_json::from_slice(&bytes).map_err(|e| EntitlementError::InvalidClaims(e.to_string()))
+}
+
+/// Decode an entitlement token's `akid` claim into 32 bytes of account key
+/// material.
+///
+/// The claim is unpadded base64url (the same encoding every JWS segment uses)
+/// and must decode to exactly 32 bytes. Anything else — wrong length, padded
+/// or non-base64 — is treated as "no akid": session setup must not fail
+/// because an issuer sent a malformed optional claim, the caller may log a
+/// warning instead.
+pub fn decode_akid(akid: &str) -> Option<[u8; 32]> {
+    let bytes = URL_SAFE_NO_PAD.decode(akid).ok()?;
+    bytes.try_into().ok()
 }
 
 /// Verify a legacy single-key token (no `kid` header) and turn its scopes into
@@ -351,6 +372,7 @@ mod tests {
             plan: "pro".into(),
             iat: 1_700_000_000,
             exp: 1_700_000_500,
+            akid: None,
         }
     }
 
@@ -645,6 +667,66 @@ mod tests {
         assert_eq!(
             verify_entitlement_token(&active.verifying_key(), &keyed, &node(), None, claims.iat, 0),
             Err(EntitlementError::UnknownKeyId(kid("active-1")))
+        );
+    }
+
+    #[test]
+    fn akid_round_trips_with_and_without_the_claim() {
+        let signing = signing_key(SEED);
+
+        // Old tokens have no `akid`: absent on the wire, decoded as `None`.
+        let plain = claims();
+        assert_eq!(plain.akid, None);
+        let token = sign_entitlement_token(&signing, &plain);
+        let decoded = decode_unverified_claims(&token).unwrap();
+        assert_eq!(decoded.akid, None);
+        let payload = token.split('.').nth(1).unwrap();
+        let json = URL_SAFE_NO_PAD.decode(payload).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(value.get("akid").is_none(), "{value}");
+
+        // New tokens carry `akid` as unpadded base64url of exactly 32 bytes.
+        let raw = [0xABu8; 32];
+        let mut with_akid = claims();
+        with_akid.akid = Some(URL_SAFE_NO_PAD.encode(raw));
+        let token = sign_entitlement_token(&signing, &with_akid);
+        let decoded = decode_unverified_claims(&token).unwrap();
+        assert_eq!(decoded, with_akid);
+        assert_eq!(decoded.akid.as_deref().and_then(decode_akid), Some(raw));
+        let verified =
+            verify_entitlement_token(&key(), &token, &node(), None, claims().iat, 0).unwrap();
+        assert_eq!(verified.claims.akid, with_akid.akid);
+    }
+
+    #[test]
+    fn malformed_or_wrong_length_akid_is_treated_as_absent() {
+        // Wrong length (31 / 33 / empty), padded base64url, and non-base64.
+        let bad = [
+            URL_SAFE_NO_PAD.encode([0u8; 31]),
+            URL_SAFE_NO_PAD.encode([0u8; 33]),
+            String::new(),
+            format!("{}=", URL_SAFE_NO_PAD.encode([0u8; 30])),
+            "not*base64".to_string(),
+        ];
+        for raw in &bad {
+            assert_eq!(decode_akid(raw), None, "{raw:?}");
+        }
+
+        // A malformed claim does not invalidate the token itself: the session
+        // still verifies, and the client simply sees no account data key.
+        let signing = signing_key(SEED);
+        let mut claims = claims();
+        claims.akid = Some("not*base64".into());
+        let token = sign_entitlement_token(&signing, &claims);
+        let verified =
+            verify_entitlement_token(&key(), &token, &node(), None, claims.iat, 0).unwrap();
+        assert_eq!(
+            verified
+                .claims
+                .akid
+                .as_deref()
+                .and_then(decode_akid),
+            None
         );
     }
 }

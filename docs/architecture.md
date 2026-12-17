@@ -217,20 +217,21 @@ resolves the control-plane address lazily).
 - Resolving the control-plane address is lazy and retried with backoff inside
   the control loop. A resolution failure surfaces as that group's
   `Reconnecting` state plus `last_error`, never as a process exit.
-- A config with no group at all is valid. Provider services then need an
-  explicit `shared_secret`. Without a resolved login they are direct-only
-  (`provider_groups` is empty, nothing registered with the server). When a
-  stored entitlement token resolves (signed in), a group-less client opens an
+- A config with no group at all is valid. Without a resolved login the
+  provider is direct-only (`provider_groups` is empty, nothing registered
+  with the server): an explicit `shared_secret` still works, while a provider
+  relying on the account `data_key` stays unavailable. When a stored
+  entitlement token resolves (signed in), a group-less client opens an
   implicit account-group control session: `Hello.group_token` is empty (the
   `u1:` prefix is reserved; the server derives `u1:<sha256(sub)>` from the
   verified token) and local status names the group `account`. Providers
   register into that account group and it counts as the control session for
-  config-edit and consumers. The account group provides service discovery
-  only, not a data-plane key: providers and consumers still need an explicit
-  `shared_secret` (see "Account group data-plane key (Open issue)"). The
-  credential is also polled while a group-less engine runs signed out: a later
-  `login` starts the account session, registers providers there and binds
-  deferred consumers without a restart.
+  config-edit and consumers. The account group supplies a `data_key` only
+  when the token carries a usable `akid` claim (see "Account group data-plane
+  key"); without one providers and consumers still need an explicit
+  `shared_secret`. The credential is also polled while a group-less engine
+  runs signed out: a later `login` starts the account session, registers
+  providers there and binds deferred consumers without a restart.
 - Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session,
   unless they carry a direct `node_id`. In a group-less signed-out config they
   are reported as `deferred` and no local listener is bound (a later login
@@ -536,11 +537,10 @@ bridge):
 - `[[expose]]` / `[[static]]` have no `uuid` field: public HTTP publishing is
   disabled until the public identity is designed per service (see
   [`public-http.md`](public-http.md), "Open issue"). A provider service with no
-  joined group requires an explicit `shared_secret`; signed out it is
-  direct-only, signed in it registers in the implicit account group. The
-  account group only handles discovery — it does not supply a data-plane key,
-  so the explicit `shared_secret` stays required (see "Account group data-plane
-  key (Open issue)").
+  joined group may omit `shared_secret`; signed out it is direct-only (and
+  unavailable unless it has an explicit secret), signed in it registers in the
+  implicit account group and uses the token-derived `akid` data key when
+  present (see "Account group data-plane key").
 - A `[[static]].root_dir` that is missing or is not a directory is **not** a
   configuration error (`79`): it degrades that feature to `available: false`
   with a `reason` in the status `features` array.
@@ -579,6 +579,7 @@ A **node group** is defined by `name` + `password`. From that pair the
 | --- | --- | --- | --- |
 | `scope_key` | `b"meshly/group-scope-v1"` | client **and server** | `Hello.group_token`; the server's hash key for a group |
 | `data_key` | `b"meshly/group-data-v1"` | client only | default HMAC secret on the P2P data plane |
+| account `data_key` | `b"meshly/account-data-v1"` over the token's `akid` | client only | default HMAC secret for the implicit account group |
 
 - **Canonical input encoding is length-prefixed**, so `("a:b", "c")` and
   `("a", "b:c")` derive different keys. Do not "simplify" it to a
@@ -604,29 +605,39 @@ A **node group** is defined by `name` + `password`. From that pair the
   not be mixed with concrete names.
 - `shared_secret` is `Option<String>` on all five tables. Absent means "use the
   group `data_key`" — **except** with a legacy `group_token`, where it stays
-  required (there is no `data_key`), and **except** in the implicit account
-  group, which has no `data_key` today: both provider and consumer still need
-  an explicit `shared_secret`. When present it *replaces* the group keys: only
-  that secret is accepted.
+  required (there is no `data_key`; this is the only config that still fails
+  validation for a missing secret). In the implicit account group it uses the
+  `akid`-derived `data_key` when the token carries one, and otherwise the
+  provider reports `available: false` and the consumer stays deferred with a
+  reason. When present it *replaces* the group keys: only that secret is
+  accepted.
 - Server: `[groups] allow_adhoc / max_adhoc_groups` (default `false` / `0` =
   unlimited). `[[group]]` takes `password` or the legacy `group_token`, never
   both. A server may have zero `[[group]]` rows when `allow_adhoc = true`.
   Validation enforces `!groups.is_empty() || allow_adhoc`.
 
-### Account group data-plane key (Open issue)
+### Account group data-plane key
 
-The implicit `account` group authenticates the control plane only. It solves
-service discovery (registration/subscription) but does not automatically
-provide a data-plane key: provider and consumer still must carry an explicit
-`shared_secret`.
+The implicit `account` group authenticates the control plane and supplies
+service discovery (registration/subscription). It **also** supplies a
+data-plane `data_key` when the entitlement token carries an `akid` claim:
 
-Planned, not implemented: an entitlement token may carry a stable account-key
-claim (tentatively `akid`, base64url-encoded 32 bytes); the client would derive
-the account group's `data_key` from it, falling back to "an explicit
-`shared_secret` is required" when the claim is absent. The token issuer
-(`meshly-web` / server auth) must include that claim when minting a token. Do
-**not** derive the key from `sub`: anyone who knows `sub` could bypass the
-control plane and pass a provider's HMAC check.
+- `akid` is unpadded base64url of exactly 32 bytes of random per-account key
+  material. The client derives the account `data_key` with
+  `HMAC-SHA256(key = b"meshly/account-data-v1", msg = akid)`
+  (`common::group::derive_account_data_key`). A missing, wrong-length or
+  malformed `akid` is treated as absent (a warning may be logged) and never
+  fails session setup.
+- Two machines with the same account (same `akid` in their tokens) then
+  authenticate provider and consumer handshakes with no secret exchange.
+- Without `akid` the account group is discovery-only, exactly as before: a
+  provider reports `available: false` with a reason and a consumer stays
+  `Deferred` with a reason (engine still starts).
+- The token issuer (`meshly-web` / server auth) must include the `akid` claim
+  when minting tokens; old tokens without it keep verifying.
+- **Never derive the key from `sub`**: anyone who knows `sub` could bypass the
+  control plane and pass a provider's HMAC check. `akid` is random key material
+  inside the bearer token, so leaking the token already leaks account access.
 
 ### Runtime
 

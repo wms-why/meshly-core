@@ -126,13 +126,15 @@ control session is required and the control plane is unreachable, or when the
 endpoint cannot be bound (`StartupNotReady`; a pure direct config never returns
 `78` for an unreachable server), `79` invalid config (never retried), `64`
 usage, `1` runtime failure. Feature unavailability is reported
-in status and never affects the exit code: a group-less provider needs an
-explicit `shared_secret`; without a sign-in it is direct-only, while a
+in status and never affects the exit code: a group-less provider with no
+explicit `shared_secret` is direct-only (and unavailable) signed out, while a
 signed-in group-less client opens the automatic account group
 (`u1:<sha256(sub)>` on the server, local name `account`) and registers there;
-a login performed while a signed-out group-less engine is running is picked up
-without restart (account session, providers and deferred consumers start
-then). Consumers without a control session stay `deferred` (no local listener)
+when the token carries an `akid` claim the account session derives a
+`data_key` from it, otherwise the provider stays `available: false` and the
+consumer stays `deferred` with a reason. A login performed while a signed-out
+group-less engine is running is picked up without restart (account session,
+providers and deferred consumers start then). Consumers without a control session stay `deferred` (no local listener)
 unless they carry a direct `node_id` target (`[[consume]]` or
 `[[ssh_forward]]`); a signed-in account session counts as a control session.
 Status reports every group and configured service table entry in a `features`
@@ -159,13 +161,17 @@ themselves. `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
 absent = `tcp`); `meshly import` writes `[[ssh_forward]]` for `ssh` and
 `[[consume]]` otherwise.
 
-**Account group is discovery-only.** The implicit account group authenticates
-control-plane registration/subscription; it supplies no data-plane key, so
-providers and consumers still need an explicit `shared_secret`. Planned (not
-implemented): an entitlement-token `akid` claim (base64url 32 bytes) derives
-the account `data_key`, falling back to explicit `shared_secret` when absent;
-never derive it from `sub`, and the token issuer (`meshly-web` / server auth)
-must carry the claim. See `docs/architecture.md`.
+**Account group data key comes from the token's `akid` claim.** The implicit
+account group authenticates control-plane registration/subscription and
+provides discovery. When the entitlement token carries a usable `akid` claim
+(base64url, exactly 32 bytes), the client derives the account `data_key` as
+`HMAC-SHA256(key = b"meshly/account-data-v1", msg = akid)` and providers /
+consumers use it with no explicit `shared_secret`; without `akid` they fall
+back to an explicit `shared_secret`, and with neither a provider reports
+`available: false` and a consumer stays `Deferred` (both with a reason; the
+engine still starts). Never derive the key from `sub` — knowing `sub` must not
+grant data-plane access. The token issuer (`meshly-web` / server auth) must
+carry `akid` when minting tokens. See `docs/architecture.md`.
 
 **Table convergence is planned, not implemented.** The five service tables
 will converge to `[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]`

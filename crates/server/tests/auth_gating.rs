@@ -145,6 +145,7 @@ fn token_for_sub_jti(
         plan: "pro".into(),
         iat: now,
         exp,
+        akid: None,
     };
     sign_entitlement_token(&signing_key(), &claims)
 }
@@ -749,6 +750,7 @@ fn claims_for(node: EndpointId, jti: &str, now: i64) -> EntitlementClaims {
         plan: "pro".into(),
         iat: now,
         exp: now + 3600,
+        akid: None,
     }
 }
 

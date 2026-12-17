@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
 use meshly_core_common::tunnel::{BiStream, bridge};
 
-use crate::provider::dial_backend;
+use crate::provider::{AcceptedSecrets, dial_backend};
 
 /// How long to wait for the local `sshd` to accept a connection before
 /// giving up on a stream.
@@ -65,7 +65,7 @@ pub struct SshSpec {
     /// Local `sshd` to bridge to.
     pub local_addr: SocketAddr,
     /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
-    pub accepted_secrets: Vec<Vec<u8>>,
+    pub accepted_secrets: AcceptedSecrets,
     /// Optional login hint, for display only.
     pub user: Option<String>,
     /// NodeID of the server this client is configured with.
@@ -129,9 +129,10 @@ async fn serve_stream(
     recv: RecvStream,
 ) -> Result<()> {
     let service = spec.name.as_str();
+    let accepted_secrets = spec.accepted_secrets.snapshot().await;
     let ctx = ServeContext {
         service,
-        accepted_secrets: &spec.accepted_secrets,
+        accepted_secrets: &accepted_secrets,
         server_node_id: spec.server_node_id,
         // v1 has no public SSH: `AuthRelay` is always denied here.
         public: false,
@@ -183,7 +184,7 @@ mod tests {
         let spec = SshSpec {
             name: "home".into(),
             local_addr: addr("127.0.0.1:22"),
-            accepted_secrets: vec![b"s".to_vec()],
+            accepted_secrets: vec![b"s".to_vec()].into(),
             user: Some("root".into()),
             server_node_id: Some(iroh::SecretKey::generate().public()),
         };

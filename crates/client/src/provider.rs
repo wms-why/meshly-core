@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
@@ -28,6 +28,46 @@ use tracing::{debug, warn};
 /// accepting new streams instead of spawning unbounded tasks and buffering
 /// the unread stream state.
 pub const MAX_STREAMS_PER_CONN: usize = 128;
+
+/// Shared, updatable set of HMAC secrets a provider accepts.
+///
+/// The engine mounts each provider handler once at startup, but the secrets
+/// can change at runtime (hot login adding the account `data_key` from an
+/// `akid` claim, logout dropping it again). Handlers take a snapshot before
+/// every handshake, so the read lock is never held across the handshake
+/// await, and the engine updates the handle in place without rebuilding the
+/// router.
+#[derive(Clone, Default)]
+pub struct AcceptedSecrets(Arc<RwLock<Vec<Vec<u8>>>>);
+
+impl AcceptedSecrets {
+    pub fn new(secrets: Vec<Vec<u8>>) -> Self {
+        Self(Arc::new(RwLock::new(secrets)))
+    }
+
+    /// Clone the current secret list. The lock guard is released before the
+    /// return value is handed back.
+    pub async fn snapshot(&self) -> Vec<Vec<u8>> {
+        self.0.read().await.clone()
+    }
+
+    /// Replace the accepted secrets (hot login / logout refresh).
+    pub async fn replace(&self, secrets: Vec<Vec<u8>>) {
+        *self.0.write().await = secrets;
+    }
+}
+
+impl From<Vec<Vec<u8>>> for AcceptedSecrets {
+    fn from(secrets: Vec<Vec<u8>>) -> Self {
+        Self::new(secrets)
+    }
+}
+
+impl std::fmt::Debug for AcceptedSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcceptedSecrets(<redacted>)")
+    }
+}
 
 /// Dial `addr`, failing after `timeout`.
 pub async fn dial_backend(addr: SocketAddr, timeout: Duration) -> Result<tokio::net::TcpStream> {

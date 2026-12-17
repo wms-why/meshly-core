@@ -832,7 +832,7 @@ async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
         spec: Arc::new(ExposeSpec {
             name: "probe".into(),
             local_addr: backend,
-            accepted_secrets: vec![b"direct-secret".to_vec()],
+            accepted_secrets: vec![b"direct-secret".to_vec()].into(),
             server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         }),

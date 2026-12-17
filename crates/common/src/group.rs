@@ -64,6 +64,8 @@ pub const ACCOUNT_SCOPE_DOMAIN: &[u8] = b"meshly-account-group\0";
 pub const SCOPE_DOMAIN: &[u8] = b"meshly/group-scope-v1";
 /// Domain-separation key for [`derive_data_key`].
 pub const DATA_DOMAIN: &[u8] = b"meshly/group-data-v1";
+/// Domain-separation key for [`derive_account_data_key`].
+pub const ACCOUNT_DATA_DOMAIN: &[u8] = b"meshly/account-data-v1";
 
 /// Maximum group-name length in UTF-8 bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -157,6 +159,25 @@ pub fn account_group_scope(user_id: &str) -> String {
     hasher.update(user_id.as_bytes());
     let raw = hasher.finalize();
     format!("{ACCOUNT_SCOPE_PREFIX}{}", hex::encode(raw))
+}
+
+/// Derive the account group's `data_key` from an entitlement token's `akid`
+/// claim (32 bytes of random per-account key material).
+///
+/// Uses its own domain (`ACCOUNT_DATA_DOMAIN`), separate from the group
+/// `data_key` derivation, so the two key spaces can never collide. Never
+/// derive this from `sub`: `sub` is public and anyone who knows it could
+/// otherwise bypass the control plane and pass a provider's HMAC check.
+///
+/// Never send this to the server and never log it.
+pub fn derive_account_data_key(akid: &[u8; 32]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(ACCOUNT_DATA_DOMAIN)
+        .expect("HMAC accepts any key length");
+    mac.update(akid);
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
 }
 
 /// Derive the group's `data_key`: the default HMAC secret every member of
@@ -453,5 +474,28 @@ mod tests {
         assert_eq!(redacted.len(), 10);
         assert!(is_prefix(&redacted, &scope));
         assert!(!redacted.contains(&scope[10..]));
+    }
+
+    #[test]
+    fn account_data_key_is_deterministic_and_domain_separated() {
+        let akid = [0x5Au8; 32];
+        let first = derive_account_data_key(&akid);
+        assert_eq!(first, derive_account_data_key(&akid));
+        // Different akid → different data key.
+        assert_ne!(first, derive_account_data_key(&[0x5Bu8; 32]));
+
+        // Domain separation: the same 32 bytes fed through the group `data_key`
+        // derivation must not produce the account data key.
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(ACCOUNT_DATA_DOMAIN).unwrap();
+        mac.update(&akid);
+        let expected = mac.finalize().into_bytes();
+        assert_eq!(first.as_slice(), expected.as_slice());
+        assert_ne!(first, derive_data_key("account", "akid").unwrap());
+
+        // Pinned vector: cross-language parity for the account data key.
+        assert_eq!(
+            hex::encode(first),
+            "8cad74d79b84b646255d2580a4ac6761c43e12dd5f32bb294d60e53979d4247c"
+        );
     }
 }

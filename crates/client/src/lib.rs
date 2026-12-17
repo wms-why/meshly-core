@@ -558,6 +558,30 @@ const LOGIN_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// resolve its provider in (group-less and signed out).
 const NO_CONTROL_SESSION_REASON: &str = "not started: no control session (add [[join]] or sign in)";
 
+/// Why a consumer has no local listener yet: no explicit `shared_secret` and
+/// the account session has no data key (the token carried no usable `akid`).
+const NO_ACCOUNT_DATA_KEY_REASON: &str = "not started: no shared_secret and no account data key (sign in with an akid token or set shared_secret)";
+
+/// Derive the implicit account group's data-plane key from the token's `akid`
+/// claim.
+///
+/// A missing or malformed `akid` leaves the account group discovery-only
+/// (`None`). Never derive this from `sub`: `sub` is public, so anyone who
+/// knows it could bypass the control plane and pass a provider's HMAC check.
+fn account_data_key(claims: &meshly_core_common::auth::EntitlementClaims) -> Option<[u8; 32]> {
+    let raw = claims.akid.as_deref()?;
+    match meshly_core_common::auth::decode_akid(raw) {
+        Some(akid) => Some(meshly_core_common::group::derive_account_data_key(&akid)),
+        None => {
+            warn!(
+                sub = %claims.sub,
+                "entitlement token has a malformed akid claim; account session has no data_key"
+            );
+            None
+        }
+    }
+}
+
 /// Which kind of session a [`Session`] represents.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SessionKind {
@@ -705,6 +729,7 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
         } else {
             SessionKind::Joined
         };
+        let data_key = cred.data_key();
         status
             .describe_group(
                 &name,
@@ -714,13 +739,14 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
                     "derived"
                 },
                 &meshly_core_common::group::redact_scope_key(&scope_key),
+                data_key.is_some(),
             )
             .await;
         sessions.push(Session {
             name,
             kind,
             scope_key,
-            data_key: cred.data_key(),
+            data_key,
             control,
         });
     }
@@ -736,18 +762,20 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
     {
         let derived_scope = meshly_core_common::group::account_group_scope(&claims.sub);
         let control = GroupControl::new(ACCOUNT_GROUP_NAME, &derived_scope);
+        let data_key = account_data_key(&claims);
         status
             .describe_group(
                 ACCOUNT_GROUP_NAME,
                 "account",
                 &meshly_core_common::group::redact_scope_key(&derived_scope),
+                data_key.is_some(),
             )
             .await;
         sessions.push(Session {
             name: ACCOUNT_GROUP_NAME.to_string(),
             kind: SessionKind::Account,
             scope_key: String::new(),
-            data_key: None,
+            data_key,
             control,
         });
     }
@@ -755,11 +783,51 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
     Ok(Groups { sessions, status })
 }
 
+/// One mounted provider's refreshable accepted secrets.
+struct ProviderSecrets {
+    /// Service name, for log lines.
+    name: String,
+    /// Shared handle the mounted handler reads on every handshake.
+    handle: provider::AcceptedSecrets,
+    /// Declared `groups` (resolved through [`provider_targets`]).
+    groups: Vec<String>,
+    /// Explicit `shared_secret`; when set it always wins outright.
+    explicit_secret: Option<String>,
+}
+
 /// The router plus what each group's control session must register.
 struct Providers {
     router: Router,
     /// Services scoped to each group, in config order.
     registrations: HashMap<String, Vec<ServiceRegistration>>,
+    /// Handles for recomputing accepted secrets on session changes.
+    secrets: Vec<ProviderSecrets>,
+}
+
+/// Recomputes every mounted provider's accepted secrets from current sessions.
+///
+/// Explicit `shared_secret` wins; otherwise the target sessions' `data_key`s
+/// are accepted (joined groups always have one; the account session has one
+/// only while its token carries a usable `akid`). An empty result keeps the
+/// handler mounted but rejects every handshake.
+struct ProviderSecretRefresher<'a> {
+    config: &'a ClientConfig,
+    providers: &'a [ProviderSecrets],
+}
+
+impl ProviderSecretRefresher<'_> {
+    async fn refresh(&self, groups: &Groups) {
+        for provider in self.providers {
+            let target = provider_targets(self.config, groups, &provider.groups);
+            let secrets = accepted_secrets(provider.explicit_secret.as_deref(), &target, groups);
+            debug!(
+                service = %provider.name,
+                candidates = secrets.len(),
+                "provider accepted secrets refreshed"
+            );
+            provider.handle.replace(secrets).await;
+        }
+    }
 }
 
 /// The group names a provider table entry registers into.
@@ -857,13 +925,20 @@ async fn register_providers(
         let target = provider_targets(config, groups, declared_groups);
         accepted_secrets(explicit_secret, &target, groups)
     };
+    let mut provider_secrets: Vec<ProviderSecrets> = Vec::new();
 
     for e in &config.expose {
-        let accepted = provider(&e.groups, e.shared_secret.as_deref());
+        let handle = provider::AcceptedSecrets::new(provider(&e.groups, e.shared_secret.as_deref()));
+        provider_secrets.push(ProviderSecrets {
+            name: e.name.clone(),
+            handle: handle.clone(),
+            groups: e.groups.clone(),
+            explicit_secret: e.shared_secret.clone(),
+        });
         let spec = Arc::new(expose::ExposeSpec {
             name: e.name.clone(),
             local_addr: e.local_addr,
-            accepted_secrets: accepted,
+            accepted_secrets: handle,
             server_node_id,
             public: false,
         });
@@ -877,12 +952,18 @@ async fn register_providers(
         );
     }
     for s in &config.static_services {
-        let accepted = provider(&s.groups, s.shared_secret.as_deref());
+        let handle = provider::AcceptedSecrets::new(provider(&s.groups, s.shared_secret.as_deref()));
+        provider_secrets.push(ProviderSecrets {
+            name: s.name.clone(),
+            handle: handle.clone(),
+            groups: s.groups.clone(),
+            explicit_secret: s.shared_secret.clone(),
+        });
         let spec = Arc::new(static_http::StaticSpec {
             name: s.name.clone(),
             root_dir: s.root_dir.clone(),
             allow_directory_listing: s.allow_directory_listing,
-            accepted_secrets: accepted,
+            accepted_secrets: handle,
             server_node_id,
             public: false,
         });
@@ -897,11 +978,17 @@ async fn register_providers(
         );
     }
     for s in &config.ssh {
-        let accepted = provider(&s.groups, s.shared_secret.as_deref());
+        let handle = provider::AcceptedSecrets::new(provider(&s.groups, s.shared_secret.as_deref()));
+        provider_secrets.push(ProviderSecrets {
+            name: s.name.clone(),
+            handle: handle.clone(),
+            groups: s.groups.clone(),
+            explicit_secret: s.shared_secret.clone(),
+        });
         let spec = Arc::new(ssh::SshSpec {
             name: s.name.clone(),
             local_addr: s.local_addr,
-            accepted_secrets: accepted,
+            accepted_secrets: handle,
             user: s.user.clone(),
             server_node_id,
         });
@@ -919,6 +1006,7 @@ async fn register_providers(
     Ok(Providers {
         router: router_builder.spawn(),
         registrations,
+        secrets: provider_secrets,
     })
 }
 
@@ -1175,7 +1263,25 @@ async fn spawn_consumer_entry(
                 entry.name
             );
         };
-        let secret = resolve_consumer_secret(session, entry.shared_secret)?;
+        let secret = match resolve_consumer_secret(session, entry.shared_secret) {
+            Ok(secret) => secret,
+            // An account session without a data key (token had no `akid`) and
+            // no explicit `shared_secret` keeps the consumer deferred with an
+            // actionable reason instead of failing engine startup.
+            Err(err) if session.kind == SessionKind::Account => {
+                groups
+                    .status
+                    .set_consumer_state(
+                        entry.name,
+                        crate::status::ConsumerState::Deferred,
+                        None,
+                        Some(&err.to_string()),
+                    )
+                    .await;
+                return Ok(ConsumerStart::Deferred);
+            }
+            Err(err) => return Err(err),
+        };
         (session.control.clone(), secret, group_name)
     };
 
@@ -1293,6 +1399,7 @@ async fn spawn_deferred_consumers(
 /// list so a later login can start them again. Direct, joined and legacy
 /// consumers/control loops are untouched.
 async fn teardown_account_session(
+    refresher: &ProviderSecretRefresher<'_>,
     groups: &mut Groups,
     account_control: &mut Option<AbortHandle>,
     account_consumers: &mut HashMap<String, AbortHandle>,
@@ -1336,6 +1443,9 @@ async fn teardown_account_session(
             deferred_consumers.push(name);
         }
     }
+    // Drop the account `data_key` from every provider's accepted secrets:
+    // without the session only an explicit `shared_secret` remains.
+    refresher.refresh(groups).await;
     groups
         .status
         .set_auth(crate::status::AuthStatus {
@@ -1555,6 +1665,7 @@ async fn run_inner(
         "endpoint discovery mode configured"
     );
     let mut endpoint_builder = network_mode.endpoint_builder(secret_key);
+    let lookup_for_register = address_lookup.clone();
     if let Some(lookup) = address_lookup {
         endpoint_builder = endpoint_builder.address_lookup(lookup);
     }
@@ -1565,6 +1676,13 @@ async fn run_inner(
         .bind()
         .await
         .map_err(|e| startup_not_ready(anyhow::Error::new(e).context("bind Iroh endpoint")))?;
+    if let Some(lookup) = lookup_for_register {
+        // Test seam only (`address_lookup` is `Some` solely in the
+        // doc-hidden `run_with_*_address_lookup` entry points): make this
+        // engine dialable by peers sharing the in-memory lookup, mirroring
+        // `test_support::test_endpoint_in_lookup`.
+        lookup.add_endpoint_info(endpoint.addr());
+    }
 
     // The startup gate applies only when a control session is required: can
     // this host reach its control plane? No group, login, expose or consume
@@ -1578,7 +1696,12 @@ async fn run_inner(
     let Providers {
         router,
         registrations,
+        secrets: provider_secrets,
     } = register_providers(&config, &groups, &endpoint, server_node_id).await?;
+    let secret_refresher = ProviderSecretRefresher {
+        config: &config,
+        providers: &provider_secrets,
+    };
 
     let server_display = server_node_id
         .map(|id| id.fmt_short().to_string())
@@ -1690,6 +1813,7 @@ async fn run_inner(
                     });
                     if groups.has_account() {
                         teardown_account_session(
+                            &secret_refresher,
                             &mut groups,
                             &mut account_control,
                             &mut account_handles,
@@ -1703,21 +1827,26 @@ async fn run_inner(
                         let scope_key =
                             meshly_core_common::group::account_group_scope(&claims.sub);
                         let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
+                        let data_key = account_data_key(&claims);
                         groups
                             .status
                             .describe_group(
                                 ACCOUNT_GROUP_NAME,
                                 "account",
                                 &meshly_core_common::group::redact_scope_key(&scope_key),
+                                data_key.is_some(),
                             )
                             .await;
                         groups.sessions.push(Session {
                             name: ACCOUNT_GROUP_NAME.to_string(),
                             kind: SessionKind::Account,
                             scope_key: String::new(),
-                            data_key: None,
+                            data_key,
                             control: control.clone(),
                         });
+                        // A provider with no explicit secret picks up the
+                        // account `data_key` for the next handshake.
+                        secret_refresher.refresh(&groups).await;
                         groups.status.set_control_plane_required(true).await;
                         command_controls.push(control);
                         let mut registrations =
@@ -1891,7 +2020,9 @@ async fn run_config_edit_command(
 ///
 /// An explicit `shared_secret` wins outright: the group `data_key` is **not**
 /// accepted alongside it, which is what makes a per-service lock meaningful.
-/// Otherwise every target group's `data_key` is accepted.
+/// Otherwise every target group's `data_key` is accepted (joined groups and
+/// an account session whose token carried `akid`). An empty result means the
+/// handler stays mounted but rejects every handshake.
 fn accepted_secrets(
     explicit: Option<&str>,
     target_groups: &[String],
@@ -1910,8 +2041,8 @@ fn accepted_secrets(
 /// The HMAC secret a consumer uses for a service in `session`.
 ///
 /// An explicit `shared_secret` wins; otherwise the session `data_key` is the
-/// default. Legacy, account and direct sessions have no `data_key`, so a
-/// missing secret there is a config error.
+/// default. Legacy and direct sessions have no `data_key`; an account session
+/// has one only when the token carried a usable `akid` claim.
 fn resolve_consumer_secret(session: &Session, explicit: Option<&str>) -> Result<Vec<u8>> {
     if let Some(secret) = explicit {
         return Ok(secret.as_bytes().to_vec());
@@ -1925,11 +2056,7 @@ fn resolve_consumer_secret(session: &Session, explicit: Option<&str>) -> Result<
              set an explicit shared_secret on the consumer",
             session.name
         ),
-        SessionKind::Account => format!(
-            "group {:?} (account session) provides service discovery only and has no \
-             data_key; the data plane still needs an explicit shared_secret on the consumer",
-            session.name
-        ),
+        SessionKind::Account => NO_ACCOUNT_DATA_KEY_REASON.to_string(),
         SessionKind::Direct => "direct node_id requires an explicit shared_secret".to_string(),
         SessionKind::Joined => format!(
             "group {:?} has no data_key (joined session); \
