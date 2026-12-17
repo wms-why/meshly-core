@@ -396,8 +396,14 @@ pub async fn dial_stream(
                     return Ok(x);
                 }
                 Err(e) => {
-                    warn!(service = %state.spec.name, err = %e,
-                        "direct P2P failed; falling back to server relay");
+                    let direct_only = state.spec.provider_node_id.is_some();
+                    if direct_only {
+                        warn!(service = %state.spec.name, err = %e,
+                            "direct P2P failed; direct-only pairing has no relay fallback");
+                    } else {
+                        warn!(service = %state.spec.name, err = %e,
+                            "direct P2P failed; falling back to server relay");
+                    }
                     // If direct failed with an auth error, the cached
                     // provider id is stale; force a fresh subscribe on
                     // the next attempt.
@@ -405,7 +411,7 @@ pub async fn dial_stream(
                         invalidate_provider_cache(state).await;
                     }
                     // A direct-only pairing has no server relay fallback.
-                    if state.spec.provider_node_id.is_some() {
+                    if direct_only {
                         let msg = format!("{e:#}");
                         last_error = Some(e);
                         state

@@ -116,12 +116,15 @@ unavailability is reported in status, never as a startup failure: a group-less
 provider needs an explicit `shared_secret`; without a sign-in it is
 direct-only, while a signed-in group-less client opens the automatic account
 group (`u1:<sha256(sub)>` on the server, local name `account`) and registers
-there. Consumers without a control session stay `deferred` (no local listener)
-unless they carry a direct `node_id` target; a signed-in account session
-counts as a control session. Status reports every group and configured
-service table entry in a `features` array as `{kind, name, available,
-reason?}`; a feature gap stays on that entry and never affects `healthy` or
-the exit code. Tests in `crates/client/tests/engine.rs`
+there; a login performed while a signed-out group-less engine is running is
+picked up without restart (account session, providers and deferred consumers
+start then). Consumers without a control session stay `deferred` (no local
+listener) unless they carry a direct `node_id` target (`[[consume]]` or
+`[[ssh_forward]]`); a signed-in account session counts as a control session.
+Status reports every group and configured service table entry in a `features`
+array as `{kind, name, available, reason?}`; a feature gap stays on that
+entry, while `healthy` follows control-plane reachability (and registered
+aggregate control once a group session exists). Tests in `crates/client/tests/engine.rs`
 (`group_less_config_starts_and_defers_consumers`) and
 `crates/client/tests/status_cli.rs` pin this.
 

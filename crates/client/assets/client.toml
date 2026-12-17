@@ -93,15 +93,16 @@
 # groups     = ["home"]
 
 # --- consume (consumer side) ------------------------------------------------
-# Dial a peer's service and bind it locally. Consumers need a control session
-# (a joined group); with no group/session they are reported as `deferred` and
-# no local listener is bound.
+# Dial a peer's service and bind it locally. Consumers use a control session
+# (a joined group, or the automatic account group after login); with no
+# group/session they are reported as `deferred` and no local listener is bound.
 # [[consume]]
 # name       = "postgres"
 # local_bind = "127.0.0.1:5432"
 # group      = "home"        # omit for the only joined group
 # Direct node-to-node pairing (no server discovery, no relay): set the
 # provider's NodeID instead of `group`, plus an explicit `shared_secret`.
+# Direct entries start without a control session and work in any config.
 # node_id    = "<64-hex provider NodeID>"
 
 # SSH forwarding: same machinery, plus an ephemeral-port bind (`port 0`) and a
@@ -109,7 +110,9 @@
 # [[ssh_forward]]
 # name       = "office"
 # local_bind = "127.0.0.1:0"
-# group      = "home"
+# group      = "home"        # or set node_id for a direct pairing
+# node_id    = "<64-hex provider NodeID>"
+# shared_secret = "long-random-string"
 # user       = "root"
 # keepalive_secs = 15
 

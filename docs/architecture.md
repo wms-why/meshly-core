@@ -131,8 +131,13 @@ tables, because `toml` cannot emit a bare key after a table header.
   session `registered`; consumers require a bound local listener and report
   the deferral/failure reason otherwise (for example no control session).
   Human output prints one `feature <kind> <name>  unavailable  <reason>` line
-  per unavailable feature. Availability is diagnostic only and never changes
-  `healthy` or the exit code.
+  per unavailable feature. Availability is diagnostic only; `healthy` is
+  derived from control-plane reachability and aggregate control registration
+  (see Exit codes), not from individual feature entries. The top-level config
+  listings show each
+  consumer's effective `group` (for example `account` after a login, null
+  while deferred) and the direct-pairing `node_id` (consumers only for
+  `consume`/`ssh_forward`; omitted/absent for group consumers).
 - `meshly-core-server status [-c <toml>] [--offline]` — print the server's
   status document: resolved identity and config, licence snapshot, session
   counts, and the live fields `source`, `healthy`, `generated_at_ms`,
@@ -149,7 +154,7 @@ restating it.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | client: control plane reachable (per-feature availability lives in `features`); server: live under a licence that is neither expired nor invalid |
+| `0` | client: control plane reachable — a group-less client resolved/reached its control plane, or all configured/account group control sessions are `registered` (per-feature availability lives in `features`); server: live under a licence that is neither expired nor invalid |
 | `1` | runtime failure / server degraded (licence expired or invalid, remote admin read `403 not_licensed`, client engine crash) |
 | `2` | an update is available (`--check` / `--check-update`); `status` never returns it |
 | `3` | unreachable: missing socket, connection refused or timed out, non-2xx transport |
@@ -157,8 +162,9 @@ restating it.
 | `78` | transient not-ready (`EXIT_NOT_READY`): client could not reach its control plane (discovery, bind, probe); server config file is missing. Supervisors retry on it |
 | `79` | invalid config (`EXIT_CONFIG_INVALID`): TOML parse error, unknown field, failed validation, or the template could not be written. Supervisors must not retry |
 
-Feature unavailability is reported in the status document (`features`), never
-in `healthy` or as a failure code. `meshly-core-client run` returns `78` for an unreachable server and `79`
+Per-feature unavailability is reported in the status document (`features`) and
+never becomes a startup failure; losing every control session still clears
+`healthy` and returns `78` from `status`. `meshly-core-client run` returns `78` for an unreachable server and `79`
 for an invalid config; `meshly-core-client run --status` and the server's
 top-level `--status` keep working as deprecated aliases of `status --json` and
 `status --offline`, with one line on stderr; both go away at the next minor.
@@ -185,14 +191,19 @@ plane. It never depends on a group, a login, or any service table.
   `u1:` prefix is reserved; the server derives `u1:<sha256(sub)>` from the
   verified token) and local status names the group `account`. Providers
   register into that account group and it counts as the control session for
-  config-edit and consumers.
-- Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session. In a
-  group-less signed-out config they are reported as `deferred` and no local
-  listener is bound; provider handlers are always mounted and dial their local
+  config-edit and consumers. The credential is also polled while a group-less
+  engine runs signed out: a later `login` starts the account session, registers
+  providers there and binds deferred consumers without a restart.
+- Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session,
+  unless they carry a direct `node_id`. In a group-less signed-out config they
+  are reported as `deferred` and no local listener is bound (a later login
+  starts them); provider handlers are always mounted and dial their local
   backend only after a peer's handshake succeeds.
 - Status exposes per-feature `available` + `reason` in the `features` array
-  (groups and every provider/consumer table entry). A feature gap only shows
-  up on that feature's entry; it never changes `healthy` or the exit code.
+  (groups and every provider/consumer table entry). A feature gap is reported
+  on that entry; top-level `healthy` follows control-plane reachability and,
+  once any group session exists, requires the aggregate control session to be
+  `registered` so a lost server cannot stay healthy from startup state.
 - Configuration errors (`79`) are field-level: an all-commented config is
   valid, not "not ready".
 
@@ -487,10 +498,11 @@ bridge):
 - No group is not the legacy group: `join_names()` is empty for a group-less
   config and `"default"` only for a legacy `group_token`. Never collapse the
   two.
-- A direct pairing (`[[consume]].node_id`, `ServiceInvite.direct`) never
-  touches `[server]`, never registers and never falls back to relay. `group`
-  and `node_id` are mutually exclusive and a direct consumer requires an
-  explicit `shared_secret`.
+- A direct pairing (`[[consume]].node_id` / `[[ssh_forward]].node_id`,
+  `ServiceInvite.direct`) never touches `[server]`, never registers and never
+  falls back to relay. `group` and `node_id` are mutually exclusive and a
+  direct consumer requires an explicit `shared_secret`. Direct entries bypass
+  group resolution even in multi-group configs.
 
 ## Groups
 

@@ -5,8 +5,9 @@
 //! (`0600`, atomic write) or in `MESHLY_AUTH_TOKEN`. `AuthCredential::File` is
 //! re-read on every control reconnect, so running `login` while the engine is
 //! already connected hot-recovers without a restart. With no configured group,
-//! a token that resolves at startup also opens the implicit account-group
-//! control session (empty `Hello.group_token`; the server derives `u1:`).
+//! a token that resolves at startup — or appears later while the engine runs —
+//! opens the implicit account-group control session (empty
+//! `Hello.group_token`; the server derives `u1:`).
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "cli")]

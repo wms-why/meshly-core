@@ -200,3 +200,143 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
         .expect("engine returned Ok");
     router.shutdown().await.ok();
 }
+
+async fn spawn_required_auth_server(
+    server_dir: &tempfile::TempDir,
+    lookup: Arc<MemoryLookup>,
+) -> (iroh::Endpoint, iroh::protocol::Router, Arc<ServerState>) {
+    let policy = PolicyEngine::default_free();
+    policy.set_auth_config(ServerAuthConfig {
+        mode: AuthMode::Required,
+        key_set: KeySet::new().with_legacy_key(signing_key().verifying_key()),
+        issuer: ISSUER.into(),
+        clock_skew_secs: 300,
+    });
+    let state = ServerState::new(&[], &GroupsPolicyConfig::default(), &[]);
+    let handler = Arc::new(ControlHandler {
+        state: state.clone(),
+        config: ControlConfig {
+            heartbeat_interval: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_secs(1800),
+            public_scheme: "https",
+            public_base_domain: None,
+        },
+        policy,
+        audit: AuditLog::new(),
+    });
+    let (server, router) = meshly_core_test_support::test_provider_in_lookup(
+        server_dir.path(),
+        meshly_core_common::alpn::alpn_control(),
+        handler,
+        lookup,
+    )
+    .await
+    .unwrap();
+    (server, router, state)
+}
+
+/// A group-less client that starts signed out polls the credential file; a
+/// `login` written while it is running creates the account session, registers
+/// providers there and starts the deferred consumers without a restart.
+#[tokio::test]
+async fn login_while_running_starts_the_account_session_and_deferred_consumers() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+
+    let cfg_dir = tempdir().unwrap();
+    let auth_path = cfg_dir.path().join("auth.json");
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            groups: Vec::new(),
+        }],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+            node_id: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_and_address_lookup(
+        cfg,
+        AuthCredential::File(auth_path.clone()),
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    let startup = wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
+        snap.groups.is_empty()
+            && snap
+                .consumers
+                .get("db")
+                .is_some_and(|c| c.state == meshly_core_client::ConsumerState::Deferred)
+    })
+    .await;
+    assert!(!startup.auth.signed_in);
+
+    let token = account_token(&node_id, "alice");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    meshly_core_client::auth::login_with_token(&token, ISSUER, &node_id, &auth_path, now)
+        .expect("write auth.json while the engine is running");
+    let expected_scope = account_group_scope("alice");
+
+    let snapshot = wait_for_status(
+        &mut rx,
+        "hot-login account registration and consumer bind",
+        |snap| {
+            let account_ready = snap.groups.get("account").is_some_and(|group| {
+                group.kind == "account"
+                    && group.control.state == ControlState::Registered
+                    && group.peers.iter().any(|peer| {
+                        peer.node_id == node_id
+                            && peer.services.iter().any(|service| service.name == "web")
+                    })
+            });
+            let consumer = snap
+                .consumers
+                .get("db")
+                .is_some_and(|consumer| consumer.local_addr.is_some());
+            account_ready && consumer
+        },
+    )
+    .await;
+
+    assert!(snapshot.auth.signed_in);
+    assert_eq!(
+        state
+            .resolve_service("web", &expected_scope)
+            .map(|id| id.to_string()),
+        Some(node_id.clone()),
+        "provider registered after hot login",
+    );
+    let consumer = &snapshot.consumers["db"];
+    assert_eq!(consumer.group.as_deref(), Some("account"));
+    assert!(consumer.local_addr.is_some());
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}

@@ -195,6 +195,11 @@ pub struct SshForwardConfig {
     /// Group to resolve the provider in; see [`ConsumeConfig::group`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Direct provider NodeID for a node-to-node pairing; see
+    /// [`ConsumeConfig::node_id`]. Mutually exclusive with `group` and
+    /// requires an explicit `shared_secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     /// QUIC keep-alive interval for this service's tunnels, in seconds.
     ///
     /// Same semantics as [`SshExposeConfig::keepalive_secs`]: absent or
@@ -279,6 +284,7 @@ impl std::fmt::Debug for SshForwardConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("group", &self.group)
+            .field("node_id", &self.node_id)
             .field("keepalive_secs", &self.keepalive_secs)
             .field("user", &self.user)
             .finish()
@@ -569,6 +575,31 @@ fn validate_optional_secret(
     }
 }
 
+/// Validate a consumer target that names a provider NodeID directly.
+///
+/// Direct consumers never resolve a group, even in a multi-group config; they
+/// carry the full credential (explicit `shared_secret`) themselves and cannot
+/// also name a `group`.
+fn validate_direct_consumer_target(
+    table: &str,
+    name: &str,
+    group: Option<&str>,
+    node_id: &str,
+    shared_secret: Option<&str>,
+) -> Result<(), String> {
+    if normalize_node_id(node_id).is_none() {
+        return Err(format!(
+            "{table} {name:?}: node_id {node_id:?} is not a NodeID"
+        ));
+    }
+    if group.is_some() {
+        return Err(format!(
+            "{table} {name:?}: `group` and `node_id` are mutually exclusive"
+        ));
+    }
+    validate_optional_secret(table, name, shared_secret, true)
+}
+
 /// Implementation helpers on `ClientConfig` that turn `groups` / `group` into
 /// concrete names, shared by validation (to report errors) and the engine (to
 /// route services).
@@ -823,29 +854,29 @@ impl ClientConfig {
         for c in &self.consume {
             validate_service_name(&c.name)
                 .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
-            self.resolve_consumer_group(c.group.as_deref())
-                .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
-            if let Some(node_id) = &c.node_id {
-                if normalize_node_id(node_id).is_none() {
-                    return Err(v(format!(
-                        "consume {:?}: node_id {node_id:?} is not a NodeID",
-                        c.name
-                    )));
+            match c.node_id.as_deref() {
+                Some(node_id) => {
+                    validate_direct_consumer_target(
+                        "consume",
+                        &c.name,
+                        c.group.as_deref(),
+                        node_id,
+                        c.shared_secret.as_deref(),
+                    )
+                    .map_err(v)?;
                 }
-                if c.group.is_some() {
-                    return Err(v(format!(
-                        "consume {:?}: `group` and `node_id` are mutually exclusive",
-                        c.name
-                    )));
+                None => {
+                    self.resolve_consumer_group(c.group.as_deref())
+                        .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+                    validate_optional_secret(
+                        "consume",
+                        &c.name,
+                        c.shared_secret.as_deref(),
+                        secret_required,
+                    )
+                    .map_err(v)?;
                 }
             }
-            validate_optional_secret(
-                "consume",
-                &c.name,
-                c.shared_secret.as_deref(),
-                secret_required || c.node_id.is_some(),
-            )
-            .map_err(v)?;
             alpn_for_service(&c.name).map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
         }
         for s in &self.ssh {
@@ -862,15 +893,29 @@ impl ClientConfig {
             .map_err(v)?;
         }
         for s in &self.ssh_forward {
-            self.resolve_consumer_group(s.group.as_deref())
-                .map_err(|err| v(format!("ssh_forward {:?}: {err}", s.name)))?;
+            match s.node_id.as_deref() {
+                Some(node_id) => {
+                    validate_direct_consumer_target(
+                        "ssh_forward",
+                        &s.name,
+                        s.group.as_deref(),
+                        node_id,
+                        s.shared_secret.as_deref(),
+                    )
+                    .map_err(v)?;
+                }
+                None => {
+                    self.resolve_consumer_group(s.group.as_deref())
+                        .map_err(|err| v(format!("ssh_forward {:?}: {err}", s.name)))?;
+                }
+            }
             validate_ssh_entry(
                 "ssh_forward",
                 &s.name,
                 s.shared_secret.as_deref(),
                 s.keepalive_secs,
                 s.user.as_deref(),
-                secret_required,
+                secret_required || s.node_id.is_some(),
             )
             .map_err(v)?;
         }
@@ -2413,6 +2458,124 @@ local_addr = "127.0.0.1:8080"
         assert_eq!(
             cfg.resolved_server_target().url.as_deref(),
             Some("http://127.0.0.1:8443")
+        );
+    }
+}
+
+#[cfg(test)]
+mod direct_consumer_config_tests {
+    use super::*;
+
+    const PROVIDER: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+
+    fn multi_group(extra: &str) -> String {
+        format!(
+            r#"
+[[join]]
+name = "home"
+password = "home-password"
+
+[[join]]
+name = "office"
+password = "office-password"
+
+{extra}
+"#
+        )
+    }
+
+    #[test]
+    fn direct_consume_bypasses_multi_group_resolution() {
+        let cfg = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+"#
+        )))
+        .expect("direct consumer is valid in a multi-group config");
+        assert_eq!(cfg.consumer_group(cfg.consume[0].group.as_deref()), None);
+        assert_eq!(cfg.consume[0].node_id.as_deref(), Some(PROVIDER));
+    }
+
+    #[test]
+    fn direct_consume_rejects_group_and_missing_secret() {
+        let err = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "home"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+"#
+        )))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
+
+        let err = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+"#
+        )))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("shared_secret is required"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_ssh_forward_bypasses_multi_group_resolution() {
+        let cfg = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+"#
+        )))
+        .expect("direct ssh_forward is valid in a multi-group config");
+        assert_eq!(cfg.ssh_forward[0].node_id.as_deref(), Some(PROVIDER));
+
+        let err = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+group = "home"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+"#
+        )))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
+
+        let err = ClientConfig::load_from_str(&multi_group(
+            r#"
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+node_id = "not-a-node-id"
+shared_secret = "service-secret"
+"#,
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not a NodeID"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -630,3 +630,71 @@ impl ProtocolHandler for TestRelay {
         Ok(())
     }
 }
+
+// ----------------------------------------------------------------------
+// Test: direct-only provider_node_id never falls back to server relay
+// ----------------------------------------------------------------------
+#[tokio::test]
+async fn dial_stream_direct_only_does_not_fall_back_to_reachable_relay() {
+    let server_lookup = Arc::new(MemoryLookup::new());
+    let consumer_lookup = Arc::new(MemoryLookup::new());
+    let backend_addr = spawn_echo_backend().await;
+
+    let (provider_ep, provider_router) = spawn_expose_provider(
+        TEST_SERVICE,
+        TEST_SECRET,
+        backend_addr,
+        server_lookup.clone(),
+    )
+    .await;
+    let provider_id = provider_ep.id();
+
+    // A reachable relay that *would* bridge to the provider if the direct-only
+    // consumer mistakenly fell back to it.
+    let relay_handler = Arc::new(TestRelay::new());
+    let dir = tempdir().unwrap();
+    let (server_ep, server_router) = meshly_core_test_support::test_provider_in_lookup(
+        dir.path(),
+        alpn_data(),
+        relay_handler.clone(),
+        server_lookup.clone(),
+    )
+    .await
+    .unwrap();
+    relay_handler.set_endpoint(server_ep.clone()).await;
+    consumer_lookup.add_endpoint_info(server_ep.addr());
+
+    let consumer = make_consumer_offline(consumer_lookup).await;
+    let mut state = make_consume_state(
+        consumer.clone(),
+        server_ep.id(),
+        provider_id,
+        TEST_SERVICE,
+        TEST_SECRET,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await;
+    Arc::get_mut(&mut state)
+        .expect("unique consume state")
+        .spec
+        .provider_node_id = Some(provider_id);
+
+    let err = tokio::time::timeout(Duration::from_secs(15), dial_stream(&state))
+        .await
+        .expect("direct-only dial timed out")
+        .expect_err("direct-only dial must fail instead of using relay");
+    assert!(
+        format!("{err:#}").to_lowercase().contains("connect")
+            || format!("{err:#}").to_lowercase().contains("provider"),
+        "unexpected direct-only failure: {err:#}"
+    );
+    let snap = state.status.snapshot().await;
+    let svc = snap.consumers.get(TEST_SERVICE).expect("consumer status");
+    assert_ne!(svc.mode.as_deref(), Some("relay"), "relay was not used");
+    assert_eq!(svc.state, meshly_core_client::status::ConsumerState::Failed);
+
+    drop(state);
+    drop(consumer);
+    server_router.shutdown().await.ok();
+    provider_router.shutdown().await.ok();
+}

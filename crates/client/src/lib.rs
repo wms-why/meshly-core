@@ -520,6 +520,11 @@ pub async fn run_with_config_edit_commands_and_address_lookup_with_timeout(
 /// labels local status and routing.
 pub const ACCOUNT_GROUP_NAME: &str = "account";
 
+/// Poll interval for a login performed while a group-less engine is already
+/// running. `AuthCredential::File` is re-read here until an account session
+/// can be created, after which its control loop owns credential refreshes.
+const LOGIN_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
 /// An authenticated session in the automatic account group. Present only
 /// when the config joins no manual group and a stored entitlement token
 /// resolves at startup.
@@ -861,31 +866,82 @@ fn spawn_control_loops(
         let name = account.control.name.clone();
         let services = registrations.remove(&name).unwrap_or_default();
         let publishes = publishes.remove(&name).unwrap_or_default();
-        control_tasks.spawn(control_loop(ControlContext {
-            endpoint: engine.endpoint.clone(),
-            server_addr: engine.server_addr_shared.clone(),
-            control: account.control.clone(),
-            registration: Registration {
-                // Account placement is derived by the server from the
-                // verified entitlement token; `u1:` in `Hello.group_token`
-                // is explicitly reserved and rejected.
-                scope_key: String::new(),
-                client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
-                node_label: node_label_for_this_host(),
-                services,
-                publishes,
-            },
-            group_name: name,
-            publish_disabled: Arc::new(AtomicBool::new(false)),
-            publish_failures: Arc::new(AtomicU32::new(0)),
-            status: groups.status.clone(),
-            events: engine.events.clone(),
-            cancel: engine.cancel.clone(),
-            auth: engine.auth.clone(),
-            config_edit: engine.config_edit.cloned(),
-        }));
+        spawn_account_control_loop(
+            &mut control_tasks,
+            engine,
+            groups,
+            account.control.clone(),
+            services,
+            publishes,
+        );
     }
     control_tasks
+}
+
+/// Spawn the control loop for the implicit account session.
+///
+/// `scope_key` is empty on the wire: the server derives the account group
+/// (`u1:<sha256(sub)>`) from the verified entitlement token and rejects a
+/// client-supplied `u1:` value in `Hello.group_token`.
+fn spawn_account_control_loop(
+    control_tasks: &mut JoinSet<()>,
+    engine: &Engine<'_>,
+    groups: &Groups,
+    control: Arc<GroupControl>,
+    services: Vec<ServiceRegistration>,
+    publishes: Vec<PublishRequest>,
+) {
+    control_tasks.spawn(control_loop(ControlContext {
+        endpoint: engine.endpoint.clone(),
+        server_addr: engine.server_addr_shared.clone(),
+        control,
+        registration: Registration {
+            scope_key: String::new(),
+            client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
+            node_label: node_label_for_this_host(),
+            services,
+            publishes,
+        },
+        group_name: ACCOUNT_GROUP_NAME.to_string(),
+        publish_disabled: Arc::new(AtomicBool::new(false)),
+        publish_failures: Arc::new(AtomicU32::new(0)),
+        status: groups.status.clone(),
+        events: engine.events.clone(),
+        cancel: engine.cancel.clone(),
+        auth: engine.auth.clone(),
+        config_edit: engine.config_edit.cloned(),
+    }));
+}
+
+/// Provider registrations a group-less signed-in client publishes into its
+/// implicit account group.
+///
+/// `register_providers` builds these at startup when a token was already
+/// present; this mirrors that mapping for a login performed after startup.
+fn account_service_registrations(config: &ClientConfig) -> Vec<ServiceRegistration> {
+    let mut services = Vec::new();
+    for e in &config.expose {
+        services.push(ServiceRegistration {
+            name: e.name.clone(),
+            kind: "tcp".to_string(),
+            requires_service_secret: e.shared_secret.is_some(),
+        });
+    }
+    for s in &config.static_services {
+        services.push(ServiceRegistration {
+            name: s.name.clone(),
+            kind: "static".to_string(),
+            requires_service_secret: s.shared_secret.is_some(),
+        });
+    }
+    for s in &config.ssh {
+        services.push(ServiceRegistration {
+            name: s.name.clone(),
+            kind: "ssh".to_string(),
+            requires_service_secret: s.shared_secret.is_some(),
+        });
+    }
+    services
 }
 
 /// One `[[consume]]` / `[[ssh_forward]]` row, normalised.
@@ -898,8 +954,8 @@ struct ConsumerEntry<'a> {
     name: &'a str,
     local_bind: SocketAddr,
     group: Option<&'a str>,
-    /// Direct provider NodeID (`[[consume]].node_id`); `None` for group
-    /// consumers and for `[[ssh_forward]]`.
+    /// Direct provider NodeID (`[[consume]].node_id` / `[[ssh_forward]].node_id`);
+    /// `None` for group consumers.
     node_id: Option<&'a str>,
     shared_secret: Option<&'a str>,
     keepalive_secs: Option<u64>,
@@ -908,16 +964,12 @@ struct ConsumerEntry<'a> {
     ssh_user: Option<String>,
 }
 
-/// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
-async fn spawn_consumers(
-    config: &ClientConfig,
-    engine: &Engine<'_>,
-    groups: &Groups,
-) -> Result<JoinSet<()>> {
+/// Build the reconnect policy shared by every consumer task.
+fn consumer_reconnect_config(config: &ClientConfig) -> consume::ReconnectConfig {
     // Clamp user-provided backoff to sane lower bounds. Without this a
     // typo like `initial_backoff_ms = 0` would hot-loop the consume
     // task on a missing provider.
-    let reconnect = consume::ReconnectConfig {
+    consume::ReconnectConfig {
         initial_backoff_ms: clamp_backoff(
             "reconnect.initial_backoff_ms",
             config.reconnect.initial_backoff_ms,
@@ -929,9 +981,12 @@ async fn spawn_consumers(
             100,
         ),
         prefer_direct: config.reconnect.prefer_direct,
-    };
+    }
+}
 
-    let entries = config
+/// Both consumer tables, normalised into one ordered iterator.
+fn consumer_entries(config: &ClientConfig) -> impl Iterator<Item = ConsumerEntry<'_>> {
+    config
         .consume
         .iter()
         .map(|c| ConsumerEntry {
@@ -950,54 +1005,74 @@ async fn spawn_consumers(
             name: &s.name,
             local_bind: s.local_bind,
             group: s.group.as_deref(),
-            node_id: None,
+            node_id: s.node_id.as_deref(),
             shared_secret: s.shared_secret.as_deref(),
             keepalive_secs: s.keepalive_secs,
             kind: "ssh",
             ssh_user: s.user.clone(),
-        }));
+        }))
+}
 
-    let mut tasks: JoinSet<()> = JoinSet::new();
-    for entry in entries {
-        let direct_provider = match entry.node_id {
-            Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
-                format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
-            })?),
-            None => None,
-        };
+async fn spawn_consumer_entry(
+    entry: ConsumerEntry<'_>,
+    config: &ClientConfig,
+    engine: &Engine<'_>,
+    groups: &Groups,
+    reconnect: &consume::ReconnectConfig,
+    tasks: &mut JoinSet<()>,
+) -> Result<()> {
+    let direct_provider = match entry.node_id {
+        Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
+            format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
+        })?),
+        None => None,
+    };
 
-        groups
-            .status
-            .describe_consumer(entry.name, entry.kind)
-            .await;
+    groups
+        .status
+        .describe_consumer(entry.name, entry.kind)
+        .await;
 
-        let (control, shared_secret, group_label) = if direct_provider.is_some() {
-            // Direct node-to-node pairing needs no server session: an inert
-            // control handle is kept only because `ConsumeState` shares one
-            // type with group consumers.
-            let secret = entry.shared_secret.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{} {:?}: direct node_id requires an explicit shared_secret",
-                    entry.table,
-                    entry.name
-                )
-            })?;
-            (
-                GroupControl::new("direct", ""),
-                secret.as_bytes().to_vec(),
-                "direct".to_string(),
+    let (control, shared_secret, group_label) = if direct_provider.is_some() {
+        // Direct node-to-node pairing needs no server session: an inert
+        // control handle is kept only because `ConsumeState` shares one
+        // type with group consumers.
+        let secret = entry.shared_secret.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} {:?}: direct node_id requires an explicit shared_secret",
+                entry.table,
+                entry.name
             )
-        } else {
-            // A group-less consumer uses the automatic account group when
-            // signed in; otherwise there is no control session and it stays
-            // deferred (no listener).
-            let resolved = config.consumer_group(entry.group).or_else(|| {
-                groups
-                    .account
-                    .as_ref()
-                    .map(|account| account.control.name.clone())
-            });
-            let Some(group_name) = resolved else {
+        })?;
+        (
+            GroupControl::new("direct", ""),
+            secret.as_bytes().to_vec(),
+            "direct".to_string(),
+        )
+    } else {
+        // A group-less consumer uses the automatic account group when
+        // signed in; otherwise there is no control session and it stays
+        // deferred (no listener).
+        let resolved = config.consumer_group(entry.group).or_else(|| {
+            groups
+                .account
+                .as_ref()
+                .map(|account| account.control.name.clone())
+        });
+        let Some(group_name) = resolved else {
+            groups
+                .status
+                .set_consumer_state(
+                    entry.name,
+                    crate::status::ConsumerState::Deferred,
+                    None,
+                    Some("not started: no control session (add [[join]] or sign in)"),
+                )
+                .await;
+            return Ok(());
+        };
+        let Some(control) = groups.controls.get(&group_name).cloned() else {
+            if groups.controls.is_empty() {
                 groups
                     .status
                     .set_consumer_state(
@@ -1007,64 +1082,82 @@ async fn spawn_consumers(
                         Some("not started: no control session (add [[join]] or sign in)"),
                     )
                     .await;
-                continue;
-            };
-            let Some(control) = groups.controls.get(&group_name).cloned() else {
-                if groups.controls.is_empty() {
-                    groups
-                        .status
-                        .set_consumer_state(
-                            entry.name,
-                            crate::status::ConsumerState::Deferred,
-                            None,
-                            Some("not started: no control session (add [[join]] or sign in)"),
-                        )
-                        .await;
-                    continue;
-                }
-                anyhow::bail!(
-                    "{} {:?}: unknown group {group_name:?}",
-                    entry.table,
-                    entry.name
-                );
-            };
-            let secret =
-                resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
-            (control, secret, group_name)
-        };
-
-        groups
-            .status
-            .set_consumer_group(entry.name, &group_label)
-            .await;
-
-        let state = Arc::new(consume::ConsumeState {
-            spec: consume::ConsumeSpec {
-                name: entry.name.to_string(),
-                local_bind: entry.local_bind,
-                shared_secret,
-                provider_node_id: direct_provider,
-            },
-            server_addr: engine.server_addr.clone(),
-            group: control,
-            endpoint: engine.endpoint.clone(),
-            cached_provider: tokio::sync::Mutex::new(None),
-            reconnect,
-            status: groups.status.clone(),
-            keepalive_secs: entry.keepalive_secs,
-            kind: entry.kind,
-            ssh_user: entry.ssh_user.clone(),
-            cancel: engine.cancel.clone(),
-        });
-        let name = entry.name.to_string();
-        tasks.spawn(async move {
-            if let Err(e) = consume::run(state).await {
-                warn!(service = %name, err = %e, "consumer task ended");
+                return Ok(());
             }
-        });
-    }
+            anyhow::bail!(
+                "{} {:?}: unknown group {group_name:?}",
+                entry.table,
+                entry.name
+            );
+        };
+        let secret =
+            resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
+        (control, secret, group_name)
+    };
 
+    groups
+        .status
+        .set_consumer_group(entry.name, &group_label)
+        .await;
+
+    let state = Arc::new(consume::ConsumeState {
+        spec: consume::ConsumeSpec {
+            name: entry.name.to_string(),
+            local_bind: entry.local_bind,
+            shared_secret,
+            provider_node_id: direct_provider,
+        },
+        server_addr: engine.server_addr.clone(),
+        group: control,
+        endpoint: engine.endpoint.clone(),
+        cached_provider: tokio::sync::Mutex::new(None),
+        reconnect: *reconnect,
+        status: groups.status.clone(),
+        keepalive_secs: entry.keepalive_secs,
+        kind: entry.kind,
+        ssh_user: entry.ssh_user.clone(),
+        cancel: engine.cancel.clone(),
+    });
+    let name = entry.name.to_string();
+    tasks.spawn(async move {
+        if let Err(e) = consume::run(state).await {
+            warn!(service = %name, err = %e, "consumer task ended");
+        }
+    });
+    Ok(())
+}
+
+/// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
+async fn spawn_consumers(
+    config: &ClientConfig,
+    engine: &Engine<'_>,
+    groups: &Groups,
+) -> Result<JoinSet<()>> {
+    let reconnect = consumer_reconnect_config(config);
+    let mut tasks = JoinSet::new();
+    for entry in consumer_entries(config) {
+        spawn_consumer_entry(entry, config, engine, groups, &reconnect, &mut tasks).await?;
+    }
     Ok(tasks)
+}
+
+/// Spawn the group-less consumers that were deferred until a login appeared
+/// while the engine was already running. Only non-direct entries with no
+/// configured group belong to the implicit account group.
+async fn spawn_account_consumers(
+    config: &ClientConfig,
+    engine: &Engine<'_>,
+    groups: &Groups,
+    tasks: &mut JoinSet<()>,
+) -> Result<()> {
+    let reconnect = consumer_reconnect_config(config);
+    for entry in consumer_entries(config) {
+        if entry.node_id.is_some() || config.consumer_group(entry.group).is_some() {
+            continue;
+        }
+        spawn_consumer_entry(entry, config, engine, groups, &reconnect, tasks).await?;
+    }
+    Ok(())
 }
 
 /// Tear the engine down in the one order that does not strand a stream.
@@ -1219,7 +1312,7 @@ async fn run_inner(
         "control plane resolved"
     );
 
-    let groups = init_groups(&config, &auth).await?;
+    let mut groups = init_groups(&config, &auth).await?;
     groups
         .status
         .set_control_plane(crate::status::ControlPlaneStatus {
@@ -1344,11 +1437,60 @@ async fn run_inner(
     let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_COMMANDS));
     let mut command_tasks: JoinSet<()> = JoinSet::new();
     let mut commands = commands;
+    let mut account_login_tick = tokio::time::interval(LOGIN_WATCH_INTERVAL);
+    account_login_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_account_token: Option<String> = None;
     loop {
         while command_tasks.try_join_next().is_some() {}
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = account_login_tick.tick(),
+                if groups.joined.is_empty()
+                    && groups.account.is_none()
+                    && matches!(auth, AuthCredential::File(_)) =>
+            {
+                let token = auth.resolve();
+                if token != last_account_token {
+                    last_account_token = token.clone();
+                    if let Some(token) = token
+                        && let Ok(claims) =
+                            meshly_core_common::auth::decode_unverified_claims(&token)
+                    {
+                        let scope_key =
+                            meshly_core_common::group::account_group_scope(&claims.sub);
+                        let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
+                        groups
+                            .controls
+                            .insert(ACCOUNT_GROUP_NAME.to_string(), control.clone());
+                        groups
+                            .status
+                            .describe_group(
+                                ACCOUNT_GROUP_NAME,
+                                "account",
+                                &meshly_core_common::group::redact_scope_key(&scope_key),
+                            )
+                            .await;
+                        groups.account = Some(AccountSession {
+                            control: control.clone(),
+                        });
+                        command_controls.push(control.clone());
+                        spawn_account_control_loop(
+                            &mut control_tasks,
+                            &engine,
+                            &groups,
+                            control,
+                            account_service_registrations(&config),
+                            Vec::new(),
+                        );
+                        if let Err(e) =
+                            spawn_account_consumers(&config, &engine, &groups, &mut tasks).await
+                        {
+                            warn!(err = %e, "failed to start account consumers after login");
+                        }
+                    }
+                }
+            },
             command = next_command(&mut commands) => match command {
                 ClientCommand::RefreshPeers => {
                     for control in &command_controls {

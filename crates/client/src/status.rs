@@ -800,12 +800,14 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Whether the snapshot counts as connected.
 ///
-/// Startup only requires reaching the control plane. A feature being
-/// unavailable (a group session still registering, a consumer deferred, a
-/// failed login) is reported by [`feature_statuses`] and never flips this
-/// top-level health flag or the exit code.
+/// A group-less client has no control session by design, so a resolved
+/// control plane is the best available signal. Once any group (configured or
+/// the implicit account group) exists, health follows the control session and
+/// clears when it is lost/reconnecting instead of staying true from startup.
+/// Per-feature gaps are reported separately by [`feature_statuses`].
 pub fn is_healthy(snapshot: &RuntimeSnapshot) -> bool {
-    snapshot.control_plane.node_id.is_some() || snapshot.control.state == ControlState::Registered
+    (snapshot.groups.is_empty() && snapshot.control_plane.node_id.is_some())
+        || snapshot.control.state == ControlState::Registered
 }
 
 /// Exit code for a status document: 0 connected, 78 not reachable.
@@ -905,21 +907,45 @@ fn status_document(
             "keepalive_secs": s.keepalive_secs,
             "groups": cfg.provider_groups(&s.groups),
         })).collect::<Vec<_>>(),
-        "consume": cfg.consume.iter().map(|c| serde_json::json!({
-            "name": c.name,
-            "local_bind": c.local_bind.to_string(),
-            "group": cfg.consumer_group(c.group.as_deref()),
-        })).collect::<Vec<_>>(),
+        "consume": cfg.consume.iter().map(|c| {
+            let runtime_group = snapshot
+                .consumers
+                .get(&c.name)
+                .and_then(|s| s.group.clone());
+            let group = if c.node_id.is_some() {
+                None
+            } else {
+                cfg.consumer_group(c.group.as_deref()).or(runtime_group)
+            };
+            serde_json::json!({
+                "name": c.name,
+                "local_bind": c.local_bind.to_string(),
+                "group": group,
+                "node_id": c.node_id,
+            })
+        }).collect::<Vec<_>>(),
         // `local_bind` is what was *requested*; the port actually bound
         // (which matters when it was 0) lives under
         // `runtime.consumers.<name>.local_addr`.
-        "ssh_forward": cfg.ssh_forward.iter().map(|s| serde_json::json!({
-            "name": s.name,
-            "local_bind": s.local_bind.to_string(),
-            "user": s.user,
-            "keepalive_secs": s.keepalive_secs,
-            "group": cfg.consumer_group(s.group.as_deref()),
-        })).collect::<Vec<_>>(),
+        "ssh_forward": cfg.ssh_forward.iter().map(|s| {
+            let runtime_group = snapshot
+                .consumers
+                .get(&s.name)
+                .and_then(|c| c.group.clone());
+            let group = if s.node_id.is_some() {
+                None
+            } else {
+                cfg.consumer_group(s.group.as_deref()).or(runtime_group)
+            };
+            serde_json::json!({
+                "name": s.name,
+                "local_bind": s.local_bind.to_string(),
+                "user": s.user,
+                "keepalive_secs": s.keepalive_secs,
+                "group": group,
+                "node_id": s.node_id,
+            })
+        }).collect::<Vec<_>>(),
         "runtime": snapshot,
     })
 }
@@ -1915,7 +1941,16 @@ shared_secret = "service-secret"
             Some("server rejected group")
         );
         assert!(by_name("account").available);
-        assert!(is_healthy(&snapshot), "feature gaps never change healthy");
+        assert!(
+            !is_healthy(&snapshot),
+            "a reconnecting control group must not stay healthy"
+        );
+        snapshot.groups.remove("broken");
+        snapshot.control = aggregate_control(&snapshot.groups);
+        assert!(
+            is_healthy(&snapshot),
+            "all remaining control sessions are registered"
+        );
     }
 
     #[test]
@@ -1969,5 +2004,113 @@ shared_secret = "service-secret"
         assert_eq!(web["available"], true);
         assert!(web.get("reason").is_none());
         assert!(!doc.to_string().contains("service-secret"));
+    }
+}
+
+#[cfg(test)]
+mod consumer_target_tests {
+    use super::*;
+
+    const PROVIDER: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+
+    #[test]
+    fn status_entries_report_direct_node_id_and_effective_account_group() {
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+[[consume]]
+name = "direct-db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+
+[[consume]]
+name = "account-db"
+local_bind = "127.0.0.1:3308"
+shared_secret = "service-secret"
+
+[[ssh_forward]]
+name = "account-shell"
+local_bind = "127.0.0.1:2222"
+shared_secret = "service-secret"
+"#
+        ))
+        .expect("valid config");
+        let snapshot = RuntimeSnapshot {
+            control_plane: ControlPlaneStatus {
+                node_id: Some("ab".repeat(32)),
+                ..Default::default()
+            },
+            groups: [(
+                "account".to_string(),
+                GroupStatus {
+                    name: "account".into(),
+                    kind: "account".into(),
+                    control: ControlStatus {
+                        state: ControlState::Registered,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            consumers: [
+                (
+                    "direct-db".to_string(),
+                    ConsumerStatus {
+                        group: Some("direct".into()),
+                        state: ConsumerState::Idle,
+                        local_addr: Some("127.0.0.1:40000".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "account-db".to_string(),
+                    ConsumerStatus {
+                        group: Some("account".into()),
+                        state: ConsumerState::Idle,
+                        local_addr: Some("127.0.0.1:40001".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "account-shell".to_string(),
+                    ConsumerStatus {
+                        group: Some("account".into()),
+                        state: ConsumerState::Idle,
+                        local_addr: Some("127.0.0.1:40002".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let meta = StatusMeta {
+            config_path: "client.toml",
+            version: "test",
+            generated_at_ms: 0,
+            uptime_ms: 0,
+            source: "probe",
+        };
+        let doc = status_document(&cfg, &"cd".repeat(32), &snapshot, &meta);
+
+        let consume = doc["consume"].as_array().expect("consume array");
+        let direct = consume
+            .iter()
+            .find(|c| c["name"] == "direct-db")
+            .expect("direct consume");
+        assert_eq!(direct["node_id"], PROVIDER);
+        assert!(direct["group"].is_null(), "{direct}");
+        let account_db = consume
+            .iter()
+            .find(|c| c["name"] == "account-db")
+            .expect("account consume");
+        assert!(account_db["node_id"].is_null(), "{account_db}");
+        assert_eq!(account_db["group"], "account");
+
+        let ssh = &doc["ssh_forward"][0];
+        assert_eq!(ssh["name"], "account-shell");
+        assert!(ssh["node_id"].is_null(), "{ssh}");
+        assert_eq!(ssh["group"], "account");
     }
 }

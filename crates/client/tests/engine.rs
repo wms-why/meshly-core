@@ -11,12 +11,15 @@ use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 use meshly_core_client::{
     CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState, RuntimeSnapshot,
     is_server_unreachable, run_with_address_lookup,
 };
-use meshly_core_common::alpn::alpn_control;
+use meshly_core_common::alpn::{alpn_control, alpn_for_service};
 use meshly_core_common::config::{ClientConfig, ConsumeConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 /// Accepts the startup probe connection and holds it until the client closes.
@@ -398,4 +401,128 @@ fn assert_status_is_initial(snap: &RuntimeSnapshot) {
         snap.control.state
     );
     assert!(snap.consumers.is_empty());
+}
+
+async fn spawn_echo_backend() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = tcp.shutdown().await;
+                            return;
+                        }
+                        Ok(n) => {
+                            if tcp.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A direct consumer paired with a real provider exchanges bytes end to end,
+/// with no group and no server subscription involved.
+#[tokio::test]
+async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let backend = spawn_echo_backend().await;
+
+    let provider_dir = tempfile::tempdir().expect("provider tempdir");
+    let handler = Arc::new(ExposeHandler {
+        spec: Arc::new(ExposeSpec {
+            name: "probe".into(),
+            local_addr: backend,
+            accepted_secrets: vec![b"direct-secret".to_vec()],
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
+        }),
+    });
+    let (provider, provider_router) = meshly_core_test_support::test_provider_in_lookup(
+        provider_dir.path(),
+        alpn_for_service("probe").unwrap(),
+        handler,
+        lookup.clone(),
+    )
+    .await
+    .expect("spawn provider");
+
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, server_router) = spawn_probe_server(&server_dir, &lookup).await;
+
+    let dir = tempfile::tempdir().expect("client tempdir");
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "probe".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("direct-secret".into()),
+            group: None,
+            node_id: Some(provider.id().to_string()),
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("direct config validates");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+
+    let local_addr = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap)) => {
+                    if let Some(addr) = snap
+                        .consumers
+                        .get("probe")
+                        .and_then(|c| c.local_addr.clone())
+                    {
+                        break addr;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("engine closed before direct consumer bound"),
+            }
+        }
+    })
+    .await
+    .expect("direct consumer bound");
+    let local_addr: std::net::SocketAddr = local_addr.parse().unwrap();
+
+    let mut tcp = tokio::net::TcpStream::connect(local_addr)
+        .await
+        .expect("connect local consumer");
+    tcp.write_all(b"hello-direct").await.unwrap();
+    let mut got = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(10), tcp.read_exact(&mut got))
+        .await
+        .expect("echo read timed out")
+        .expect("echo read failed");
+    assert_eq!(&got, b"hello-direct");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+    server_router.shutdown().await.ok();
+    provider_router.shutdown().await.ok();
 }
