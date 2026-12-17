@@ -9,6 +9,7 @@ use meshly_core_common::config::ResolvedServerTarget;
 use tokio::sync::RwLock;
 
 use crate::discovery::DiscoveryOptions;
+use crate::status::ControlPlaneStatus;
 
 /// A shared cell holding the control plane's identity plus its dial hints.
 ///
@@ -20,6 +21,7 @@ pub struct ServerAddrCell {
     target: ResolvedServerTarget,
     options: Option<DiscoveryOptions>,
     current: RwLock<Option<EndpointAddr>>,
+    resolved_control_plane: RwLock<Option<ControlPlaneStatus>>,
 }
 
 impl ServerAddrCell {
@@ -32,12 +34,18 @@ impl ServerAddrCell {
             target,
             options,
             current: RwLock::new(initial),
+            resolved_control_plane: RwLock::new(None),
         })
     }
 
     /// The currently cached address, without running discovery.
     pub async fn current(&self) -> Option<EndpointAddr> {
         self.current.read().await.clone()
+    }
+
+    /// The control-plane metadata from the most recent successful resolution.
+    pub async fn resolved_control_plane(&self) -> Option<ControlPlaneStatus> {
+        self.resolved_control_plane.read().await.clone()
     }
 
     /// Return the cached address, or resolve discovery and cache the result.
@@ -53,13 +61,17 @@ impl ServerAddrCell {
             None => crate::discovery::resolve(&self.target).await?,
         };
         let addr = resolved.endpoint_addr()?;
+        let metadata = ControlPlaneStatus::from_resolved(&resolved);
         *self.current.write().await = Some(addr.clone());
+        *self.resolved_control_plane.write().await = Some(metadata);
         Ok(addr)
     }
 
-    /// Replace the cached address, e.g. from a background discovery refresh.
-    pub async fn set(&self, addr: EndpointAddr) {
+    /// Replace the cached address and its control-plane metadata, e.g. from a
+    /// background discovery refresh.
+    pub async fn set(&self, addr: EndpointAddr, control_plane: Option<ControlPlaneStatus>) {
         *self.current.write().await = Some(addr);
+        *self.resolved_control_plane.write().await = control_plane;
     }
 }
 
@@ -89,7 +101,7 @@ mod tests {
             Some(EndpointAddr::new(old)),
         );
         assert_eq!(cell.current().await.expect("initial address").id, old);
-        cell.set(EndpointAddr::new(new)).await;
+        cell.set(EndpointAddr::new(new), None).await;
         assert_eq!(cell.current().await.expect("updated address").id, new);
     }
 
@@ -104,6 +116,17 @@ mod tests {
         let resolved = cell.resolve().await.expect("static target resolves");
         assert_eq!(resolved.id, id);
         assert_eq!(cell.current().await.expect("cached").id, id);
+        let control_plane = cell
+            .resolved_control_plane()
+            .await
+            .expect("resolution cached its control-plane metadata");
+        assert_eq!(
+            control_plane.node_id.as_deref(),
+            Some(meshly_core_common::canonical_node_id(&id).as_str())
+        );
+        assert_eq!(control_plane.mode, "self_hosted");
+        assert_eq!(control_plane.source, "static");
+        assert_eq!(control_plane.trust, "pinned_by_config");
     }
 
     #[tokio::test]
@@ -111,5 +134,6 @@ mod tests {
         let cell = ServerAddrCell::new(static_target(None), None, None);
         assert!(cell.resolve().await.is_err());
         assert!(cell.current().await.is_none());
+        assert!(cell.resolved_control_plane().await.is_none());
     }
 }

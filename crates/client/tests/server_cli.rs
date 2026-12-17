@@ -323,7 +323,10 @@ fn import_of_a_service_code_adds_a_consume_entry_with_the_override_bind() {
         ],
     );
     let text = expect_ok(&out, "import service");
-    assert!(text.contains(r#"[[consume]] "dsh" added"#), "{text}");
+    assert!(
+        text.contains(r#"[[consume]] kind="tcp" "dsh" added"#),
+        "{text}"
+    );
     assert!(!text.contains(SERVICE_SECRET), "secret leaked: {text}");
 
     let written = std::fs::read_to_string(&config).expect("read config");

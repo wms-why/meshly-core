@@ -341,6 +341,10 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     })
     .await;
     assert!(!startup.auth.signed_in);
+    assert!(
+        startup.control_plane.node_id.is_none(),
+        "no control plane is resolved before a session is needed: {startup:?}"
+    );
 
     let token = account_token(&node_id, "alice");
     let now = std::time::SystemTime::now()
@@ -373,6 +377,14 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     .await;
 
     assert!(snapshot.auth.signed_in);
+    let server_id = server.id().to_string();
+    assert_eq!(
+        snapshot.control_plane.node_id.as_deref(),
+        Some(server_id.as_str()),
+        "lazy resolution publishes the server node id into status"
+    );
+    assert_eq!(snapshot.control_plane.source, "static");
+    assert_eq!(snapshot.control_plane.trust, "pinned_by_config");
     assert_eq!(
         state
             .resolve_service("web", &expected_scope)

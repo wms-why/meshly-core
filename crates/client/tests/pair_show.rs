@@ -89,3 +89,74 @@ groups = ["*"]
     assert_eq!(payload.password(), Some("office-password"));
     assert_eq!(payload.service_kind(), Some("ssh"));
 }
+
+#[test]
+fn pair_show_carries_discovery_url_for_join_and_legacy_configs() {
+    let join_cfg = ClientConfig::load_from_str(&format!(
+        r#"
+[server]
+url = "https://mesh.example.com"
+node_id = "{SERVER}"
+
+[[join]]
+name = "home"
+password = "home-password"
+
+[[provide]]
+kind = "tcp"
+name = "nas-web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "svc-secret"
+"#
+    ))
+    .expect("valid join config with url");
+    let join = invite_for_published_service(&join_cfg, None, None, None, None, Vec::new(), None)
+        .expect("join invite");
+    assert_eq!(join.url(), Some("https://mesh.example.com"));
+    assert_eq!(decode_invite(&encode(&join).unwrap()).unwrap(), join);
+
+    let legacy_cfg = ClientConfig::load_from_str(&format!(
+        r#"
+group_token = "tok"
+
+[server]
+url = "https://mesh.example.com"
+node_id = "{SERVER}"
+
+[[provide]]
+kind = "tcp"
+name = "nas-web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "svc-secret"
+"#
+    ))
+    .expect("valid legacy config with url");
+    let legacy =
+        invite_for_published_service(&legacy_cfg, None, None, None, None, Vec::new(), None)
+            .expect("legacy invite");
+    assert!(legacy.direct_provider().is_none());
+    assert_eq!(legacy.url(), Some("https://mesh.example.com"));
+    assert_eq!(decode_invite(&encode(&legacy).unwrap()).unwrap(), legacy);
+}
+
+#[test]
+fn pair_show_direct_invite_never_carries_a_discovery_url() {
+    let cfg = ClientConfig::load_from_str(&format!(
+        r#"
+[server]
+url = "https://mesh.example.com"
+node_id = "{SERVER}"
+
+[[provide]]
+kind = "tcp"
+name = "nas-web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "svc-secret"
+"#
+    ))
+    .expect("valid group-less config with url");
+    let payload = invite_for_published_service(&cfg, None, None, None, None, Vec::new(), None)
+        .expect("direct invite");
+    assert!(payload.direct_provider().is_some());
+    assert_eq!(payload.url(), None);
+}

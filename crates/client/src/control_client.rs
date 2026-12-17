@@ -1103,7 +1103,12 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
             r = ctx.server_addr.resolve() => r,
         };
         let server_addr = match server_addr {
-            Ok(addr) => addr,
+            Ok(addr) => {
+                if let Some(control_plane) = ctx.server_addr.resolved_control_plane().await {
+                    ctx.status.set_control_plane(control_plane).await;
+                }
+                addr
+            }
             Err(e) => {
                 let delay_ms = backoff.next_delay_ms(rand::random::<f64>());
                 let msg = format!("resolve control plane: {e:#}");
@@ -1172,11 +1177,11 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
                 if session.authenticated == Some(false) && auth_token.is_some() {
                     warn!(
                         group = %ctx.group_name,
-                        "server did not accept the entitlement token; managed relay/publish may be refused"
+                        "server did not accept the entitlement token; managed relay may be refused"
                     );
                     ctx.status
                         .set_auth_warning(Some(
-                            "server rejected the entitlement token; managed relay and public publish are unavailable"
+                            "server rejected the entitlement token; managed relay is unavailable"
                                 .into(),
                         ))
                         .await;
@@ -1292,7 +1297,7 @@ async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
         }
     } else if !matches!(ctx.auth, crate::auth::AuthCredential::None) {
         auth.warning =
-            Some("not signed in; managed relay and public publish are unavailable".into());
+            Some("not signed in; managed relay is unavailable".into());
     }
     ctx.status.set_auth(auth).await;
 }

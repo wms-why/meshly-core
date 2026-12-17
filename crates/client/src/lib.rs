@@ -1451,7 +1451,7 @@ async fn teardown_account_session(
         .set_auth(crate::status::AuthStatus {
             signed_in: false,
             source: auth.source().map(str::to_string),
-            warning: Some("not signed in; managed relay and public publish are unavailable".into()),
+            warning: Some("not signed in; managed relay is unavailable".into()),
             ..Default::default()
         })
         .await;
@@ -1645,13 +1645,7 @@ async fn run_inner(
     if let Some(resolved) = &control_plane {
         groups
             .status
-            .set_control_plane(crate::status::ControlPlaneStatus {
-                mode: resolved.mode.as_str().to_string(),
-                source: resolved.source.as_str().to_string(),
-                trust: resolved.trust.as_str().to_string(),
-                url: resolved.url.clone(),
-                node_id: Some(resolved.node_id.clone()),
-            })
+            .set_control_plane(crate::status::ControlPlaneStatus::from_resolved(resolved))
             .await;
     }
 
@@ -2273,16 +2267,9 @@ async fn refresh_discovery_once(
     let resolved = crate::discovery::resolve_with(target, options).await?;
     let node_id = resolved.node_id.clone();
     let refreshed_addr = resolved.endpoint_addr()?;
-    server_addr.set(refreshed_addr).await;
-    status
-        .set_control_plane(crate::status::ControlPlaneStatus {
-            mode: resolved.mode.as_str().to_string(),
-            source: resolved.source.as_str().to_string(),
-            trust: resolved.trust.as_str().to_string(),
-            url: resolved.url.clone(),
-            node_id: Some(node_id.clone()),
-        })
-        .await;
+    let control_plane = crate::status::ControlPlaneStatus::from_resolved(&resolved);
+    server_addr.set(refreshed_addr, Some(control_plane.clone())).await;
+    status.set_control_plane(control_plane).await;
     info!(
         source = resolved.source.as_str(),
         trust = resolved.trust.as_str(),

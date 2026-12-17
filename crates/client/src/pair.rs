@@ -491,23 +491,32 @@ pub fn invite_for_published_service(
     let srv = resolved_control_server_node_id(cfg)?;
 
     if cfg.join.is_empty() {
-        // Legacy `group_token` config: keep the old shape, carrying `kind`.
+        // Legacy `group_token` config: keep the old shape, carrying `kind`
+        // and the discovery URL when the target has one.
         let grp = cfg.group_token.clone().ok_or_else(|| {
             anyhow!("config uses [[join]]; pairing requires a `group_token` or a [[join]] entry")
         })?;
         let payload = PairingPayload::new_with_kind(srv, grp, svc, sec, bind, label, Some(kind))
             .context("build pairing payload")?;
-        return Ok(payload.as_invite());
+        let mut invite = payload.as_invite();
+        if let InvitePayload::Service(service) = &mut invite {
+            service.url = cfg.resolved_server_target().url;
+        }
+        invite
+            .validate()
+            .map_err(from_invite_error)
+            .context("build pairing payload")?;
+        return Ok(invite);
     }
 
     // `[[join]]` config: a service invite carrying `group` + `password` for
-    // the selected join entry.
+    // the selected join entry, plus the discovery URL when the target has one.
     let join = select_join(cfg, group)?;
     let payload = InvitePayload::Service(ServiceInvite {
         v: INVITE_SCHEMA_VERSION,
         srv,
         direct: false,
-        url: None,
+        url: cfg.resolved_server_target().url,
         group: Some(join.name.clone()),
         password: Some(join.password.clone()),
         grp: None,

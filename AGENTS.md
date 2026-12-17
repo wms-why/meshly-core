@@ -153,14 +153,16 @@ Tests in `crates/client/tests/engine.rs`
 `ServiceInvite.direct`) never registers with the control plane and never falls
 back to relay, but it still needs address discovery (n0 or a configured relay;
 optional `addrs` / `relay_url` dial hints on `[[consume]]`, carriable in a
-pairing code as `ServiceInvite.addrs` / `ServiceInvite.relay`,
-and only valid with `node_id` / `direct`). It makes one dial attempt per local
+pairing code as `ServiceInvite.addrs` / `ServiceInvite.relay`, valid only with
+`node_id` / `direct` and forbidden on a non-direct service invite). It makes one dial attempt per local
 connection — no six-attempt backoff inside the dialer — and is exempt from the
 local-provider name-conflict check; consumers remain unique among themselves.
 Provider entries are unique among themselves and consumer entries among
-themselves. `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
-absent = `tcp`); `meshly import` writes `[[consume]] kind = "ssh"` for `ssh` and
-`tcp` otherwise.
+themselves. The advisory service kind is `ServiceInvite.service_kind` on the
+wire (`tcp` / `ssh` / `static`, absent = `tcp`; Rust field
+`ServiceInvite.kind` is renamed because `InvitePayload` already uses `kind` as
+its tag); `meshly import` writes `[[consume]] kind = "ssh"` for `ssh` and `tcp`
+otherwise.
 
 **Account group data key comes from the token's `akid` claim.** The implicit
 account group authenticates control-plane registration/subscription and

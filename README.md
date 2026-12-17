@@ -95,9 +95,11 @@ plane is the default, so a client with no `[server]` block just works; see
 `meshly-core-client config init` writes a fully commented template to the
 second location (never overwriting an existing file), and `config path` prints
 the file that would be used. `import` and `server set` create the file if it is
-missing, and merge into it if it exists. A file that is still the untouched template makes
-`run` exit **78** (`EX_CONFIG`) instead of starting a client that does nothing;
-the packaged autostart launcher retries on exactly that code.
+missing, and merge into it if it exists. A missing config file is written from
+the shipped template and started; the untouched template is an empty, valid
+config. Exit **78** (`EX_TEMPFAIL`) is reserved for a transiently unreachable
+control plane when a control session is required, or an endpoint that cannot
+be bound; an invalid config is **79** (`EX_CONFIG`).
 
 ## Connecting to a server
 
@@ -221,13 +223,18 @@ Notes:
   advisory metadata for humans and UIs, not a different protocol. A peer can
   consume your `kind = "ssh"` provider with a `kind = "tcp"` consumer, and
   vice versa.
-- All client-side service entries share **one** service-name namespace. A name
-  declared in two of them (e.g. an `ssh` provider and a `tcp` provider both
-  named `home`) is a config error, because both would register the same
-  ALPN.
+- Provider entries are unique among themselves, and consumer entries are
+  unique among themselves. A group consumer also may not reuse a local
+  provider's name (the lookup would be ambiguous); a direct consumer carrying
+  `node_id` is exempt. Two providers with the same name (e.g. a `kind = "ssh"`
+  and a `kind = "tcp"` provider both named `home`) are always a config error,
+  because both would register the same ALPN.
+
 - Legacy table names (`[[expose]]`, `[[static]]`, `[[ssh]]`, `[[ssh_forward]]`)
   remain readable as deprecated aliases; writers emit only `[[provide]]` /
-  `[[consume]]`.
+  `[[consume]]`. In a service invite the advisory type field is carried on the
+  wire as `service_kind` (because `kind` is the invite payload tag), and
+  `addrs` / `relay` are only valid on a direct service invite.
 - `keepalive_secs` is optional. Omit it (or set `0`) to keep iroh's
   default, which is already an aggressive 5s. There is deliberately no
   "disable keep-alive" spelling: iroh 1.0 only exposes
@@ -443,7 +450,8 @@ These are tracked from the v1 end-to-end smoke test on Windows
 - Auth: Iroh NodeID identity + per-service shared secret via
   HMAC-SHA256 nonce handshake on the first bi-stream of a connection.
 - One Iroh Connection per service (ALPN `meshly-core/<name>`).
-- Group token required to register or subscribe.
+- A control session (a joined/legacy group or a signed-in account session) is
+  required to register or consume; direct pairing needs none.
 
 Not in v1: UDP, HTTP virtual hosting, TUN/TAP, per-stream auth,
 hot reload, ACLs, Prometheus metrics, GUI.

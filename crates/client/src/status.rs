@@ -216,6 +216,18 @@ pub struct ControlPlaneStatus {
     pub node_id: Option<String>,
 }
 
+impl ControlPlaneStatus {
+    pub(crate) fn from_resolved(resolved: &crate::discovery::ResolvedControlPlane) -> Self {
+        Self {
+            mode: resolved.mode.as_str().to_string(),
+            source: resolved.source.as_str().to_string(),
+            trust: resolved.trust.as_str().to_string(),
+            url: resolved.url.clone(),
+            node_id: Some(resolved.node_id.clone()),
+        }
+    }
+}
+
 pub struct RuntimeStatus {
     /// Aggregate control state, preserved for embedders that only look at
     /// the top-level field. With several groups it reports `Registered` only
@@ -224,7 +236,8 @@ pub struct RuntimeStatus {
     groups: RwLock<BTreeMap<String, GroupStatus>>,
     consumers: RwLock<BTreeMap<String, ConsumerStatus>>,
     auth: RwLock<AuthStatus>,
-    /// How the control plane was resolved; written once at startup.
+    /// How the control plane was resolved; written at startup or after a
+    /// lazy resolution inside a control loop.
     control_plane: RwLock<ControlPlaneStatus>,
     /// Whether this run requires a control session (joined/legacy group or a
     /// usable login). Decides whether `healthy` follows control reachability.
@@ -497,6 +510,10 @@ impl RuntimeStatus {
     }
 }
 
+fn default_control_plane_required() -> bool {
+    true
+}
+
 /// A full status snapshot.
 ///
 /// `Default` is derived so an embedder that constructs one by struct literal
@@ -513,7 +530,11 @@ pub struct RuntimeSnapshot {
     /// Whether this run requires a control session. `false` means the engine
     /// started without resolving or probing the control plane, so `healthy`
     /// is true once the endpoint is bound.
-    #[serde(default)]
+    ///
+    /// An old state file that predates this field required a control session,
+    /// so a missing key deserialises as `true`; `RuntimeSnapshot::default()`
+    /// still uses `false` for freshly built snapshots.
+    #[serde(default = "default_control_plane_required")]
     pub control_plane_required: bool,
     /// Per-group control state and discovered peers, keyed by local group
     /// name. Empty for a legacy config only after startup; every joined group
@@ -1443,6 +1464,19 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn old_state_without_control_plane_required_is_treated_as_required() {
+        assert!(!RuntimeSnapshot::default().control_plane_required);
+        let mut value = serde_json::to_value(sample_state(std::process::id())).unwrap();
+        let runtime = value["runtime"].as_object_mut().expect("runtime object");
+        assert!(
+            runtime.remove("control_plane_required").is_some(),
+            "fixture carries the field before we remove it"
+        );
+        let state: ClientState = serde_json::from_value(value).expect("old state parses");
+        assert!(state.runtime.control_plane_required);
     }
 
     #[test]

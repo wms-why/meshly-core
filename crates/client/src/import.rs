@@ -199,7 +199,7 @@ pub fn run(profile: &mut Profile, options: &ImportOptions) -> Result<ImportOutco
         bail!(
             "this config already points at a different control plane:\n  \
              current: {}\n  invite:  {}\n\
-             re-run with --switch-server to replace it; your existing [[expose]] / [[consume]] \
+             re-run with --switch-server to replace it; your existing [[provide]] / [[consume]] \
              entries are kept",
             conflict.current,
             conflict.incoming
@@ -420,7 +420,7 @@ fn apply(
                         if !options.dry_run {
                             confirm(
                                 options.yes,
-                                "[[consume]] would replace the config's legacy group_token",
+                                "importing this service would replace the config's legacy group_token",
                             )?;
                         }
                         config.group_token = Some(token.to_string());
@@ -526,8 +526,9 @@ struct ConsumeTarget {
     relay_url: Option<String>,
 }
 
-/// Write one imported service into the table its advisory `kind` names:
-/// `"ssh"` → `[[ssh_forward]]`, anything else → `[[consume]]`.
+/// Write one imported service into the canonical consumer table under its
+/// advisory kind: `"ssh"` → `[[consume]] kind="ssh"`, anything else →
+/// `[[consume]] kind="tcp"`.
 fn upsert_service(
     config: &mut ClientConfig,
     payload: &InvitePayload,
@@ -591,8 +592,8 @@ fn upsert_consume(
                     confirm(
                         options.yes,
                         &format!(
-                            "[[consume]] {name:?} would change its bind, group, node_id, addrs, \
-                             relay_url or secret"
+                            "[[consume]] kind=\"tcp\" {name:?} would change its bind, group, \
+                             node_id, addrs, relay_url or secret"
                         ),
                     )?;
                 }
@@ -603,10 +604,10 @@ fn upsert_consume(
                 existing.addrs = addrs;
                 existing.relay_url = relay_url;
                 changes.push(format!(
-                    "[[consume]] {name:?} updated on {bind} (secret hidden)"
+                    "[[consume]] kind=\"tcp\" {name:?} updated on {bind} (secret hidden)"
                 ));
             } else {
-                changes.push(format!("[[consume]] {name:?} unchanged"));
+                changes.push(format!("[[consume]] kind=\"tcp\" {name:?} unchanged"));
             }
         }
         None => {
@@ -620,7 +621,7 @@ fn upsert_consume(
                 relay_url,
             });
             changes.push(format!(
-                "[[consume]] {name:?} added on {bind} (secret hidden)"
+                "[[consume]] kind=\"tcp\" {name:?} added on {bind} (secret hidden)"
             ));
         }
     }
@@ -659,8 +660,8 @@ fn upsert_ssh_forward(
                     confirm(
                         options.yes,
                         &format!(
-                            "[[ssh_forward]] {name:?} would change its bind, group, node_id, \
-                             addrs, relay_url or secret"
+                            "[[consume]] kind=\"ssh\" {name:?} would change its bind, group, \
+                             node_id, addrs, relay_url or secret"
                         ),
                     )?;
                 }
@@ -671,10 +672,10 @@ fn upsert_ssh_forward(
                 existing.addrs = addrs;
                 existing.relay_url = relay_url;
                 changes.push(format!(
-                    "[[ssh_forward]] {name:?} updated on {bind} (secret hidden)"
+                    "[[consume]] kind=\"ssh\" {name:?} updated on {bind} (secret hidden)"
                 ));
             } else {
-                changes.push(format!("[[ssh_forward]] {name:?} unchanged"));
+                changes.push(format!("[[consume]] kind=\"ssh\" {name:?} unchanged"));
             }
         }
         None => {
@@ -690,7 +691,7 @@ fn upsert_ssh_forward(
                 user: None,
             });
             changes.push(format!(
-                "[[ssh_forward]] {name:?} added on {bind} (secret hidden)"
+                "[[consume]] kind=\"ssh\" {name:?} added on {bind} (secret hidden)"
             ));
         }
     }

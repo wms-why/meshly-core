@@ -600,17 +600,20 @@ struct RawConsumeConfig {
     user: Option<String>,
 }
 
-fn reject_kind_fields(entry: &str, kind: &str, fields: &[(&str, bool)]) -> Result<(), String> {
+const PROVIDE_TCP: &str = "[[provide]] kind=\"tcp\"";
+const PROVIDE_STATIC: &str = "[[provide]] kind=\"static\"";
+const PROVIDE_SSH: &str = "[[provide]] kind=\"ssh\"";
+const CONSUME_TCP: &str = "[[consume]] kind=\"tcp\"";
+const CONSUME_SSH: &str = "[[consume]] kind=\"ssh\"";
+
+fn reject_kind_fields(entry: &str, fields: &[(&str, bool)]) -> Result<(), String> {
     let present: Vec<&str> = fields
         .iter()
         .filter(|(_, present)| *present)
         .map(|(name, _)| *name)
         .collect();
     if !present.is_empty() {
-        return Err(format!(
-            "{entry}: kind = {kind:?} does not accept {}",
-            present.join(", ")
-        ));
+        return Err(format!("{entry}: does not accept {}", present.join(", ")));
     }
     Ok(())
 }
@@ -645,29 +648,34 @@ impl RawClientConfig {
         let mut out_static = static_services;
         let mut out_ssh = ssh;
         for p in provide {
-            let entry = format!("provide {:?}", p.name);
-            if let Some(legacy_table) = legacy_providers.get(&p.name) {
-                return Err(format!(
-                    "service {:?} is declared in both legacy [[{legacy_table}]] and new \
-                     [[provide]]; keep only one entry",
-                    p.name
-                ));
-            }
             let kind = match p.kind.as_deref() {
                 None | Some("tcp") => "tcp",
                 Some("static") => "static",
                 Some("ssh") => "ssh",
                 Some(other) => {
                     return Err(format!(
-                        "{entry}: unknown kind {other:?} (expected \"tcp\", \"static\" or \"ssh\")"
+                        "[[provide]] {:?}: unknown kind {other:?} (expected \"tcp\", \"static\" or \"ssh\")",
+                        p.name
                     ));
                 }
             };
+            let entry = format!("[[provide]] kind={kind:?} {:?}", p.name);
+            if let Some(legacy_table) = legacy_providers.get(&p.name) {
+                let legacy_kind = match *legacy_table {
+                    "expose" => "tcp",
+                    other => other,
+                };
+                return Err(format!(
+                    "service {:?} is declared in both legacy [[{legacy_table}]] (equivalent to \
+                     [[provide]] kind={legacy_kind:?}) and new [[provide]] kind={kind:?}; keep \
+                     only one entry",
+                    p.name
+                ));
+            }
             match kind {
                 "tcp" => {
                     reject_kind_fields(
                         &entry,
-                        kind,
                         &[
                             ("root_dir", p.root_dir.is_some()),
                             (
@@ -680,7 +688,7 @@ impl RawClientConfig {
                     )?;
                     let local_addr = p
                         .local_addr
-                        .ok_or_else(|| format!("{entry}: kind = \"tcp\" requires `local_addr`"))?;
+                        .ok_or_else(|| format!("{entry}: requires `local_addr`"))?;
                     out_expose.push(ExposeConfig {
                         name: p.name,
                         local_addr,
@@ -691,7 +699,6 @@ impl RawClientConfig {
                 "static" => {
                     reject_kind_fields(
                         &entry,
-                        kind,
                         &[
                             ("local_addr", p.local_addr.is_some()),
                             ("keepalive_secs", p.keepalive_secs.is_some()),
@@ -700,7 +707,7 @@ impl RawClientConfig {
                     )?;
                     let root_dir = p
                         .root_dir
-                        .ok_or_else(|| format!("{entry}: kind = \"static\" requires `root_dir`"))?;
+                        .ok_or_else(|| format!("{entry}: requires `root_dir`"))?;
                     out_static.push(StaticConfig {
                         name: p.name,
                         root_dir,
@@ -712,7 +719,6 @@ impl RawClientConfig {
                 "ssh" => {
                     reject_kind_fields(
                         &entry,
-                        kind,
                         &[
                             ("root_dir", p.root_dir.is_some()),
                             (
@@ -723,7 +729,7 @@ impl RawClientConfig {
                     )?;
                     let local_addr = p
                         .local_addr
-                        .ok_or_else(|| format!("{entry}: kind = \"ssh\" requires `local_addr`"))?;
+                        .ok_or_else(|| format!("{entry}: requires `local_addr`"))?;
                     out_ssh.push(SshExposeConfig {
                         name: p.name,
                         local_addr,
@@ -740,21 +746,21 @@ impl RawClientConfig {
         let mut out_consume = Vec::new();
         let mut out_ssh_forward = ssh_forward;
         for c in consume {
-            let entry = format!("consume {:?}", c.name);
             let kind = match c.kind.as_deref() {
                 None | Some("tcp") => "tcp",
                 Some("ssh") => "ssh",
                 Some(other) => {
                     return Err(format!(
-                        "{entry}: unknown kind {other:?} (expected \"tcp\" or \"ssh\")"
+                        "[[consume]] {:?}: unknown kind {other:?} (expected \"tcp\" or \"ssh\")",
+                        c.name
                     ));
                 }
             };
+            let entry = format!("[[consume]] kind={kind:?} {:?}", c.name);
             match kind {
                 "tcp" => {
                     reject_kind_fields(
                         &entry,
-                        kind,
                         &[
                             ("keepalive_secs", c.keepalive_secs.is_some()),
                             ("user", c.user.is_some()),
@@ -774,7 +780,8 @@ impl RawClientConfig {
                     if legacy_ssh_forward_names.contains(&c.name) {
                         return Err(format!(
                             "service {:?} is declared in both legacy [[ssh_forward]] and new \
-                             [[consume]] (kind = \"ssh\"); keep only one entry",
+                             [[consume]] kind=\"ssh\" (legacy [[ssh_forward]] is equivalent to \
+                             [[consume]] kind=\"ssh\"); keep only one entry",
                             c.name
                         ));
                     }
@@ -1281,17 +1288,17 @@ impl ClientConfig {
         for (table, name) in self
             .expose
             .iter()
-            .map(|e| ("expose", e.name.as_str()))
+            .map(|e| (PROVIDE_TCP, e.name.as_str()))
             .chain(
                 self.static_services
                     .iter()
-                    .map(|s| ("static", s.name.as_str())),
+                    .map(|s| (PROVIDE_STATIC, s.name.as_str())),
             )
-            .chain(self.ssh.iter().map(|s| ("ssh", s.name.as_str())))
+            .chain(self.ssh.iter().map(|s| (PROVIDE_SSH, s.name.as_str())))
         {
             if let Some(prev) = provider_seen.insert(name, table) {
                 return Err(v(format!(
-                    "duplicate provider service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                    "duplicate provider service name {name:?}: declared in both {prev} and {table}"
                 )));
             }
         }
@@ -1301,16 +1308,16 @@ impl ClientConfig {
         for (table, name) in self
             .consume
             .iter()
-            .map(|c| ("consume", c.name.as_str()))
+            .map(|c| (CONSUME_TCP, c.name.as_str()))
             .chain(
                 self.ssh_forward
                     .iter()
-                    .map(|s| ("ssh_forward", s.name.as_str())),
+                    .map(|s| (CONSUME_SSH, s.name.as_str())),
             )
         {
             if let Some(prev) = consumer_seen.insert(name, table) {
                 return Err(v(format!(
-                    "duplicate consumer service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                    "duplicate consumer service name {name:?}: declared in both {prev} and {table}"
                 )));
             }
         }
@@ -1318,19 +1325,19 @@ impl ClientConfig {
         for (table, name, node_id) in self
             .consume
             .iter()
-            .map(|c| ("consume", c.name.as_str(), c.node_id.as_deref()))
+            .map(|c| (CONSUME_TCP, c.name.as_str(), c.node_id.as_deref()))
             .chain(
                 self.ssh_forward
                     .iter()
-                    .map(|s| ("ssh_forward", s.name.as_str(), s.node_id.as_deref())),
+                    .map(|s| (CONSUME_SSH, s.name.as_str(), s.node_id.as_deref())),
             )
         {
             if node_id.is_none()
                 && let Some(provider_table) = provider_seen.get(name)
             {
                 return Err(v(format!(
-                    "duplicate service name {name:?}: declared in both [[{provider_table}]] \
-                     (local provider) and [[{table}]] (group consumer); a group consumer \
+                    "duplicate service name {name:?}: declared in both {provider_table} \
+                     (local provider) and {table} (group consumer); a group consumer \
                      would resolve ambiguously — rename one or set `node_id` for a direct pairing"
                 )));
             }
@@ -1338,26 +1345,27 @@ impl ClientConfig {
 
         for e in &self.expose {
             validate_service_name(&e.name)
-                .map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+                .map_err(|err| v(format!("{PROVIDE_TCP} {:?}: {err}", e.name)))?;
             self.resolve_provider_groups(&e.groups)
-                .map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+                .map_err(|err| v(format!("{PROVIDE_TCP} {:?}: {err}", e.name)))?;
             validate_optional_secret(
-                "expose",
+                PROVIDE_TCP,
                 &e.name,
                 e.shared_secret.as_deref(),
                 secret_required,
             )
             .map_err(v)?;
             // Pre-compute ALPN to fail fast on bad names.
-            alpn_for_service(&e.name).map_err(|err| v(format!("expose {:?}: {err}", e.name)))?;
+            alpn_for_service(&e.name)
+                .map_err(|err| v(format!("{PROVIDE_TCP} {:?}: {err}", e.name)))?;
         }
         for s in &self.static_services {
             validate_service_name(&s.name)
-                .map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+                .map_err(|err| v(format!("{PROVIDE_STATIC} {:?}: {err}", s.name)))?;
             self.resolve_provider_groups(&s.groups)
-                .map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+                .map_err(|err| v(format!("{PROVIDE_STATIC} {:?}: {err}", s.name)))?;
             validate_optional_secret(
-                "static",
+                PROVIDE_STATIC,
                 &s.name,
                 s.shared_secret.as_deref(),
                 secret_required,
@@ -1366,15 +1374,16 @@ impl ClientConfig {
             // `root_dir` existence is a runtime feature gap, not a config
             // error: the engine starts, status reports the feature unavailable
             // and requests receive a 5xx response.
-            alpn_for_service(&s.name).map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
+            alpn_for_service(&s.name)
+                .map_err(|err| v(format!("{PROVIDE_STATIC} {:?}: {err}", s.name)))?;
         }
         for c in &self.consume {
             validate_service_name(&c.name)
-                .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+                .map_err(|err| v(format!("{CONSUME_TCP} {:?}: {err}", c.name)))?;
             match c.node_id.as_deref() {
                 Some(node_id) => {
                     validate_direct_consumer_target(
-                        "consume",
+                        CONSUME_TCP,
                         &c.name,
                         c.group.as_deref(),
                         node_id,
@@ -1384,12 +1393,12 @@ impl ClientConfig {
                     .map_err(v)?;
                 }
                 None => {
-                    validate_no_dial_hints("consume", &c.name, &c.addrs, c.relay_url.as_deref())
+                    validate_no_dial_hints(CONSUME_TCP, &c.name, &c.addrs, c.relay_url.as_deref())
                         .map_err(v)?;
                     self.resolve_consumer_group(c.group.as_deref())
-                        .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+                        .map_err(|err| v(format!("{CONSUME_TCP} {:?}: {err}", c.name)))?;
                     validate_optional_secret(
-                        "consume",
+                        CONSUME_TCP,
                         &c.name,
                         c.shared_secret.as_deref(),
                         secret_required,
@@ -1397,13 +1406,14 @@ impl ClientConfig {
                     .map_err(v)?;
                 }
             }
-            alpn_for_service(&c.name).map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+            alpn_for_service(&c.name)
+                .map_err(|err| v(format!("{CONSUME_TCP} {:?}: {err}", c.name)))?;
         }
         for s in &self.ssh {
             self.resolve_provider_groups(&s.groups)
-                .map_err(|err| v(format!("ssh {:?}: {err}", s.name)))?;
+                .map_err(|err| v(format!("{PROVIDE_SSH} {:?}: {err}", s.name)))?;
             validate_ssh_entry(
-                "ssh",
+                PROVIDE_SSH,
                 &s.name,
                 s.shared_secret.as_deref(),
                 s.keepalive_secs,
@@ -1416,7 +1426,7 @@ impl ClientConfig {
             match s.node_id.as_deref() {
                 Some(node_id) => {
                     validate_direct_consumer_target(
-                        "ssh_forward",
+                        CONSUME_SSH,
                         &s.name,
                         s.group.as_deref(),
                         node_id,
@@ -1426,19 +1436,14 @@ impl ClientConfig {
                     .map_err(v)?;
                 }
                 None => {
-                    validate_no_dial_hints(
-                        "ssh_forward",
-                        &s.name,
-                        &s.addrs,
-                        s.relay_url.as_deref(),
-                    )
-                    .map_err(v)?;
+                    validate_no_dial_hints(CONSUME_SSH, &s.name, &s.addrs, s.relay_url.as_deref())
+                        .map_err(v)?;
                     self.resolve_consumer_group(s.group.as_deref())
-                        .map_err(|err| v(format!("ssh_forward {:?}: {err}", s.name)))?;
+                        .map_err(|err| v(format!("{CONSUME_SSH} {:?}: {err}", s.name)))?;
                 }
             }
             validate_ssh_entry(
-                "ssh_forward",
+                CONSUME_SSH,
                 &s.name,
                 s.shared_secret.as_deref(),
                 s.keepalive_secs,
@@ -2379,7 +2384,12 @@ shared_secret = "b"
         let err = ClientConfig::load_from_str(bad).unwrap_err();
         match err {
             ConfigError::Validate(s) => {
-                assert!(s.contains("expose") && s.contains("ssh"), "msg: {s}")
+                assert!(
+                    s.contains("duplicate provider service name")
+                        && s.contains("[[provide]] kind=\"tcp\"")
+                        && s.contains("[[provide]] kind=\"ssh\""),
+                    "msg: {s}"
+                )
             }
             other => panic!("expected validate error, got {other:?}"),
         }
@@ -2405,7 +2415,9 @@ shared_secret = "b"
         match err {
             ConfigError::Validate(s) => {
                 assert!(
-                    s.contains("consume") && s.contains("ssh_forward"),
+                    s.contains("duplicate consumer service name")
+                        && s.contains("[[consume]] kind=\"tcp\"")
+                        && s.contains("[[consume]] kind=\"ssh\""),
                     "msg: {s}"
                 )
             }

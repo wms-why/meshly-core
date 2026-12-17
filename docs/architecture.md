@@ -30,7 +30,12 @@ One TOML file per process, one type per file: `server.toml` parses into
 declares only its own role's sections and sets `#[serde(deny_unknown_fields)]`,
 so `[policy]` in a client file or `[[expose]]` in a server file is a TOML parse
 error — a config cannot be "half server", and no call site has to sniff the role
-back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
+back out. `ClientConfig::load_from_str` deserialises the raw table set first
+and then normalises it, so an unknown `kind`, a field that does not match the
+`kind`, or the same service declared in both a legacy table and the canonical
+table is a `ConfigError::Validate` (`79`); callers that deserialise
+`ClientConfig` directly through `toml::from_str` (the lenient profile loader)
+see those normalisation failures as TOML parse errors. The pieces both share (`CommonConfig`, `LoggingConfig`,
 `ConfigError`, `EXIT_NOT_READY`, `EXIT_CONFIG_INVALID`, `GroupCredential`) live in
 `common::config`, which also re-exports every public section type so
 `meshly_core_common::config::<Type>` stays the one import path.
@@ -92,8 +97,11 @@ tables, because `toml` cannot emit a bare key after a table header.
   NodeID, no control plane or group) carrying `--addr` / `--relay-url` dial
   hints (relay defaults to `[server].relay_url`) that imports as `[[consume]]`
   with `kind = "ssh"` or `"tcp"` plus `node_id`, `addrs` and `relay_url`.
-  `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`, absent = `tcp`);
-  `import` writes `[[consume]] kind = "ssh"` for `ssh` and `tcp` otherwise.
+  The advisory service kind is `ServiceInvite.service_kind` on the wire
+  (`tcp` / `ssh` / `static`, absent = `tcp`; the Rust field is
+  `ServiceInvite.kind`, renamed because `InvitePayload` already uses `kind`
+  as its payload tag); `import` writes `[[consume]] kind = "ssh"` for `ssh`
+  and `tcp` otherwise.
 - `meshly-core-client import <code|file|->` — apply an invite code to
   `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
   stdin. One code can carry the control plane, a group and a service, so this
@@ -337,8 +345,9 @@ embedder turns the defaults off and names only what it needs.
 | | `license` | offline licence file parsing/verification (`minisign-verify`, `tempfile`) |
 | | `server-config` | `config::server` (`ServerConfig`, `GroupConfig`); validates admin keys through the unconditional `auth` helpers |
 | | `admin` | admin request signing and verification — implies `server-config`, because the policy bundle carries `PublishPolicyConfig` |
-| `meshly-core-client` | `cli` | the binary surface: `clap`, `tracing-subscriber`, browser sign-in (`reqwest`, `rustls`), `meshly-core-common/update`, and `pair-image` |
+| `meshly-core-client` | `cli` | the binary surface: `clap`, `tracing-subscriber`, browser sign-in (`reqwest`, `rustls`), `meshly-core-common/update`, and `pair-image`; implies `discovery` |
 | | `pair-image` | QR rendering/scanning: `qrcode`, `rqrr`, `image` |
+| | `discovery` | control-plane discovery over HTTPS (`reqwest`, `rustls`) and `server-cache.json` |
 
 Features form one acyclic graph: `admin` → `server-config` → base. Nothing
 below `admin` may call into it, which is why the hex Ed25519 key parsers
@@ -350,7 +359,7 @@ Every one of the four `common` features also compiles on its own, with no
 sibling feature forced on (CI checks each of them individually).
 
 Defaults: `meshly-core-common` = `["update", "license", "admin",
-"server-config"]`, `meshly-core-client` = `["cli", "pair-image"]`. The
+"server-config"]`, `meshly-core-client` = `["cli", "pair-image", "discovery"]`. The
 `meshly-core-client` binary declares `required-features = ["cli"]`, and the
 CLI-only integration suites do the same, so `--no-default-features --all-targets`
 is a real gate rather than a target list that silently skips compilation.
@@ -570,9 +579,13 @@ that does not accept them is a configuration error, as is an unknown `kind`.
   discovery**, defaulting to n0 or a configured relay; `[[consume]]` accepts
   optional `addrs` / `relay_url` dial hints (only valid together with
   `node_id`), which a pairing code (`ServiceInvite`) may carry as
-  `ServiceInvite.addrs` / `ServiceInvite.relay` (only when `direct = true`).
-  `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`, absent = `tcp`);
-  `import` writes `[[consume]] kind = "ssh"` for `ssh` and `tcp` otherwise. A
+  `ServiceInvite.addrs` / `ServiceInvite.relay` (only when `direct = true`;
+  forbidden on a non-direct service invite).
+  The advisory service kind is `ServiceInvite.service_kind` on the wire
+  (`tcp` / `ssh` / `static`, absent = `tcp`; the Rust field is
+  `ServiceInvite.kind`, renamed because `InvitePayload` already uses `kind`
+  as its payload tag); `import` writes `[[consume]] kind = "ssh"` for `ssh`
+  and `tcp` otherwise. A
   direct consumer makes a single dial attempt and returns its
   error (no six-attempt backoff retry); retries are left to the next local
   connection. `group` and `node_id` are mutually exclusive and a direct
