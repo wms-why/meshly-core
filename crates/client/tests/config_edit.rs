@@ -21,13 +21,15 @@ use meshly_core_client::control_client::{
     Registration, register_with_server, register_with_server_with_config_edit,
 };
 use meshly_core_client::{
-    CAPABILITY_CONFIG_EDIT, CancellationToken, ClientCommand, ClientEvent, ClientPhase,
-    ConfigEditEndpoint, ConfigEditError, ConfigEditErrorKind, ConfigEditHandler, ConfigEditRequest,
-    ConfigEditResponse, ConfigEditState, config_edit, run_with_config_edit_and_address_lookup,
+    AuthCredential, CAPABILITY_CONFIG_EDIT, CancellationToken, ClientCommand, ClientEvent,
+    ClientPhase, ConfigEditEndpoint, ConfigEditError, ConfigEditErrorKind, ConfigEditHandler,
+    ConfigEditRequest, ConfigEditResponse, ConfigEditState, config_edit,
+    run_with_auth_config_edit_commands_and_address_lookup, run_with_config_edit_and_address_lookup,
     run_with_config_edit_commands_and_address_lookup,
     run_with_config_edit_commands_and_address_lookup_with_timeout,
 };
 use meshly_core_common::alpn::alpn_control;
+use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
 use meshly_core_common::config::{ClientConfig, CommonConfig};
 use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, ConfigEditResult, DiscoverOk, Frame, HelloOk, PeerInfo,
@@ -1106,5 +1108,100 @@ async fn engine_command_cancel_aborts_pending_config_edit() {
         }
     }
     drop(cmd_tx);
+    router.shutdown().await.ok();
+}
+
+/// A locally decodable entitlement token for client-side account-session
+/// tests (the scripted server does not verify signatures).
+fn bearer_token(node_id: &str, sub: &str) -> String {
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claims = EntitlementClaims {
+        iss: "https://meshly.example".into(),
+        sub: sub.into(),
+        jti: "jti-client-account-session".into(),
+        node: node_id.into(),
+        scopes: vec!["meshly.core.relay".into()],
+        plan: "pro".into(),
+        iat: now,
+        exp: now + 3600,
+    };
+    sign_entitlement_token(&signing, &claims)
+}
+
+#[tokio::test]
+async fn account_session_serves_config_edit_commands_without_a_configured_group() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_handler = ScriptedControlServer::new(
+        vec![CAPABILITY_CONFIG_EDIT.to_string()],
+        vec![Frame::ConfigEditResult(ConfigEditResult {
+            request_id: "account-cmd".into(),
+            ok: true,
+            new_revision: Some(8),
+            error: None,
+        })],
+    );
+    let (server, router) = spawn_scripted(server_handler.clone(), lookup.clone()).await;
+    let cfg_dir = tempdir().unwrap();
+    let mut cfg = base_config(&cfg_dir, &server);
+    cfg.group_token = None;
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+    let token = bearer_token(&node_id, "alice");
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_config_edit_commands_and_address_lookup(
+        cfg,
+        AuthCredential::Bearer(token.clone()),
+        None,
+        cmd_rx,
+        cancel.clone(),
+        events_tx,
+        lookup,
+    ));
+    wait_registered(&mut events_rx).await;
+
+    {
+        let captured = server_handler.captured();
+        let hello = captured
+            .iter()
+            .find_map(|frame| match frame {
+                Frame::Hello(hello) => Some(hello),
+                _ => None,
+            })
+            .expect("account session sent Hello");
+        assert_eq!(
+            hello.group_token, "",
+            "account placement is server-derived; u1: is reserved"
+        );
+        assert_eq!(hello.auth_token.as_deref(), Some(token.as_str()));
+    }
+
+    cmd_tx
+        .send(ClientCommand::ConfigEdit {
+            target_node_id: "b".repeat(64),
+            request_id: "account-cmd".into(),
+            base_revision: 7,
+            payload: payload(),
+        })
+        .unwrap();
+    let result = wait_config_edit_result(&mut events_rx, "account-cmd").await;
+    assert!(
+        result.ok,
+        "config-edit command uses the account control: {result:?}"
+    );
+    assert_eq!(result.new_revision, Some(8));
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
     router.shutdown().await.ok();
 }

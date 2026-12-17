@@ -7,11 +7,9 @@
 //!    an error, not an empty profile: an operator's `[[expose]]` / `[[join]]`
 //!    entries live there.
 //! 2. **Never save something `run` cannot load.** A profile is validated
-//!    before it is written, with one documented exception: a *server-only*
-//!    profile (importing a `kind = "server"` invite into a fresh file, or
-//!    `meshly server set`) has no group yet, so only the control-plane target
-//!    is checked. Refusing that would make the zero-configuration path
-//!    impossible.
+//!    before it is written: the control-plane target and then the same full
+//!    `validate()` `run` uses. A group-less profile is valid, so imports and
+//!    `server set` still work on a fresh file.
 //! 3. **Never widen the file's permissions.** `client.toml` carries group
 //!    passwords and per-service secrets, so it is written atomically with
 //!    `0600` (see [`crate::write_file_atomic`]).

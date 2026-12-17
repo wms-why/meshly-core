@@ -355,6 +355,58 @@ pub async fn run_with_address_lookup(
     .await
 }
 
+/// Test-only variant of [`run_with_auth`] with an address lookup, so
+/// account-session tests can dial an in-process control plane.
+#[doc(hidden)]
+pub async fn run_with_auth_and_address_lookup(
+    config: ClientConfig,
+    auth: crate::auth::AuthCredential,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        None,
+        None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
+/// Test-only variant of [`run_with_config_edit_commands`] with an explicit
+/// auth credential and address lookup (account-session command tests).
+#[doc(hidden)]
+pub async fn run_with_auth_config_edit_commands_and_address_lookup(
+    config: ClientConfig,
+    auth: crate::auth::AuthCredential,
+    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
+    commands: mpsc::UnboundedReceiver<ClientCommand>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        None,
+        config_edit,
+        Some(commands),
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
 /// Test-only variant of [`run`] that also pins the discovery cache file.
 ///
 /// The production resolver writes `server-cache.json` under the platform
@@ -462,6 +514,19 @@ pub async fn run_with_config_edit_commands_and_address_lookup_with_timeout(
     .await
 }
 
+/// Local name of the implicit account group used for a zero-config
+/// (group-less) client that is signed in. The server derives the real
+/// `u1:<sha256>` scope from the verified entitlement `sub`; this name only
+/// labels local status and routing.
+pub const ACCOUNT_GROUP_NAME: &str = "account";
+
+/// An authenticated session in the automatic account group. Present only
+/// when the config joins no manual group and a stored entitlement token
+/// resolves at startup.
+struct AccountSession {
+    control: Arc<GroupControl>,
+}
+
 /// Everything the `[[join]]` / legacy-token section contributes to a run.
 struct Groups {
     /// Joined groups in config order; one control loop per entry.
@@ -473,6 +538,8 @@ struct Groups {
     /// Live control-session handle per group, shared with that group's
     /// consumers.
     controls: HashMap<String, Arc<GroupControl>>,
+    /// Zero-config authenticated account session (group-less config + sign-in).
+    account: Option<AccountSession>,
     status: Arc<RuntimeStatus>,
 }
 
@@ -521,7 +588,7 @@ async fn probe_control_plane(endpoint: &Endpoint, server_addr: &EndpointAddr) ->
 /// and that group's consumers subscribe over it. A config with no group is
 /// valid: the engine starts (the control plane is the only startup gate),
 /// exposes direct-only services and waits.
-async fn init_groups(config: &ClientConfig) -> Result<Groups> {
+async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) -> Result<Groups> {
     let joined = config.group_credentials();
 
     let mut credentials = HashMap::new();
@@ -554,11 +621,35 @@ async fn init_groups(config: &ClientConfig) -> Result<Groups> {
             .await;
     }
 
+    // Zero-config sign-in: with no `[[join]]` / `group_token`, a stored
+    // entitlement token creates an implicit account session. The server
+    // derives the account group (`u1:<sha256(sub)>`) from the verified token
+    // and rejects that prefix in `Hello.group_token`, so the wire token is
+    // empty; the derived scope is local only (status/debug).
+    let mut account = None;
+    if joined.is_empty()
+        && let Some(token) = auth.resolve()
+        && let Ok(claims) = meshly_core_common::auth::decode_unverified_claims(&token)
+    {
+        let scope_key = meshly_core_common::group::account_group_scope(&claims.sub);
+        let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
+        controls.insert(ACCOUNT_GROUP_NAME.to_string(), control.clone());
+        status
+            .describe_group(
+                ACCOUNT_GROUP_NAME,
+                "account",
+                &meshly_core_common::group::redact_scope_key(&scope_key),
+            )
+            .await;
+        account = Some(AccountSession { control });
+    }
+
     Ok(Groups {
         joined,
         credentials,
         scope_keys,
         controls,
+        account,
         status,
     })
 }
@@ -604,7 +695,13 @@ async fn register_providers(
                     kind: &str,
                     entry: &mut HashMap<String, Vec<ServiceRegistration>>|
      -> Vec<Vec<u8>> {
-        let target = config.provider_groups(declared_groups);
+        let mut target = config.provider_groups(declared_groups);
+        if target.is_empty() && groups.account.is_some() {
+            // A group-less provider that is signed in publishes into the
+            // automatic account group, so other same-account nodes discover
+            // and subscribe to it through the server.
+            target = vec![ACCOUNT_GROUP_NAME.to_string()];
+        }
         let accepted = accepted_secrets(explicit_secret, &target, &groups.credentials);
         for group in &target {
             entry
@@ -759,6 +856,35 @@ fn spawn_control_loops(
             config_edit: engine.config_edit.cloned(),
         }));
     }
+
+    if let Some(account) = &groups.account {
+        let name = account.control.name.clone();
+        let services = registrations.remove(&name).unwrap_or_default();
+        let publishes = publishes.remove(&name).unwrap_or_default();
+        control_tasks.spawn(control_loop(ControlContext {
+            endpoint: engine.endpoint.clone(),
+            server_addr: engine.server_addr_shared.clone(),
+            control: account.control.clone(),
+            registration: Registration {
+                // Account placement is derived by the server from the
+                // verified entitlement token; `u1:` in `Hello.group_token`
+                // is explicitly reserved and rejected.
+                scope_key: String::new(),
+                client_info: format!("meshly-core-client/{}", env!("CARGO_PKG_VERSION")),
+                node_label: node_label_for_this_host(),
+                services,
+                publishes,
+            },
+            group_name: name,
+            publish_disabled: Arc::new(AtomicBool::new(false)),
+            publish_failures: Arc::new(AtomicU32::new(0)),
+            status: groups.status.clone(),
+            events: engine.events.clone(),
+            cancel: engine.cancel.clone(),
+            auth: engine.auth.clone(),
+            config_edit: engine.config_edit.cloned(),
+        }));
+    }
     control_tasks
 }
 
@@ -862,9 +988,16 @@ async fn spawn_consumers(
                 "direct".to_string(),
             )
         } else {
-            let Some(group_name) = config.consumer_group(entry.group) else {
-                // No group yet (group-less config): consumers are gated on a
-                // control session, so none is started and no listener binds.
+            // A group-less consumer uses the automatic account group when
+            // signed in; otherwise there is no control session and it stays
+            // deferred (no listener).
+            let resolved = config.consumer_group(entry.group).or_else(|| {
+                groups
+                    .account
+                    .as_ref()
+                    .map(|account| account.control.name.clone())
+            });
+            let Some(group_name) = resolved else {
                 groups
                     .status
                     .set_consumer_state(
@@ -1086,7 +1219,7 @@ async fn run_inner(
         "control plane resolved"
     );
 
-    let groups = init_groups(&config).await?;
+    let groups = init_groups(&config, &auth).await?;
     groups
         .status
         .set_control_plane(crate::status::ControlPlaneStatus {
@@ -1158,7 +1291,7 @@ async fn run_inner(
     };
 
     let mut control_tasks = spawn_control_loops(&engine, &groups, registrations, publishes);
-    let command_controls: Vec<Arc<GroupControl>> = groups
+    let mut command_controls: Vec<Arc<GroupControl>> = groups
         .joined
         .iter()
         .filter_map(|cred| {
@@ -1166,6 +1299,9 @@ async fn run_inner(
             groups.controls.get(&name).cloned()
         })
         .collect();
+    if let Some(account) = &groups.account {
+        command_controls.push(account.control.clone());
+    }
     let mut tasks = spawn_consumers(&config, &engine, &groups).await?;
 
     // One snapshot per actual state change, plus the initial state.

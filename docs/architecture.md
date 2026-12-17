@@ -73,10 +73,9 @@ domain out.
 `crates/client/src/profile.rs` is the only writer of `client.toml`.
 `import` and `server` mutate it through that type, which (a) starts from
 `ClientConfig::default()` when the file is missing or still the template, (b)
-validates a server-only file with `validate_server_target` instead of the full
-`validate()` — the "no section configured yet" state an invite legitimately
-leaves behind — and (c) writes with the scalars before the tables, because
-`toml` cannot emit a bare key after a table header.
+validates the server target and then runs the same full `validate()` `run`
+uses (group-less configs are valid), and (c) writes with the scalars before the
+tables, because `toml` cannot emit a bare key after a table header.
 
 ## Binaries
 
@@ -169,12 +168,18 @@ plane. It never depends on a group, a login, or any service table.
   (connect, then close without sending `Hello`: no session, no quota, no audit
   entry). Failure is `ServerUnreachable` → exit 78.
 - A config with no group at all is valid. Provider services then need an
-  explicit `shared_secret` and are reachable by direct node-to-node dial only
-  (`provider_groups` is empty, so nothing is registered with the server).
+  explicit `shared_secret`. Without a resolved login they are direct-only
+  (`provider_groups` is empty, nothing registered with the server). When a
+  stored entitlement token resolves (signed in), a group-less client opens an
+  implicit account-group control session: `Hello.group_token` is empty (the
+  `u1:` prefix is reserved; the server derives `u1:<sha256(sub)>` from the
+  verified token) and local status names the group `account`. Providers
+  register into that account group and it counts as the control session for
+  config-edit and consumers.
 - Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session. In a
-  group-less config they are reported as `deferred` and no local listener is
-  bound; provider handlers are always mounted and dial their local backend only
-  after a peer's handshake succeeds.
+  group-less signed-out config they are reported as `deferred` and no local
+  listener is bound; provider handlers are always mounted and dial their local
+  backend only after a peer's handshake succeeds.
 - Configuration errors (`79`) are field-level: an all-commented config is
   valid, not "not ready".
 

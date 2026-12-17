@@ -144,9 +144,12 @@ pub struct PeerServiceStatus {
 /// here for A only; group B keeps its own `ControlStatus`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GroupStatus {
-    /// Local name from `[[join]]` (or `"default"` for a legacy token).
+    /// Local name from `[[join]]` (`"default"` for a legacy token, `"account"`
+    /// for the implicit signed-in account session).
     pub name: String,
-    /// `"derived"` (name + password) or `"legacy"` (raw `group_token`).
+    /// `"derived"` (name + password), `"legacy"` (raw `group_token`) or
+    /// `"account"` (automatic account group derived from the entitlement
+    /// token's `sub`).
     pub kind: String,
     /// Redacted `scope_key` prefix. The full key is never shown: it names a
     /// group, and `--status` output tends to be pasted into bug reports.
@@ -627,6 +630,24 @@ fn status_document(
     snapshot: &RuntimeSnapshot,
     meta: &StatusMeta<'_>,
 ) -> serde_json::Value {
+    // Configured groups, plus the implicit account group when this run is
+    // signed in without one. Passwords and derived keys never appear.
+    let mut groups: Vec<serde_json::Value> = cfg
+        .group_credentials()
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name(),
+                "kind": if c.is_legacy() { "legacy" } else { "derived" },
+            })
+        })
+        .collect();
+    for g in snapshot.groups.values().filter(|g| g.kind == "account") {
+        groups.push(serde_json::json!({
+            "name": g.name,
+            "kind": "account",
+        }));
+    }
     serde_json::json!({
         "schema": STATUS_SCHEMA,
         "version": meta.version,
@@ -651,13 +672,7 @@ fn status_document(
         // source (live / cached / static) and the trust verdict. Additive; a
         // config that names no server reports the official default.
         "control_plane": snapshot.control_plane,
-        // Group names only: passwords and derived keys never appear here.
-        // Derived from `group_credentials()` so a legacy token config reports
-        // its single `default` group instead of an empty list.
-        "groups": cfg.group_credentials().iter().map(|c| serde_json::json!({
-            "name": c.name(),
-            "kind": if c.is_legacy() { "legacy" } else { "derived" },
-        })).collect::<Vec<_>>(),
+        "groups": groups,
         "expose": cfg.expose.iter().map(|e| serde_json::json!({
             "name": e.name,
             "local_addr": e.local_addr.to_string(),

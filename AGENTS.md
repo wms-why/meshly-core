@@ -113,9 +113,12 @@ one control-ALPN connect/close probe (no `Hello`, so no session, quota or audit
 entry). Exit codes: `0` reachable, `78` unreachable (supervisor retries), `79`
 invalid config (never retried), `64` usage, `1` runtime failure. Feature
 unavailability is reported in status, never as a startup failure: a group-less
-provider needs an explicit `shared_secret` and is direct-only; consumers
-without a control session stay `deferred` (no local listener) unless they
-carry a direct `node_id` target. Tests in
+provider needs an explicit `shared_secret`; without a sign-in it is
+direct-only, while a signed-in group-less client opens the automatic account
+group (`u1:<sha256(sub)>` on the server, local name `account`) and registers
+there. Consumers without a control session stay `deferred` (no local listener)
+unless they carry a direct `node_id` target; a signed-in account session
+counts as a control session. Tests in
 `crates/client/tests/engine.rs` (`group_less_config_starts_and_defers_consumers`)
 and `crates/client/tests/status_cli.rs` pin this.
 

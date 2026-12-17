@@ -41,8 +41,9 @@
 # --- group identity (optional; pick at most ONE of the two forms) ----------
 # A group supplies the default service secret and a session with the server.
 # A config with no group at all is valid: services then need an explicit
-# `shared_secret` and are reached by direct node-to-node dial only (no
-# registration, no discovery through the server).
+# `shared_secret`. Without a login they are direct node-to-node only; when
+# signed in (`meshly-core-client login`) the client uses its automatic account
+# group session instead and registers providers there.
 #
 # Preferred: a name + password. The scope key and data key are derived from
 # them locally, so the password never leaves this host and never shows up in

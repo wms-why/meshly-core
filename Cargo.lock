@@ -2037,6 +2037,7 @@ name = "meshly-core-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ed25519-dalek",
  "iroh",
  "meshly-core-client",
  "meshly-core-common",
