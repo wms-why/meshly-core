@@ -312,6 +312,9 @@ async fn old_server_never_receives_a_discover_frame() {
     // A legacy token config with one service, so Registration runs too.
     cfg.group_token = Some("legacy-test-token".into());
     cfg.expose = vec![expose("web", &[])];
+    // Legacy configs have no group data_key, so a service needs an explicit
+    // secret to pass the engine's own config validation.
+    cfg.expose[0].shared_secret = Some("legacy-service-secret".into());
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();

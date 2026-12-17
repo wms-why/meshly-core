@@ -889,9 +889,10 @@ mod tests {
     #[test]
     fn a_dry_run_validates_the_merged_config_like_a_write() {
         let (_dir, mut profile) = temp_profile();
-        // One shared name namespace: a `[[consume]]` cannot reuse an exposed
-        // service name. The write path has always refused that, so the preview
-        // has to refuse it too rather than promise a write that cannot happen.
+        // A group `[[consume]]` cannot reuse a local provider name: the group
+        // resolution would be ambiguous. The write path refuses that, so the
+        // preview has to refuse it too rather than promise a write that cannot
+        // happen.
         profile.config_mut().join.push(JoinGroupConfig {
             name: "home".into(),
             password: "group-password".into(),

@@ -76,8 +76,9 @@ pub struct ExposeConfig {
 pub struct StaticConfig {
     /// Service name (must satisfy `[a-z0-9-]{1,32}`).
     pub name: String,
-    /// Local root directory to serve files from. Must exist and be a
-    /// directory at config load time.
+    /// Local root directory to serve files from. A missing or non-directory
+    /// path is not a config error: the handler stays mounted and reports the
+    /// feature unavailable in status, and requests get a clear 5xx response.
     pub root_dir: PathBuf,
     /// When true, GET on a directory returns an HTML listing of its
     /// children. When false, directories return 403.
@@ -569,7 +570,9 @@ fn validate_optional_secret(
         Some(_) => Ok(()),
         None if required => Err(format!(
             "{table} {name:?}: shared_secret is required when the target group has no \
-             data_key (group-less config or legacy group_token)"
+             data_key (group-less config, implicit account group, or legacy group_token); \
+             the account group only provides service discovery, the data plane still needs \
+             an explicit shared_secret"
         )),
         None => Ok(()),
     }
@@ -664,7 +667,9 @@ impl ClientConfig {
                 // exists (login account group or a future [[join]]).
                 if group.is_some() {
                     return Err(format!(
-                        "`group` is {group:?}, but this config joins no group"
+                        "`group` is {group:?}, but this config joins no group; `group` must \
+                         name a `[[join]]` group (the implicit account group created by \
+                         signing in cannot be named here)"
                     ));
                 }
                 return Ok(None);
@@ -772,38 +777,75 @@ impl ClientConfig {
                 )));
             }
         }
-        // A legacy config (or a group-less config) has no `data_key`, so
-        // every service must carry an explicit `shared_secret`.
-        let secret_required = self.group_credentials().iter().all(|c| c.is_legacy());
+        // A legacy config, or a group-less config, has no `data_key`, so every
+        // service must carry an explicit `shared_secret`. Make the empty case
+        // explicit instead of relying on `[].iter().all(..) == true`: signing
+        // in later only adds the discovery-only account group, whose data plane
+        // still requires an explicit secret.
+        let credentials = self.group_credentials();
+        let secret_required = credentials.is_empty() || credentials.iter().all(|c| c.is_legacy());
 
-        // Every client-side table publishes into the same ALPN namespace
-        // (`meshly-core/<name>`), so a name may be declared at most once
-        // across ALL of `[[expose]]`, `[[static]]`, `[[ssh]]`,
-        // `[[consume]]` and `[[ssh_forward]]`. Two handlers on one ALPN
-        // would race, and a `[[consume]]` naming a service that this
-        // client also publishes would resolve ambiguously.
-        let mut declared: Vec<(&str, &str)> = Vec::new();
-        for e in &self.expose {
-            declared.push(("expose", e.name.as_str()));
-        }
-        for s in &self.static_services {
-            declared.push(("static", s.name.as_str()));
-        }
-        for s in &self.ssh {
-            declared.push(("ssh", s.name.as_str()));
-        }
-        for c in &self.consume {
-            declared.push(("consume", c.name.as_str()));
-        }
-        for s in &self.ssh_forward {
-            declared.push(("ssh_forward", s.name.as_str()));
-        }
-
-        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for (table, name) in declared {
-            if let Some(prev) = seen.insert(name, table) {
+        // Providers share the `meshly-core/<name>` ALPN namespace with each
+        // other, and consumers share their own table namespace. A group
+        // consumer (no `node_id`) also may not name a local provider: it would
+        // resolve ambiguously. A direct consumer (`node_id`) bypasses group
+        // resolution, so it is allowed to share a name with a local provider.
+        let mut provider_seen: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for (table, name) in self
+            .expose
+            .iter()
+            .map(|e| ("expose", e.name.as_str()))
+            .chain(
+                self.static_services
+                    .iter()
+                    .map(|s| ("static", s.name.as_str())),
+            )
+            .chain(self.ssh.iter().map(|s| ("ssh", s.name.as_str())))
+        {
+            if let Some(prev) = provider_seen.insert(name, table) {
                 return Err(v(format!(
-                    "duplicate service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                    "duplicate provider service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                )));
+            }
+        }
+
+        let mut consumer_seen: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for (table, name) in self
+            .consume
+            .iter()
+            .map(|c| ("consume", c.name.as_str()))
+            .chain(
+                self.ssh_forward
+                    .iter()
+                    .map(|s| ("ssh_forward", s.name.as_str())),
+            )
+        {
+            if let Some(prev) = consumer_seen.insert(name, table) {
+                return Err(v(format!(
+                    "duplicate consumer service name {name:?}: declared in both [[{prev}]] and [[{table}]]"
+                )));
+            }
+        }
+
+        for (table, name, node_id) in self
+            .consume
+            .iter()
+            .map(|c| ("consume", c.name.as_str(), c.node_id.as_deref()))
+            .chain(
+                self.ssh_forward
+                    .iter()
+                    .map(|s| ("ssh_forward", s.name.as_str(), s.node_id.as_deref())),
+            )
+        {
+            if node_id.is_none()
+                && let Some(provider_table) = provider_seen.get(name)
+            {
+                return Err(v(format!(
+                    "duplicate service name {name:?}: declared in both [[{provider_table}]] \
+                     (local provider) and [[{table}]] (group consumer); a group consumer \
+                     would resolve ambiguously — rename one or set `node_id` for a direct pairing"
                 )));
             }
         }
@@ -835,20 +877,9 @@ impl ClientConfig {
                 secret_required,
             )
             .map_err(v)?;
-            if !s.root_dir.exists() {
-                return Err(v(format!(
-                    "static {:?}: root_dir {:?} does not exist",
-                    s.name,
-                    s.root_dir.display()
-                )));
-            }
-            if !s.root_dir.is_dir() {
-                return Err(v(format!(
-                    "static {:?}: root_dir {:?} is not a directory",
-                    s.name,
-                    s.root_dir.display()
-                )));
-            }
+            // `root_dir` existence is a runtime feature gap, not a config
+            // error: the engine starts, status reports the feature unavailable
+            // and requests receive a 5xx response.
             alpn_for_service(&s.name).map_err(|err| v(format!("static {:?}: {err}", s.name)))?;
         }
         for c in &self.consume {
@@ -1136,6 +1167,15 @@ impl ClientConfig {
     pub fn consumer_group(&self, declared: Option<&str>) -> Option<String> {
         self.resolve_consumer_group(declared).ok().flatten()
     }
+
+    /// Like [`ClientConfig::consumer_group`], but reports an invalid `group`
+    /// instead of collapsing it to `None`.
+    ///
+    /// The engine uses this so an embedder-constructed, unvalidated config
+    /// cannot silently turn a typo into a deferred consumer.
+    pub fn try_consumer_group(&self, declared: Option<&str>) -> Result<Option<String>, String> {
+        self.resolve_consumer_group(declared)
+    }
 }
 
 #[cfg(test)]
@@ -1245,8 +1285,8 @@ shared_secret = "s"
     }
 
     #[test]
-    fn rejects_static_with_missing_root_dir() {
-        let bad = r#"
+    fn accepts_static_with_missing_root_dir_for_runtime_feature_gap() {
+        let cfg = r#"
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
@@ -1255,15 +1295,13 @@ name = "files"
 root_dir = "/nope/this/does/not/exist/at/all"
 shared_secret = "s"
 "#;
-        let err = ClientConfig::load_from_str(bad).unwrap_err();
-        match err {
-            ConfigError::Validate(s) => assert!(s.contains("root_dir")),
-            other => panic!("expected validate error, got {other:?}"),
-        }
+        let cfg = ClientConfig::load_from_str(cfg)
+            .expect("a missing root_dir is a feature gap, not a config error");
+        assert_eq!(cfg.static_services.len(), 1);
     }
 
     #[test]
-    fn rejects_static_with_root_dir_pointing_at_file() {
+    fn accepts_static_with_root_dir_pointing_at_file() {
         // Use Cargo.toml as a known file in the workspace.
         let here = std::env::current_dir().unwrap();
         let cfg_str = format!(
@@ -1278,11 +1316,9 @@ shared_secret = "s"
 "#,
             here.display().to_string().replace('\\', "\\\\")
         );
-        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
-        match err {
-            ConfigError::Validate(s) => assert!(s.contains("not a directory")),
-            other => panic!("expected validate error, got {other:?}"),
-        }
+        let cfg = ClientConfig::load_from_str(&cfg_str)
+            .expect("a non-directory root_dir is a feature gap, not a config error");
+        assert_eq!(cfg.static_services.len(), 1);
     }
 
     #[test]
@@ -1502,6 +1538,50 @@ local_addr = "127.0.0.1:22"
         match err {
             ConfigError::Validate(s) => {
                 assert!(s.contains("shared_secret is required"), "{s}")
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn group_less_and_legacy_configs_require_explicit_secrets_on_ssh_forward() {
+        for prefix in [String::new(), "group_token = \"legacy\"\n".to_string()] {
+            let bad = format!(
+                r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+{prefix}
+[[ssh_forward]]
+name = "shell"
+local_bind = "127.0.0.1:0"
+"#
+            );
+            let err = ClientConfig::load_from_str(&bad).unwrap_err();
+            match err {
+                ConfigError::Validate(s) => {
+                    assert!(s.contains("shared_secret is required"), "{s}");
+                    assert!(s.contains("account group"), "{s}");
+                }
+                other => panic!("expected validate error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn group_less_consumer_cannot_name_the_account_group() {
+        let bad = r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "account"
+shared_secret = "s"
+"#;
+        let err = ClientConfig::load_from_str(bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("joins no group"), "{s}");
+                assert!(s.contains("account group"), "{s}");
             }
             other => panic!("expected validate error, got {other:?}"),
         }
@@ -2498,6 +2578,87 @@ shared_secret = "service-secret"
         .expect("direct consumer is valid in a multi-group config");
         assert_eq!(cfg.consumer_group(cfg.consume[0].group.as_deref()), None);
         assert_eq!(cfg.consume[0].node_id.as_deref(), Some(PROVIDER));
+    }
+
+    #[test]
+    fn direct_consumer_may_share_a_name_with_a_local_provider() {
+        let cfg = ClientConfig::load_from_str(&multi_group(&format!(
+            r#"
+[[expose]]
+name = "db"
+local_addr = "127.0.0.1:5432"
+groups = ["home"]
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+node_id = "{PROVIDER}"
+shared_secret = "service-secret"
+"#
+        )))
+        .expect("a direct consumer is independent of the local provider namespace");
+        assert_eq!(cfg.expose[0].name, cfg.consume[0].name);
+    }
+
+    #[test]
+    fn group_consumer_sharing_a_provider_name_is_rejected() {
+        let bad = multi_group(
+            r#"
+[[expose]]
+name = "db"
+local_addr = "127.0.0.1:5432"
+groups = ["home"]
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "home"
+"#,
+        );
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        match err {
+            ConfigError::Validate(s) => {
+                assert!(s.contains("db"), "{s}");
+                assert!(s.contains("group consumer"), "{s}");
+                assert!(s.contains("local provider"), "{s}");
+            }
+            other => panic!("expected validate error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn provider_and_consumer_duplicates_name_their_namespace() {
+        let bad = multi_group(
+            r#"
+[[expose]]
+name = "db"
+local_addr = "127.0.0.1:5432"
+groups = ["home"]
+
+[[static]]
+name = "db"
+root_dir = "/tmp"
+groups = ["home"]
+"#,
+        );
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        assert!(err.to_string().contains("duplicate provider"), "{err}");
+
+        let bad = multi_group(
+            r#"
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+group = "home"
+
+[[ssh_forward]]
+name = "db"
+local_bind = "127.0.0.1:3308"
+group = "home"
+"#,
+        );
+        let err = ClientConfig::load_from_str(&bad).unwrap_err();
+        assert!(err.to_string().contains("duplicate consumer"), "{err}");
     }
 
     #[test]

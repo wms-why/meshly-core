@@ -247,11 +247,12 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         .status
         .set_consumer_local_addr(&state.spec.name, &local_addr.to_string())
         .await;
+    let provider = state.spec.provider_node_id.unwrap_or(state.server_addr.id);
     info!(
         service = %state.spec.name,
         requested = %state.spec.local_bind,
         local = %local_addr,
-        provider = %state.server_addr.id.fmt_short(),
+        provider = %provider.fmt_short(),
         "consumer service ready"
     );
     if let Some(hint) = connect_hint(state.kind, state.ssh_user.as_deref(), local_addr) {
@@ -363,9 +364,15 @@ async fn forward_one(state: Arc<ConsumeState>, tcp: tokio::net::TcpStream) -> Re
 /// (direct path) or have already presented `DataOpen` (relay path).
 /// The caller can therefore pass the streams straight into `bridge`.
 ///
-/// Retries with exponential backoff on transient failure. The cached
-/// provider EndpointId is refreshed if direct auth fails (likely
-/// because the provider restarted under a new identity).
+/// A direct-only consumer (`provider_node_id = Some(..)`) makes exactly one
+/// direct dial attempt: no backoff retry loop and no relay fallback. Group
+/// consumers retry with exponential backoff on transient failure (the cached
+/// provider EndpointId is refreshed if direct auth fails, likely because the
+/// provider restarted under a new identity).
+///
+/// Status stays `Dialing` for the whole retry window; `Failed` + `last_error`
+/// is written only when the consumer finally gives up (or the relay refuses
+/// with a non-retryable policy error).
 #[doc(hidden)]
 pub async fn dial_stream(
     state: &Arc<ConsumeState>,
@@ -375,10 +382,37 @@ pub async fn dial_stream(
     iroh::endpoint::RecvStream,
 )> {
     let name = state.spec.name.clone();
+    if state.cancel.is_cancelled() {
+        return Err(anyhow!(context_cancelled(&state.spec.name)));
+    }
     state
         .status
         .set_consumer_state(&name, ConsumerState::Dialing, None, None)
         .await;
+
+    if state.spec.provider_node_id.is_some() {
+        let provider_id = ensure_provider_id(state).await?;
+        match dial_direct(state, provider_id).await {
+            Ok(x) => {
+                state
+                    .status
+                    .set_consumer_state(&name, ConsumerState::Live, Some("direct"), None)
+                    .await;
+                return Ok(x);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                warn!(service = %state.spec.name, err = %msg,
+                    "direct P2P failed; direct-only pairing has no relay fallback");
+                state
+                    .status
+                    .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
+                    .await;
+                return Err(e);
+            }
+        }
+    }
+
     let mut backoff_ms = state.reconnect.initial_backoff_ms;
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 1..=MAX_DIAL_ATTEMPTS {
@@ -386,7 +420,7 @@ pub async fn dial_stream(
             return Err(anyhow!(context_cancelled(&state.spec.name)));
         }
         let provider_id = ensure_provider_id(state).await?;
-        if state.reconnect.prefer_direct || state.spec.provider_node_id.is_some() {
+        if state.reconnect.prefer_direct {
             match dial_direct(state, provider_id).await {
                 Ok(x) => {
                     state
@@ -396,58 +430,13 @@ pub async fn dial_stream(
                     return Ok(x);
                 }
                 Err(e) => {
-                    let direct_only = state.spec.provider_node_id.is_some();
-                    if direct_only {
-                        warn!(service = %state.spec.name, err = %e,
-                            "direct P2P failed; direct-only pairing has no relay fallback");
-                    } else {
-                        warn!(service = %state.spec.name, err = %e,
-                            "direct P2P failed; falling back to server relay");
-                    }
+                    warn!(service = %state.spec.name, err = %e,
+                        "direct P2P failed; falling back to server relay");
                     // If direct failed with an auth error, the cached
                     // provider id is stale; force a fresh subscribe on
                     // the next attempt.
                     if is_auth_error(&e) {
                         invalidate_provider_cache(state).await;
-                    }
-                    // A direct-only pairing has no server relay fallback.
-                    if direct_only {
-                        let msg = format!("{e:#}");
-                        last_error = Some(e);
-                        state
-                            .status
-                            .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
-                            .await;
-                        if attempt == MAX_DIAL_ATTEMPTS {
-                            warn!(
-                                service = %state.spec.name,
-                                attempt,
-                                max_attempts = MAX_DIAL_ATTEMPTS,
-                                err = %msg,
-                                "direct dial retry budget exhausted; giving up"
-                            );
-                            break;
-                        }
-                        let jitter_unit = rand::random::<f64>();
-                        let delay_ms = crate::jittered_delay_ms(backoff_ms, jitter_unit).max(1);
-                        warn!(
-                            service = %state.spec.name,
-                            err = %msg,
-                            attempt,
-                            max_attempts = MAX_DIAL_ATTEMPTS,
-                            backoff_ms = delay_ms,
-                            "direct dial failed; retrying with backoff"
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = state.cancel.cancelled() => {
-                                return Err(anyhow!(context_cancelled(&state.spec.name)));
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                        }
-                        backoff_ms =
-                            (backoff_ms.saturating_mul(2)).min(state.reconnect.max_backoff_ms);
-                        continue;
                     }
                 }
             }
@@ -475,11 +464,11 @@ pub async fn dial_stream(
                 }
                 let msg = format!("{e:#}");
                 last_error = Some(e);
-                state
-                    .status
-                    .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
-                    .await;
                 if attempt == MAX_DIAL_ATTEMPTS {
+                    state
+                        .status
+                        .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
+                        .await;
                     warn!(
                         service = %state.spec.name,
                         attempt,
@@ -954,6 +943,37 @@ mod tests {
             "last_error: {:?}",
             consumer.last_error
         );
+    }
+
+    #[tokio::test]
+    async fn group_dial_retries_keep_status_dialing_until_retry_budget_is_spent() {
+        let endpoint = minimal_endpoint().await;
+        let status = RuntimeStatus::new(vec!["svc".to_string()]);
+        let state = test_state(
+            endpoint,
+            "127.0.0.1:0".parse().unwrap(),
+            node_id(2),
+            status.clone(),
+            5000,
+        );
+        let dial_state = state.clone();
+        let dialer = tokio::spawn(async move { dial_stream(&dial_state).await });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snap = status.snapshot().await;
+        let svc = snap.consumers.get("svc").expect("consumer status");
+        assert_eq!(svc.state, ConsumerState::Dialing, "{svc:?}");
+        assert!(
+            svc.last_error.is_none(),
+            "retries must not publish Failed/last_error: {svc:?}"
+        );
+
+        state.cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), dialer)
+            .await
+            .expect("cancelled dial returns")
+            .expect("dial task did not panic");
+        assert!(result.is_err(), "cancelled dial must return an error");
     }
 
     #[tokio::test]

@@ -1632,4 +1632,31 @@ mod tests {
         assert!(html.contains("href=\"/sub%20dir/nested%20dir/\""));
         assert!(html.contains("href=\"/\""), "parent link must be absolute");
     }
+
+    #[tokio::test]
+    async fn missing_root_dir_returns_500_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = StaticSpec {
+            name: "files".into(),
+            root_dir: dir.path().join("missing-root"),
+            allow_directory_listing: false,
+            accepted_secrets: vec![b"unused".to_vec()],
+            server_node_id: iroh::SecretKey::generate().public(),
+            public: false,
+        };
+        let status = match build_response(
+            &spec,
+            &Request {
+                method: "GET".into(),
+                path: "/".into(),
+                keep_alive: false,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("missing root_dir must be a 5xx response, not a 200"),
+            Err(status) => status,
+        };
+        assert_eq!(status, 500);
+    }
 }

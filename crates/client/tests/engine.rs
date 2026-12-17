@@ -12,12 +12,13 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
+use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
     CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState, RuntimeSnapshot,
-    is_server_unreachable, run_with_address_lookup,
+    is_config_invalid, is_server_unreachable, run_with_address_lookup,
 };
 use meshly_core_common::alpn::{alpn_control, alpn_for_service};
-use meshly_core_common::config::{ClientConfig, ConsumeConfig};
+use meshly_core_common::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, StaticConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -178,6 +179,191 @@ group_token = "t"
     let err = toml::from_str::<ClientConfig>(server_toml)
         .expect_err("a server.toml must not deserialize as a ClientConfig");
     assert!(format!("{err}").contains("group"), "got: {err}");
+}
+
+/// An embedder may build `ClientConfig` directly, bypassing `load_from_str`.
+/// The engine validates it itself and reports a typed config error instead of
+/// silently treating an unknown group as a deferred consumer.
+#[tokio::test]
+async fn engine_rejects_unvalidated_multi_group_config_with_unknown_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        join: vec![
+            JoinGroupConfig {
+                name: "home".into(),
+                password: "home-password".into(),
+            },
+            JoinGroupConfig {
+                name: "work".into(),
+                password: "work-password".into(),
+            },
+        ],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: Some("typo".into()),
+            node_id: None,
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_with_address_lookup(cfg, cancel, tx, lookup),
+    )
+    .await
+    .expect("engine validates config before any discovery/probe")
+    .expect_err("unknown group must fail startup");
+    assert!(
+        is_config_invalid(&err),
+        "expected ConfigInvalid, got: {err:#}"
+    );
+    assert!(format!("{err:#}").contains("typo"), "{err:#}");
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn engine_accepts_unvalidated_multi_group_consumer_with_valid_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        join: vec![
+            JoinGroupConfig {
+                name: "home".into(),
+                password: "home-password".into(),
+            },
+            JoinGroupConfig {
+                name: "work".into(),
+                password: "work-password".into(),
+            },
+        ],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: Some("home".into()),
+            node_id: None,
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap))
+                    if snap
+                        .consumers
+                        .get("db")
+                        .is_some_and(|c| c.local_addr.is_some()) =>
+                {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before consumer started"),
+            }
+        }
+    })
+    .await
+    .expect("valid group config starts and binds consumer");
+    assert_eq!(snapshot.consumers["db"].group.as_deref(), Some("home"));
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// A missing `[[static]].root_dir` is a per-feature gap: the engine starts,
+/// the handler stays mounted, and status reports the feature unavailable with
+/// the concrete filesystem reason.
+#[tokio::test]
+async fn missing_static_root_dir_starts_and_is_reported_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+    let missing = dir.path().join("missing-root-dir");
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        static_services: vec![StaticConfig {
+            name: "files".into(),
+            root_dir: missing.clone(),
+            allow_directory_listing: false,
+            shared_secret: Some("service-secret".into()),
+            groups: Vec::new(),
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cfg_for_status = cfg.clone();
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap)) if snap.control_plane.node_id.is_some() => {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before reporting status"),
+            }
+        }
+    })
+    .await
+    .expect("engine started despite missing root_dir");
+
+    let features = feature_statuses(&cfg_for_status, &snapshot);
+    let files = features
+        .iter()
+        .find(|f| f.kind == FeatureKind::Static && f.name == "files")
+        .expect("static feature entry");
+    assert!(!files.available, "{files:?}");
+    let reason = files.reason.as_deref().unwrap_or("");
+    assert!(
+        reason.contains("root_dir") && reason.contains("does not exist"),
+        "unexpected reason: {reason:?}"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+    router.shutdown().await.ok();
 }
 
 /// The startup contract: a config with no group, no login and no provider

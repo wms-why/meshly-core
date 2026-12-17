@@ -332,6 +332,51 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     assert_eq!(consumer.group.as_deref(), Some("account"));
     assert!(consumer.local_addr.is_some());
 
+    // Sign out while running: the account session is torn down, the group
+    // disappears from status, and its consumer returns to deferred.
+    meshly_core_client::auth::remove_auth_file(&auth_path).expect("remove auth.json");
+    let signed_out = wait_for_status(&mut rx, "logout tears down account session", |snap| {
+        snap.groups.is_empty()
+            && !snap.auth.signed_in
+            && snap.consumers.get("db").is_some_and(|c| {
+                c.state == meshly_core_client::ConsumerState::Deferred
+                    && c.local_addr.is_none()
+                    && c.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("no control session"))
+            })
+    })
+    .await;
+    assert!(signed_out.groups.is_empty());
+    let deferred = &signed_out.consumers["db"];
+    assert_eq!(deferred.state, meshly_core_client::ConsumerState::Deferred);
+    assert!(deferred.local_addr.is_none());
+
+    // Sign in again: a fresh token re-establishes the account session and
+    // starts the deferred consumer again.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    meshly_core_client::auth::login_with_token(&token, ISSUER, &node_id, &auth_path, now)
+        .expect("write auth.json again while the engine is running");
+    let re_signed_in = wait_for_status(&mut rx, "re-login restores account session", |snap| {
+        let account_ready = snap.groups.get("account").is_some_and(|group| {
+            group.kind == "account" && group.control.state == ControlState::Registered
+        });
+        let consumer = snap
+            .consumers
+            .get("db")
+            .is_some_and(|consumer| consumer.local_addr.is_some());
+        account_ready && consumer
+    })
+    .await;
+    assert!(re_signed_in.auth.signed_in);
+    assert_eq!(
+        re_signed_in.consumers["db"].group.as_deref(),
+        Some("account")
+    );
+
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(20), engine)
         .await

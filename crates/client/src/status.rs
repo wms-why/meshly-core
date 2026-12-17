@@ -312,6 +312,18 @@ impl RuntimeStatus {
         self.touch();
     }
 
+    /// Remove one group from the status snapshot (used when a hot sign-out
+    /// tears down the implicit account session) and refresh the aggregate.
+    pub async fn remove_group(&self, name: &str) {
+        let aggregate = {
+            let mut g = self.groups.write().await;
+            g.remove(name);
+            aggregate_control(&g)
+        };
+        *self.control.write().await = aggregate;
+        self.touch();
+    }
+
     /// Record a group's control-plane state and refresh the aggregate.
     pub async fn set_group_control_state(
         &self,
@@ -387,6 +399,14 @@ impl RuntimeStatus {
         self.touch();
     }
 
+    /// Clear the recorded group of a consumer that returned to deferred.
+    pub async fn clear_consumer_group(&self, name: &str) {
+        let mut g = self.consumers.write().await;
+        g.entry(name.to_string()).or_default().group = None;
+        drop(g);
+        self.touch();
+    }
+
     /// Tag a consumer with the kind of service it forwards.
     ///
     /// Called once from the config loader, before any dial, so that a
@@ -423,9 +443,15 @@ impl RuntimeStatus {
         entry.state = state;
         entry.mode = mode.map(String::from);
         entry.last_attempt_at_ms = Some(now_ms());
+        if matches!(state, ConsumerState::Deferred) {
+            // A deferred consumer has no listener; a stale bound address or
+            // dial mode would mislead status readers.
+            entry.local_addr = None;
+            entry.mode = None;
+        }
         if let Some(e) = err {
             entry.last_error = Some(e.to_string());
-        } else if matches!(state, ConsumerState::Live) {
+        } else if matches!(state, ConsumerState::Live | ConsumerState::Dialing) {
             entry.last_error = None;
         }
         if matches!(state, ConsumerState::Live) {
@@ -504,8 +530,9 @@ impl FeatureKind {
 pub struct FeatureStatus {
     /// Which config table / session kind the entry comes from.
     pub kind: FeatureKind,
-    /// Local group name or service name (unique per table; service names are
-    /// unique across all provider/consumer tables by validation).
+    /// Local group name or service name (unique inside the provider tables
+    /// and inside the consumer tables; a group consumer may not reuse a local
+    /// provider name).
     pub name: String,
     /// Whether the feature can operate in this runtime right now.
     pub available: bool,
@@ -574,34 +601,47 @@ pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<F
     }
 
     // Providers: handlers are mounted up front and are not gated on a session.
-    for (kind, names) in [
-        (
-            FeatureKind::Expose,
-            cfg.expose
-                .iter()
-                .map(|e| e.name.clone())
-                .collect::<Vec<_>>(),
-        ),
-        (
-            FeatureKind::Static,
-            cfg.static_services
-                .iter()
-                .map(|s| s.name.clone())
-                .collect::<Vec<_>>(),
-        ),
-        (
-            FeatureKind::Ssh,
-            cfg.ssh.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
-        ),
-    ] {
-        for name in names {
-            out.push(FeatureStatus {
-                kind,
-                name,
-                available: true,
-                reason: None,
-            });
-        }
+    // A static provider whose `root_dir` is missing or not a directory stays
+    // mounted but is reported unavailable with the concrete filesystem gap.
+    for name in cfg.expose.iter().map(|e| e.name.clone()) {
+        out.push(FeatureStatus {
+            kind: FeatureKind::Expose,
+            name,
+            available: true,
+            reason: None,
+        });
+    }
+    for s in &cfg.static_services {
+        let (available, reason) = if !s.root_dir.exists() {
+            (
+                false,
+                Some(format!("root_dir {} does not exist", s.root_dir.display())),
+            )
+        } else if !s.root_dir.is_dir() {
+            (
+                false,
+                Some(format!(
+                    "root_dir {} is not a directory",
+                    s.root_dir.display()
+                )),
+            )
+        } else {
+            (true, None)
+        };
+        out.push(FeatureStatus {
+            kind: FeatureKind::Static,
+            name: s.name.clone(),
+            available,
+            reason,
+        });
+    }
+    for name in cfg.ssh.iter().map(|s| s.name.clone()) {
+        out.push(FeatureStatus {
+            kind: FeatureKind::Ssh,
+            name,
+            available: true,
+            reason: None,
+        });
     }
 
     // Consumers: available once the local listener is bound; deferred/failed
@@ -1740,6 +1780,58 @@ shared_secret = "service-secret"
         assert!(json[3].get("reason").is_some());
         assert!(json[0].get("reason").is_none());
         assert_eq!(json[4]["kind"], "ssh_forward");
+    }
+
+    #[test]
+    fn static_feature_reports_missing_and_non_directory_root_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing-root");
+        let not_a_dir = dir.path().join("file-root");
+        std::fs::write(&not_a_dir, "not a directory").unwrap();
+        let escape = |p: &std::path::Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+[[static]]
+name = "missing"
+root_dir = "{}"
+shared_secret = "s"
+
+[[static]]
+name = "not-a-dir"
+root_dir = "{}"
+shared_secret = "s"
+"#,
+            escape(&missing),
+            escape(&not_a_dir)
+        ))
+        .expect("missing/non-directory root_dir is not a config error");
+        let features = feature_statuses(&cfg, &RuntimeSnapshot::default());
+        let by_name = |name: &str| {
+            features
+                .iter()
+                .find(|f| f.kind == FeatureKind::Static && f.name == name)
+                .unwrap()
+        };
+        let missing_feature = by_name("missing");
+        assert!(!missing_feature.available);
+        assert!(
+            missing_feature
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not exist"),
+            "{missing_feature:?}"
+        );
+        let file_feature = by_name("not-a-dir");
+        assert!(!file_feature.available);
+        assert!(
+            file_feature
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not a directory"),
+            "{file_feature:?}"
+        );
     }
 
     #[test]

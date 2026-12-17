@@ -95,7 +95,7 @@ use iroh::endpoint::presets;
 use iroh::protocol::{Router, RouterBuilder};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
@@ -519,9 +519,14 @@ pub async fn run_with_config_edit_commands_and_address_lookup_with_timeout(
 pub const ACCOUNT_GROUP_NAME: &str = "account";
 
 /// Poll interval for a login performed while a group-less engine is already
-/// running. `AuthCredential::File` is re-read here until an account session
-/// can be created, after which its control loop owns credential refreshes.
+/// running. `AuthCredential::File` is re-read here so an account session is
+/// created on login, torn down when the token disappears, and re-created on a
+/// later login, without a restart.
 const LOGIN_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Why a consumer has no local listener yet: no control session exists to
+/// resolve its provider in (group-less and signed out).
+const NO_CONTROL_SESSION_REASON: &str = "not started: no control session (add [[join]] or sign in)";
 
 /// Which kind of session a [`Session`] represents.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -592,6 +597,25 @@ pub struct ServerUnreachable(#[source] anyhow::Error);
 pub fn is_server_unreachable(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<ServerUnreachable>().is_some())
+}
+
+fn config_invalid(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(ConfigInvalid(err.into()))
+}
+
+/// Marker error for "the engine was handed a config that fails validation".
+///
+/// The CLI maps this to exit code 79, the same non-retryable path used when
+/// loading the config file itself fails validation.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid config: {0}")]
+pub struct ConfigInvalid(#[source] anyhow::Error);
+
+/// Whether `err` (or anything in its context chain) is a config validation
+/// failure from the engine's own startup check.
+pub fn is_config_invalid(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<ConfigInvalid>().is_some())
 }
 
 const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -871,7 +895,7 @@ fn spawn_control_loops(
     engine: &Engine<'_>,
     groups: &Groups,
     mut registrations: HashMap<String, Vec<ServiceRegistration>>,
-) -> JoinSet<()> {
+) -> (JoinSet<()>, Option<AbortHandle>) {
     // Control loops live outside the consumer `JoinSet`: they get a bounded
     // grace window on shutdown.
     let mut control_tasks: JoinSet<()> = JoinSet::new();
@@ -899,11 +923,19 @@ fn spawn_control_loops(
         }));
     }
 
-    if let Some(account) = groups.account() {
+    let account_control = if let Some(account) = groups.account() {
         let services = registrations.remove(&account.name).unwrap_or_default();
-        spawn_account_control_loop(&mut control_tasks, engine, groups, account, services);
-    }
-    control_tasks
+        Some(spawn_account_control_loop(
+            &mut control_tasks,
+            engine,
+            groups,
+            account,
+            services,
+        ))
+    } else {
+        None
+    };
+    (control_tasks, account_control)
 }
 
 /// Spawn the control loop for the implicit account session.
@@ -917,7 +949,7 @@ fn spawn_account_control_loop(
     groups: &Groups,
     account: &Session,
     services: Vec<ServiceRegistration>,
-) {
+) -> AbortHandle {
     control_tasks.spawn(control_loop(ControlContext {
         endpoint: engine.endpoint.clone(),
         server_addr: engine.server_addr_shared.clone(),
@@ -934,7 +966,7 @@ fn spawn_account_control_loop(
         cancel: engine.cancel.clone(),
         auth: engine.auth.clone(),
         config_edit: engine.config_edit.cloned(),
-    }));
+    }))
 }
 
 /// One `[[consume]]` / `[[ssh_forward]]` row, normalised.
@@ -1006,6 +1038,13 @@ fn consumer_entries(config: &ClientConfig) -> impl Iterator<Item = ConsumerEntry
         }))
 }
 
+/// Outcome of spawning one consumer entry: either a live task handle (with
+/// the local group it bound to) or the fact that it stayed deferred.
+enum ConsumerStart {
+    Spawned { abort: AbortHandle, group: String },
+    Deferred,
+}
+
 async fn spawn_consumer_entry(
     entry: ConsumerEntry<'_>,
     config: &ClientConfig,
@@ -1013,7 +1052,7 @@ async fn spawn_consumer_entry(
     groups: &Groups,
     reconnect: &consume::ReconnectConfig,
     tasks: &mut JoinSet<()>,
-) -> Result<bool> {
+) -> Result<ConsumerStart> {
     let direct_provider = match entry.node_id {
         Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
             format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
@@ -1043,10 +1082,14 @@ async fn spawn_consumer_entry(
     } else {
         // A group-less consumer uses the automatic account group when
         // signed in; otherwise there is no control session and it stays
-        // deferred (no listener).
-        let resolved = config
-            .consumer_group(entry.group)
-            .or_else(|| groups.account().map(|account| account.name.clone()));
+        // deferred (no listener). `try_consumer_group` keeps an invalid
+        // `group` in an embedder-built config an error instead of silently
+        // turning it into a deferred entry.
+        let declared_group = config
+            .try_consumer_group(entry.group)
+            .map_err(|err| anyhow::anyhow!("{} {:?}: {err}", entry.table, entry.name))?;
+        let resolved =
+            declared_group.or_else(|| groups.account().map(|account| account.name.clone()));
         let Some(group_name) = resolved else {
             groups
                 .status
@@ -1054,10 +1097,10 @@ async fn spawn_consumer_entry(
                     entry.name,
                     crate::status::ConsumerState::Deferred,
                     None,
-                    Some("not started: no control session (add [[join]] or sign in)"),
+                    Some(NO_CONTROL_SESSION_REASON),
                 )
                 .await;
-            return Ok(true);
+            return Ok(ConsumerStart::Deferred);
         };
         let Some(session) = groups.session(&group_name) else {
             if groups.sessions.is_empty() {
@@ -1067,10 +1110,10 @@ async fn spawn_consumer_entry(
                         entry.name,
                         crate::status::ConsumerState::Deferred,
                         None,
-                        Some("not started: no control session (add [[join]] or sign in)"),
+                        Some(NO_CONTROL_SESSION_REASON),
                     )
                     .await;
-                return Ok(true);
+                return Ok(ConsumerStart::Deferred);
             }
             anyhow::bail!(
                 "{} {:?}: unknown group {group_name:?}",
@@ -1106,12 +1149,23 @@ async fn spawn_consumer_entry(
         cancel: engine.cancel.clone(),
     });
     let name = entry.name.to_string();
-    tasks.spawn(async move {
+    let abort = tasks.spawn(async move {
         if let Err(e) = consume::run(state).await {
             warn!(service = %name, err = %e, "consumer task ended");
         }
     });
-    Ok(false)
+    Ok(ConsumerStart::Spawned {
+        abort,
+        group: group_label,
+    })
+}
+
+/// Consumers spawned for a run, including which handles belong to the
+/// implicit account session so a logout can abort just those tasks.
+struct SpawnedConsumers {
+    tasks: JoinSet<()>,
+    deferred: Vec<String>,
+    account_handles: HashMap<String, AbortHandle>,
 }
 
 /// Spawn every `[[consume]]` and `[[ssh_forward]]` task.
@@ -1122,36 +1176,112 @@ async fn spawn_consumers(
     config: &ClientConfig,
     engine: &Engine<'_>,
     groups: &Groups,
-) -> Result<(JoinSet<()>, Vec<String>)> {
+) -> Result<SpawnedConsumers> {
     let reconnect = consumer_reconnect_config(config);
     let mut tasks = JoinSet::new();
     let mut deferred = Vec::new();
+    let mut account_handles = HashMap::new();
     for entry in consumer_entries(config) {
         let name = entry.name.to_string();
-        if spawn_consumer_entry(entry, config, engine, groups, &reconnect, &mut tasks).await? {
-            deferred.push(name);
+        match spawn_consumer_entry(entry, config, engine, groups, &reconnect, &mut tasks).await? {
+            ConsumerStart::Spawned { abort, group } => {
+                if group == ACCOUNT_GROUP_NAME {
+                    account_handles.insert(name, abort);
+                }
+            }
+            ConsumerStart::Deferred => deferred.push(name),
         }
     }
-    Ok((tasks, deferred))
+    Ok(SpawnedConsumers {
+        tasks,
+        deferred,
+        account_handles,
+    })
 }
 
-/// Spawn the consumers that were deferred at startup once a hot login creates
-/// the account session.
+/// Spawn the consumers that were deferred while there was no control session.
 async fn spawn_deferred_consumers(
     config: &ClientConfig,
     engine: &Engine<'_>,
     groups: &Groups,
-    deferred: &[String],
+    deferred: &mut Vec<String>,
     tasks: &mut JoinSet<()>,
+    account_handles: &mut HashMap<String, AbortHandle>,
 ) -> Result<()> {
     let reconnect = consumer_reconnect_config(config);
+    let mut remaining = deferred.clone();
     for entry in consumer_entries(config) {
-        if !deferred.iter().any(|name| name == entry.name) {
+        if !remaining.iter().any(|name| name == entry.name) {
             continue;
         }
-        spawn_consumer_entry(entry, config, engine, groups, &reconnect, tasks).await?;
+        let name = entry.name.to_string();
+        match spawn_consumer_entry(entry, config, engine, groups, &reconnect, tasks).await? {
+            ConsumerStart::Spawned { abort, group } => {
+                if group == ACCOUNT_GROUP_NAME {
+                    account_handles.insert(name.clone(), abort);
+                }
+                remaining.retain(|n| n != &name);
+            }
+            ConsumerStart::Deferred => {}
+        }
     }
+    *deferred = remaining;
     Ok(())
+}
+
+/// Tear down the implicit account session after its token disappears or
+/// becomes unparseable.
+///
+/// Aborts its control loop and account-bound consumer tasks, removes the
+/// `account` group from status, and returns those consumers to the deferred
+/// list so a later login can start them again. Direct, joined and legacy
+/// consumers/control loops are untouched.
+async fn teardown_account_session(
+    groups: &mut Groups,
+    account_control: &mut Option<AbortHandle>,
+    account_consumers: &mut HashMap<String, AbortHandle>,
+    deferred_consumers: &mut Vec<String>,
+    command_controls: &mut Vec<Arc<GroupControl>>,
+    auth: &crate::auth::AuthCredential,
+) {
+    if let Some(pos) = groups
+        .sessions
+        .iter()
+        .position(|session| session.kind == SessionKind::Account)
+    {
+        let session = groups.sessions.remove(pos);
+        command_controls.retain(|control| !Arc::ptr_eq(control, &session.control));
+        session.control.set_connection(None).await;
+    }
+    if let Some(handle) = account_control.take() {
+        handle.abort();
+    }
+    groups.status.remove_group(ACCOUNT_GROUP_NAME).await;
+    for (name, handle) in account_consumers.drain() {
+        handle.abort();
+        groups
+            .status
+            .set_consumer_state(
+                &name,
+                crate::status::ConsumerState::Deferred,
+                None,
+                Some(NO_CONTROL_SESSION_REASON),
+            )
+            .await;
+        groups.status.clear_consumer_group(&name).await;
+        if !deferred_consumers.contains(&name) {
+            deferred_consumers.push(name);
+        }
+    }
+    groups
+        .status
+        .set_auth(crate::status::AuthStatus {
+            signed_in: false,
+            source: auth.source().map(str::to_string),
+            warning: Some("not signed in; managed relay and public publish are unavailable".into()),
+            ..Default::default()
+        })
+        .await;
 }
 
 /// Tear the engine down in the one order that does not strand a stream.
@@ -1277,6 +1407,10 @@ async fn run_inner(
         emit(&events, ClientEvent::Phase(ClientPhase::Stopped));
         return Ok(());
     }
+    // Embedders may construct a `ClientConfig` directly (all fields are
+    // public); validate it here so a bad config becomes a typed startup error
+    // before any control-plane work starts.
+    config.validate().map_err(config_invalid)?;
 
     let (secret_key, node_id, identity_file) =
         load_identity_for_client(config.common.identity_path.as_deref())?;
@@ -1379,13 +1513,18 @@ async fn run_inner(
         config_edit: config_edit.as_ref(),
     };
 
-    let mut control_tasks = spawn_control_loops(&engine, &groups, registrations);
+    let (mut control_tasks, mut account_control) =
+        spawn_control_loops(&engine, &groups, registrations);
     let mut command_controls: Vec<Arc<GroupControl>> = groups
         .sessions
         .iter()
         .map(|session| session.control.clone())
         .collect();
-    let (mut tasks, deferred_consumers) = spawn_consumers(&config, &engine, &groups).await?;
+    let SpawnedConsumers {
+        mut tasks,
+        deferred: mut deferred_consumers,
+        mut account_handles,
+    } = spawn_consumers(&config, &engine, &groups).await?;
 
     // One snapshot per actual state change, plus the initial state.
     tasks.spawn(watch_status(
@@ -1429,23 +1568,35 @@ async fn run_inner(
     let mut commands = commands;
     let mut account_login_tick = tokio::time::interval(LOGIN_WATCH_INTERVAL);
     account_login_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_account_token: Option<String> = None;
+    // Startup may already have created the account session from the file, so
+    // seed the comparison with the token we actually started from.
+    let mut last_account_token: Option<String> = auth.resolve();
+    let watches_account_login =
+        matches!(auth, AuthCredential::File(_)) && config.group_credentials().is_empty();
     loop {
         while command_tasks.try_join_next().is_some() {}
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            _ = account_login_tick.tick(),
-                if groups.sessions.is_empty()
-                    && matches!(auth, AuthCredential::File(_)) =>
-            {
+            _ = account_login_tick.tick(), if watches_account_login => {
                 let token = auth.resolve();
                 if token != last_account_token {
                     last_account_token = token.clone();
-                    if let Some(token) = token
-                        && let Ok(claims) =
-                            meshly_core_common::auth::decode_unverified_claims(&token)
-                    {
+                    let claims = token.as_deref().and_then(|token| {
+                        meshly_core_common::auth::decode_unverified_claims(token).ok()
+                    });
+                    if groups.has_account() {
+                        teardown_account_session(
+                            &mut groups,
+                            &mut account_control,
+                            &mut account_handles,
+                            &mut deferred_consumers,
+                            &mut command_controls,
+                            &auth,
+                        )
+                        .await;
+                    }
+                    if let Some(claims) = claims {
                         let scope_key =
                             meshly_core_common::group::account_group_scope(&claims.sub);
                         let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
@@ -1475,19 +1626,20 @@ async fn run_inner(
                         let account = groups
                             .account()
                             .expect("account session was just added");
-                        spawn_account_control_loop(
+                        account_control = Some(spawn_account_control_loop(
                             &mut control_tasks,
                             &engine,
                             &groups,
                             account,
                             services,
-                        );
+                        ));
                         if let Err(e) = spawn_deferred_consumers(
                             &config,
                             &engine,
                             &groups,
-                            &deferred_consumers,
+                            &mut deferred_consumers,
                             &mut tasks,
+                            &mut account_handles,
                         )
                         .await
                         {
@@ -1670,8 +1822,8 @@ fn resolve_consumer_secret(session: &Session, explicit: Option<&str>) -> Result<
             session.name
         ),
         SessionKind::Account => format!(
-            "group {:?} has no data_key (account session); \
-             set an explicit shared_secret on the consumer",
+            "group {:?} (account session) provides service discovery only and has no \
+             data_key; the data plane still needs an explicit shared_secret on the consumer",
             session.name
         ),
         SessionKind::Direct => "direct node_id requires an explicit shared_secret".to_string(),

@@ -387,10 +387,14 @@ fn config_invalid(e: &LoadError) -> ExitCode {
     ExitCode::from(EXIT_CONFIG_INVALID)
 }
 
-/// Map an engine startup failure: unreachable control plane is transient (78),
-/// anything else is a runtime failure (1).
+/// Map an engine startup failure: invalid config is non-retryable (79),
+/// unreachable control plane is transient (78), anything else is a runtime
+/// failure (1).
 fn engine_exit_code(e: &anyhow::Error) -> ExitCode {
-    if meshly_core_client::is_server_unreachable(e) {
+    if meshly_core_client::is_config_invalid(e) {
+        eprintln!("{}: invalid config: {e:#}", command_name());
+        ExitCode::from(EXIT_CONFIG_INVALID)
+    } else if meshly_core_client::is_server_unreachable(e) {
         eprintln!("{}: {e:#}", command_name());
         eprintln!(
             "{}: server unreachable (exit {EXIT_NOT_READY}); a supervisor retries",
@@ -616,7 +620,9 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
         // A startup failure explains why no status ever arrived; report it
         // rather than the vaguer "no status" error.
         if let (Err(status_err), Err(engine_err)) = (&outcome, &stopped) {
-            if meshly_core_client::is_server_unreachable(engine_err) {
+            if meshly_core_client::is_server_unreachable(engine_err)
+                || meshly_core_client::is_config_invalid(engine_err)
+            {
                 return Ok(engine_exit_code(engine_err));
             }
             return Err(anyhow!("{engine_err:#}").context(format!(
@@ -953,7 +959,9 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode> {
     let snapshot = match (snapshot, stopped) {
         (Ok(snapshot), _) => snapshot,
         (Err(err), Err(engine_err)) => {
-            if meshly_core_client::is_server_unreachable(&engine_err) {
+            if meshly_core_client::is_server_unreachable(&engine_err)
+                || meshly_core_client::is_config_invalid(&engine_err)
+            {
                 return Ok(engine_exit_code(&engine_err));
             }
             return Err(anyhow!("{engine_err:#}").context(format!(

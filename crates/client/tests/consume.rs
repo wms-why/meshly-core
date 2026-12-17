@@ -674,15 +674,23 @@ async fn dial_stream_direct_only_does_not_fall_back_to_reachable_relay() {
         "127.0.0.1:0".parse().unwrap(),
     )
     .await;
-    Arc::get_mut(&mut state)
-        .expect("unique consume state")
-        .spec
-        .provider_node_id = Some(provider_id);
+    let state_mut = Arc::get_mut(&mut state).expect("unique consume state");
+    state_mut.spec.provider_node_id = Some(provider_id);
+    // Huge backoff would make a 6-attempt retry loop blow the timeout; a
+    // direct-only consumer must make exactly one attempt and fail fast.
+    state_mut.reconnect.initial_backoff_ms = 5000;
+    state_mut.reconnect.max_backoff_ms = 5000;
 
-    let err = tokio::time::timeout(Duration::from_secs(15), dial_stream(&state))
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(10), dial_stream(&state))
         .await
         .expect("direct-only dial timed out")
         .expect_err("direct-only dial must fail instead of using relay");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "direct-only dial must not run a backoff retry loop: {:?}",
+        started.elapsed()
+    );
     assert!(
         format!("{err:#}").to_lowercase().contains("connect")
             || format!("{err:#}").to_lowercase().contains("provider"),
