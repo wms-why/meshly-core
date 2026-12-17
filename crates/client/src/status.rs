@@ -219,6 +219,9 @@ pub struct RuntimeStatus {
     auth: RwLock<AuthStatus>,
     /// How the control plane was resolved; written once at startup.
     control_plane: RwLock<ControlPlaneStatus>,
+    /// Whether this run requires a control session (joined/legacy group or a
+    /// usable login). Decides whether `healthy` follows control reachability.
+    control_plane_required: RwLock<bool>,
     /// Signalled (coalesced, one permit) after every actual state change.
     ///
     /// The embeddable engine awaits [`RuntimeStatus::changed`] to push a
@@ -242,6 +245,7 @@ impl RuntimeStatus {
             consumers: RwLock::new(consumers),
             auth: RwLock::new(AuthStatus::default()),
             control_plane: RwLock::new(ControlPlaneStatus::default()),
+            control_plane_required: RwLock::new(false),
             changed: Notify::new(),
         })
     }
@@ -263,7 +267,23 @@ impl RuntimeStatus {
             consumers: self.consumers.read().await.clone(),
             auth: self.auth.read().await.clone(),
             control_plane: self.control_plane.read().await.clone(),
+            control_plane_required: *self.control_plane_required.read().await,
         }
+    }
+
+    /// Record whether this run requires a control session.
+    ///
+    /// Set from the startup predicate, and flipped by a runtime login/logout
+    /// that establishes or tears down the implicit account session.
+    pub async fn set_control_plane_required(&self, required: bool) {
+        {
+            let mut current = self.control_plane_required.write().await;
+            if *current == required {
+                return;
+            }
+            *current = required;
+        }
+        self.touch();
     }
 
     /// Record how the control plane was resolved.
@@ -476,6 +496,11 @@ pub struct RuntimeSnapshot {
     /// Default (all empty) until the engine has resolved one.
     #[serde(default)]
     pub control_plane: ControlPlaneStatus,
+    /// Whether this run requires a control session. `false` means the engine
+    /// started without resolving or probing the control plane, so `healthy`
+    /// is true once the endpoint is bound.
+    #[serde(default)]
+    pub control_plane_required: bool,
     /// Per-group control state and discovered peers, keyed by local group
     /// name. Empty for a legacy config only after startup; every joined group
     /// is described before its first connection attempt.
@@ -772,14 +797,12 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Whether the snapshot counts as connected.
 ///
-/// A group-less client has no control session by design, so a resolved
-/// control plane is the best available signal. Once any group (configured or
-/// the implicit account group) exists, health follows the control session and
-/// clears when it is lost/reconnecting instead of staying true from startup.
-/// Per-feature gaps are reported separately by [`feature_statuses`].
+/// A config that requires no control session is healthy once its endpoint is
+/// bound; per-feature gaps are reported separately by [`feature_statuses`].
+/// When a control session is required, health follows the aggregate control
+/// session and clears when it is lost/reconnecting.
 pub fn is_healthy(snapshot: &RuntimeSnapshot) -> bool {
-    (snapshot.groups.is_empty() && snapshot.control_plane.node_id.is_some())
-        || snapshot.control.state == ControlState::Registered
+    !snapshot.control_plane_required || snapshot.control.state == ControlState::Registered
 }
 
 /// Exit code for a status document: 0 connected, 78 not reachable.
@@ -839,6 +862,7 @@ fn status_document(
         "schema": STATUS_SCHEMA,
         "version": meta.version,
         "healthy": is_healthy(snapshot),
+        "control_plane_required": snapshot.control_plane_required,
         "state": snapshot.control.state.as_str(),
         "generated_at_ms": meta.generated_at_ms,
         "uptime_ms": meta.uptime_ms,
@@ -1070,8 +1094,9 @@ fn control_summary(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> String {
         .flat_map(|g| g.peers.iter().map(|p| p.node_id.as_str()))
         .collect();
     format!(
-        "control {}   {} groups · {} consumers · {} providers · {} peers",
+        "control {}   control_plane_required={} · {} groups · {} consumers · {} providers · {} peers",
         snapshot.control.state.as_str(),
+        snapshot.control_plane_required,
         snapshot.groups.len(),
         snapshot.consumers.len(),
         providers,
@@ -1880,6 +1905,7 @@ shared_secret = "s"
                 node_id: Some("ab".repeat(32)),
                 ..Default::default()
             },
+            control_plane_required: true,
             ..Default::default()
         };
         fn registered(name: &str, kind: &str) -> GroupStatus {

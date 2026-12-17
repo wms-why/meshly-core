@@ -388,8 +388,8 @@ fn config_invalid(e: &LoadError) -> ExitCode {
 }
 
 /// Map an engine startup failure: invalid config is non-retryable (79),
-/// unreachable control plane is transient (78), anything else is a runtime
-/// failure (1).
+/// unreachable control plane or endpoint bind failure is transient (78),
+/// anything else is a runtime failure (1).
 fn engine_exit_code(e: &anyhow::Error) -> ExitCode {
     if meshly_core_client::is_config_invalid(e) {
         eprintln!("{}: invalid config: {e:#}", command_name());
@@ -398,6 +398,13 @@ fn engine_exit_code(e: &anyhow::Error) -> ExitCode {
         eprintln!("{}: {e:#}", command_name());
         eprintln!(
             "{}: server unreachable (exit {EXIT_NOT_READY}); a supervisor retries",
+            command_name()
+        );
+        ExitCode::from(EXIT_NOT_READY)
+    } else if meshly_core_client::is_startup_not_ready(e) {
+        eprintln!("{}: {e:#}", command_name());
+        eprintln!(
+            "{}: startup not ready (exit {EXIT_NOT_READY}); a supervisor retries",
             command_name()
         );
         ExitCode::from(EXIT_NOT_READY)
@@ -621,6 +628,7 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
         // rather than the vaguer "no status" error.
         if let (Err(status_err), Err(engine_err)) = (&outcome, &stopped) {
             if meshly_core_client::is_server_unreachable(engine_err)
+                || meshly_core_client::is_startup_not_ready(engine_err)
                 || meshly_core_client::is_config_invalid(engine_err)
             {
                 return Ok(engine_exit_code(engine_err));
@@ -877,10 +885,11 @@ async fn collect_snapshot(
     let mut snapshot: Option<RuntimeSnapshot> = None;
     loop {
         let settled = snapshot.as_ref().is_some_and(|s| {
-            matches!(
-                s.control.state,
-                ControlState::Registered | ControlState::Reconnecting
-            )
+            !s.control_plane_required
+                || matches!(
+                    s.control.state,
+                    ControlState::Registered | ControlState::Reconnecting
+                )
         });
         if settled || Instant::now() >= deadline {
             break;
@@ -960,6 +969,7 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode> {
         (Ok(snapshot), _) => snapshot,
         (Err(err), Err(engine_err)) => {
             if meshly_core_client::is_server_unreachable(&engine_err)
+                || meshly_core_client::is_startup_not_ready(&engine_err)
                 || meshly_core_client::is_config_invalid(&engine_err)
             {
                 return Ok(engine_exit_code(&engine_err));

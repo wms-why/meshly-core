@@ -16,11 +16,12 @@ use tokio::sync::mpsc;
 
 use meshly_core_client::{
     AuthCredential, CancellationToken, ClientEvent, ControlState, RuntimeSnapshot,
-    run_with_auth_and_address_lookup,
+    run_with_auth_and_address_lookup, run_with_auth_discovery_options_and_address_lookup,
 };
 use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
 use meshly_core_common::config::{
     AuthMode, ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, GroupsPolicyConfig,
+    ServerTargetConfig,
 };
 use meshly_core_common::group::account_group_scope;
 use meshly_core_common::keyset::KeySet;
@@ -384,4 +385,99 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
         .expect("engine task did not panic")
         .expect("engine returned Ok");
     router.shutdown().await.ok();
+}
+
+/// A group-less client that starts signed out polls the credential file; a
+/// `login` whose control plane is unreachable must not kill the engine. The
+/// account session stays `Reconnecting` with the resolution error, the run
+/// turns `control_plane_required`, and health clears until the server answers.
+#[tokio::test]
+async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let cfg_dir = tempdir().unwrap();
+    let auth_path = cfg_dir.path().join("auth.json");
+    let cfg = ClientConfig {
+        server: Some(ServerTargetConfig {
+            url: Some("http://127.0.0.1:1".into()),
+            ..Default::default()
+        }),
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+            node_id: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+    let discovery = meshly_core_client::discovery::DiscoveryOptions {
+        cache_path: Some(cfg_dir.path().join("server-cache.json")),
+        anchors: Vec::new(),
+    };
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_discovery_options_and_address_lookup(
+        cfg,
+        AuthCredential::File(auth_path.clone()),
+        discovery,
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    let startup = wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
+        snap.groups.is_empty()
+            && !snap.control_plane_required
+            && snap
+                .consumers
+                .get("db")
+                .is_some_and(|c| c.state == meshly_core_client::ConsumerState::Deferred)
+    })
+    .await;
+    assert!(!startup.auth.signed_in);
+    assert!(startup.control_plane.node_id.is_none(), "{startup:?}");
+    assert!(meshly_core_client::status::is_healthy(&startup));
+
+    let token = account_token(&node_id, "alice");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    meshly_core_client::auth::login_with_token(&token, ISSUER, &node_id, &auth_path, now)
+        .expect("write auth.json while the engine is running");
+
+    let snapshot = wait_for_status(
+        &mut rx,
+        "hot-login account session reconnects with a recorded error",
+        |snap| {
+            snap.control_plane_required
+                && snap.groups.get("account").is_some_and(|group| {
+                    group.control.state == ControlState::Reconnecting
+                        && group.control.last_error.is_some()
+                })
+        },
+    )
+    .await;
+    assert!(
+        !meshly_core_client::status::is_healthy(&snapshot),
+        "{snapshot:?}"
+    );
+    assert!(
+        !engine.is_finished(),
+        "the engine must keep running while the control plane is unreachable"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
 }

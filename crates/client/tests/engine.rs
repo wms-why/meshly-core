@@ -14,8 +14,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
-    CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState, RuntimeSnapshot,
-    is_config_invalid, is_server_unreachable, run_with_address_lookup,
+    AuthCredential, CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState,
+    RuntimeSnapshot, is_config_invalid, is_server_unreachable, run_with_address_lookup,
+    run_with_auth_and_address_lookup,
 };
 use meshly_core_common::alpn::{alpn_control, alpn_for_service};
 use meshly_core_common::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, StaticConfig};
@@ -140,6 +141,192 @@ async fn unreachable_control_plane_fails_startup() {
     .await
     .expect("unreachable server fails startup promptly")
     .expect_err("startup must fail when the control plane is unreachable");
+    assert!(is_server_unreachable(&err), "{err:#}");
+}
+
+#[tokio::test]
+async fn direct_consumer_starts_when_the_control_plane_is_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = iroh::SecretKey::generate().public();
+    let cfg = ClientConfig {
+        server_node_id: Some(iroh::SecretKey::generate().public().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "probe".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+            node_id: Some(provider.to_string()),
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("direct config is valid");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(
+        cfg,
+        cancel.clone(),
+        tx,
+        Arc::new(MemoryLookup::new()),
+    ));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap))
+                    if snap
+                        .consumers
+                        .get("probe")
+                        .is_some_and(|c| c.local_addr.is_some()) =>
+                {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before the direct consumer bound"),
+            }
+        }
+    })
+    .await
+    .expect("direct consumer started despite the unreachable control plane");
+    assert!(!snapshot.control_plane_required, "{snapshot:?}");
+    assert!(snapshot.control_plane.node_id.is_none(), "{snapshot:?}");
+    assert!(meshly_core_client::status::is_healthy(&snapshot));
+    assert!(snapshot.groups.is_empty());
+    let consumer = &snapshot.consumers["probe"];
+    assert_ne!(consumer.state, ConsumerState::Deferred);
+    assert!(consumer.local_addr.is_some());
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+}
+
+#[tokio::test]
+async fn group_less_signed_out_config_starts_without_a_reachable_control_plane() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ClientConfig {
+        server_node_id: Some(iroh::SecretKey::generate().public().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "probe".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+            node_id: None,
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("group-less config is valid");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(
+        cfg,
+        cancel.clone(),
+        tx,
+        Arc::new(MemoryLookup::new()),
+    ));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap))
+                    if snap
+                        .consumers
+                        .get("probe")
+                        .is_some_and(|c| c.state == ConsumerState::Deferred) =>
+                {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before reporting deferred consumer"),
+            }
+        }
+    })
+    .await
+    .expect("group-less signed-out engine starts without the control plane");
+    assert!(!snapshot.control_plane_required, "{snapshot:?}");
+    assert!(snapshot.control_plane.node_id.is_none(), "{snapshot:?}");
+    assert!(snapshot.groups.is_empty());
+    assert!(
+        meshly_core_client::status::is_healthy(&snapshot),
+        "{snapshot:?}"
+    );
+    let consumer = &snapshot.consumers["probe"];
+    assert_eq!(consumer.state, ConsumerState::Deferred);
+    assert!(consumer.local_addr.is_none());
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+}
+
+#[tokio::test]
+async fn join_group_still_fails_when_the_control_plane_is_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ClientConfig {
+        server_node_id: Some(iroh::SecretKey::generate().public().to_string()),
+        join: vec![JoinGroupConfig {
+            name: "home".into(),
+            password: "home-password".into(),
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(25),
+        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+    )
+    .await
+    .expect("unreachable server fails startup promptly")
+    .expect_err("a joined config needs a reachable control plane");
+    assert!(is_server_unreachable(&err), "{err:#}");
+}
+
+#[tokio::test]
+async fn signed_in_group_less_client_still_fails_when_the_control_plane_is_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ClientConfig {
+        server_node_id: Some(iroh::SecretKey::generate().public().to_string()),
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(25),
+        run_with_auth_and_address_lookup(
+            cfg,
+            AuthCredential::Bearer("signed-in-token".into()),
+            cancel,
+            tx,
+            Arc::new(MemoryLookup::new()),
+        ),
+    )
+    .await
+    .expect("unreachable server fails startup promptly")
+    .expect_err("a signed-in client needs a reachable control plane");
     assert!(is_server_unreachable(&err), "{err:#}");
 }
 
@@ -312,6 +499,7 @@ async fn missing_static_root_dir_starts_and_is_reported_unavailable() {
     let missing = dir.path().join("missing-root-dir");
     let cfg = ClientConfig {
         server_node_id: Some(server.id().to_string()),
+        group_token: Some("test-group-token".to_string()),
         static_services: vec![StaticConfig {
             name: "files".into(),
             root_dir: missing.clone(),

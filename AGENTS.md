@@ -121,10 +121,11 @@ bind only, exit `0`. A missing config file is written from the shipped
 template and started; an empty template is valid. Control-plane address
 resolution inside the control loop is lazy and retried with backoff; a
 resolution failure is that group's `Reconnecting` + `last_error`, never a
-process exit. Exit codes: `0` started/healthy, `78` only when a control
-session is required and the control plane is unreachable (a pure direct config
-never returns `78` for an unreachable server), `79` invalid config (never
-retried), `64` usage, `1` runtime failure. Feature unavailability is reported
+process exit. Exit codes: `0` started/healthy, `78` transient not-ready when a
+control session is required and the control plane is unreachable, or when the
+endpoint cannot be bound (`StartupNotReady`; a pure direct config never returns
+`78` for an unreachable server), `79` invalid config (never retried), `64`
+usage, `1` runtime failure. Feature unavailability is reported
 in status and never affects the exit code: a group-less provider needs an
 explicit `shared_secret`; without a sign-in it is direct-only, while a
 signed-in group-less client opens the automatic account group

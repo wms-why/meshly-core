@@ -53,6 +53,27 @@ fn fresh_node_id(home: &Path) -> String {
         .to_string()
 }
 
+/// A valid config that requires no control session, pointed at a NodeID
+/// nothing is listening on.
+fn direct_config(home: &Path) -> PathBuf {
+    let config = home.join("direct.toml");
+    let identity = home.join("direct-identity.key");
+    let identity = identity.display().to_string().replace('\\', "\\\\");
+    let body = format!(
+        "server_node_id = \"{}\"\n\n\
+         [common]\n\
+         identity_path = \"{}\"\n\n\
+         [[consume]]\n\
+         name = \"probe\"\n\
+         local_bind = \"127.0.0.1:0\"\n\
+         shared_secret = \"service-secret\"\n",
+        fresh_node_id(home),
+        identity,
+    );
+    std::fs::write(&config, body).expect("write direct.toml");
+    config
+}
+
 /// A valid, filled-in config pointed at a NodeID nothing is listening on.
 fn unreachable_config(home: &Path) -> PathBuf {
     let config = home.join("client.toml");
@@ -106,6 +127,61 @@ fn unreachable_server_exits_78() {
 }
 
 #[test]
+fn status_probe_without_a_control_session_succeeds_against_an_unreachable_server() {
+    let home = temp_home();
+    let config = direct_config(home.path());
+    let out = cli(
+        &[
+            "status",
+            "-c",
+            config.to_str().unwrap(),
+            "--probe",
+            "--json",
+            "--timeout-secs",
+            "2",
+        ],
+        home.path(),
+    );
+
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
+    assert_eq!(doc["source"], "probe", "{doc}");
+    assert_eq!(doc["control_plane_required"], false, "{doc}");
+    assert_eq!(doc["healthy"], true, "{doc}");
+    assert_eq!(doc["state"], "unregistered", "{doc}");
+    assert!(doc["control_plane"]["node_id"].is_null(), "{doc}");
+}
+
+#[test]
+fn run_status_without_a_control_session_starts_against_an_unreachable_server() {
+    let home = temp_home();
+    let config = direct_config(home.path());
+    let out = cli(
+        &[
+            "run",
+            "-c",
+            config.to_str().unwrap(),
+            "--status",
+            "--status-timeout-secs",
+            "2",
+        ],
+        home.path(),
+    );
+
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
+    assert_eq!(doc["control_plane_required"], false, "{doc}");
+    assert_eq!(doc["healthy"], true, "{doc}");
+    assert!(
+        stderr(&out).contains("deprecated"),
+        "the old spelling must say so on stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn state_file_answers_without_a_server() {
     let home = temp_home();
     let config = unreachable_config(home.path());
@@ -128,6 +204,7 @@ fn state_file_answers_without_a_server() {
                 state: ControlState::Registered,
                 ..Default::default()
             },
+            control_plane_required: true,
             ..Default::default()
         },
     };
@@ -146,6 +223,7 @@ fn state_file_answers_without_a_server() {
         serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
     assert_eq!(doc["source"], "state_file", "{doc}");
     assert_eq!(doc["healthy"], true, "{doc}");
+    assert_eq!(doc["control_plane_required"], true, "{doc}");
     assert_eq!(doc["state"], "registered", "{doc}");
     assert_eq!(doc["config_path"], config.display().to_string(), "{doc}");
     assert!(
@@ -344,4 +422,5 @@ shared_secret = "service-secret"
         text.contains("feature consume db  unavailable  not started: no control session"),
         "{text}"
     );
+    assert!(text.contains("control_plane_required=false"), "{text}");
 }

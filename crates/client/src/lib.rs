@@ -381,6 +381,33 @@ pub async fn run_with_auth_and_address_lookup(
     .await
 }
 
+/// Test-only variant of [`run_with_auth_and_address_lookup`] that also pins
+/// the discovery cache file, so a hot-login test can point at an unreachable
+/// discovery URL without touching the platform cache.
+#[doc(hidden)]
+pub async fn run_with_auth_discovery_options_and_address_lookup(
+    config: ClientConfig,
+    auth: crate::auth::AuthCredential,
+    discovery: crate::discovery::DiscoveryOptions,
+    cancel: CancellationToken,
+    events: mpsc::Sender<ClientEvent>,
+    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
+) -> Result<()> {
+    run_inner(
+        config,
+        auth,
+        cancel,
+        events,
+        Some(lookup),
+        None,
+        Some(discovery),
+        None,
+        None,
+        CLIENT_CONFIG_EDIT_TIMEOUT,
+    )
+    .await
+}
+
 /// Test-only variant of [`run_with_config_edit_commands`] with an explicit
 /// auth credential and address lookup (account-session command tests).
 #[doc(hidden)]
@@ -600,6 +627,26 @@ pub struct ServerUnreachable(#[source] anyhow::Error);
 pub fn is_server_unreachable(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<ServerUnreachable>().is_some())
+}
+
+fn startup_not_ready(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(StartupNotReady(err.into()))
+}
+
+/// Marker error for a transient startup failure that is not control-plane
+/// reachability (currently an endpoint bind failure).
+///
+/// The CLI maps this to exit code 78 like [`ServerUnreachable`], without
+/// claiming the control plane was unreachable.
+#[derive(Debug, thiserror::Error)]
+#[error("startup not ready: {0}")]
+pub struct StartupNotReady(#[source] anyhow::Error);
+
+/// Whether `err` (or anything in its context chain) is a transient startup
+/// not-ready failure (for example an endpoint bind failure).
+pub fn is_startup_not_ready(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<StartupNotReady>().is_some())
 }
 
 fn config_invalid(err: impl Into<anyhow::Error>) -> anyhow::Error {
@@ -1258,6 +1305,13 @@ async fn teardown_account_session(
         handle.abort();
     }
     groups.status.remove_group(ACCOUNT_GROUP_NAME).await;
+    if !groups
+        .sessions
+        .iter()
+        .any(|session| matches!(session.kind, SessionKind::Joined | SessionKind::Legacy))
+    {
+        groups.status.set_control_plane_required(false).await;
+    }
     for (name, handle) in account_consumers.drain() {
         handle.abort();
         groups
@@ -1420,41 +1474,74 @@ async fn run_inner(
 
     let target = config.resolved_server_target();
     let refresh_options = discovery_options.clone().unwrap_or_default();
-    // One resolution, at startup: discovery only runs for a target that has a
-    // URL. A self-hosted `[server].node_id` resolves without touching the
-    // network at all (see `crate::discovery`).
-    let control_plane = match &discovery_options {
-        Some(options) => crate::discovery::resolve_with(&target, options).await,
-        None => crate::discovery::resolve(&target).await,
-    }
-    .map_err(|e| server_unreachable(e.context("resolve the control plane")))?;
-    let server_node_id = control_plane.endpoint_id()?;
-    let server_addr = control_plane.endpoint_addr()?;
-    let server_addr_cell =
-        ServerAddrCell::new(target.clone(), discovery_options, Some(server_addr.clone()));
-    info!(
-        mode = control_plane.mode.as_str(),
-        source = control_plane.source.as_str(),
-        trust = control_plane.trust.as_str(),
-        discovery_url = control_plane.url.as_deref().unwrap_or("-"),
-        server = %server_node_id.fmt_short(),
-        dial_hints = server_addr.addrs.len(),
-        "control plane resolved"
+    // One startup predicate decides whether the control plane is touched at
+    // all: a joined/legacy group or a usable login needs a control session;
+    // everything else (pure direct, group-less signed out, deferred consumers)
+    // skips discovery and the probe entirely.
+    let auth_token_at_startup = auth.resolve();
+    let needs_control_session =
+        !config.join.is_empty() || config.group_token.is_some() || auth_token_at_startup.is_some();
+
+    // Resolve only when the config needs a control session. A self-hosted
+    // `[server].node_id` resolves without touching the network at all.
+    let control_plane = if needs_control_session {
+        let resolved = match &discovery_options {
+            Some(options) => crate::discovery::resolve_with(&target, options).await,
+            None => crate::discovery::resolve(&target).await,
+        }
+        .map_err(|e| server_unreachable(e.context("resolve the control plane")))?;
+        Some(resolved)
+    } else {
+        None
+    };
+    let server_node_id = match &control_plane {
+        Some(resolved) => Some(resolved.endpoint_id()?),
+        None => None,
+    };
+    let server_addr = match &control_plane {
+        Some(resolved) => Some(resolved.endpoint_addr()?),
+        None => None,
+    };
+    let server_addr_cell = ServerAddrCell::new(
+        target.clone(),
+        discovery_options.clone(),
+        server_addr.clone(),
     );
+    if let Some(resolved) = &control_plane {
+        info!(
+            mode = resolved.mode.as_str(),
+            source = resolved.source.as_str(),
+            trust = resolved.trust.as_str(),
+            discovery_url = resolved.url.as_deref().unwrap_or("-"),
+            server = %server_node_id.expect("resolved control plane has a node id").fmt_short(),
+            dial_hints = server_addr.as_ref().map(|a| a.addrs.len()).unwrap_or(0),
+            "control plane resolved"
+        );
+    }
 
     let mut groups = init_groups(&config, &auth).await?;
     groups
         .status
-        .set_control_plane(crate::status::ControlPlaneStatus {
-            mode: control_plane.mode.as_str().to_string(),
-            source: control_plane.source.as_str().to_string(),
-            trust: control_plane.trust.as_str().to_string(),
-            url: control_plane.url.clone(),
-            node_id: Some(control_plane.node_id.clone()),
-        })
+        .set_control_plane_required(needs_control_session)
         .await;
+    if let Some(resolved) = &control_plane {
+        groups
+            .status
+            .set_control_plane(crate::status::ControlPlaneStatus {
+                mode: resolved.mode.as_str().to_string(),
+                source: resolved.source.as_str().to_string(),
+                trust: resolved.trust.as_str().to_string(),
+                url: resolved.url.clone(),
+                node_id: Some(resolved.node_id.clone()),
+            })
+            .await;
+    }
 
-    let network_mode = EndpointNetworkMode::for_relay(control_plane.relay_url.as_deref())?;
+    let relay_url = match &control_plane {
+        Some(resolved) => resolved.relay_url.clone(),
+        None => target.relay_url.clone(),
+    };
+    let network_mode = EndpointNetworkMode::for_relay(relay_url.as_deref())?;
     info!(
         isolated_relay = !network_mode.uses_n0_preset(),
         "endpoint discovery mode configured"
@@ -1469,22 +1556,28 @@ async fn run_inner(
     let endpoint = endpoint_builder
         .bind()
         .await
-        .map_err(|e| server_unreachable(anyhow::Error::new(e).context("bind Iroh endpoint")))?;
+        .map_err(|e| startup_not_ready(anyhow::Error::new(e).context("bind Iroh endpoint")))?;
 
-    // The only startup gate: can this host reach its control plane? No group,
-    // login, expose or consume section is consulted here.
-    probe_control_plane(&endpoint, &server_addr)
-        .await
-        .map_err(|e| server_unreachable(e.context("probe the control plane")))?;
+    // The startup gate applies only when a control session is required: can
+    // this host reach its control plane? No group, login, expose or consume
+    // section is consulted here.
+    if let Some(server_addr) = &server_addr {
+        probe_control_plane(&endpoint, server_addr)
+            .await
+            .map_err(|e| server_unreachable(e.context("probe the control plane")))?;
+    }
 
     let Providers {
         router,
         registrations,
-    } = register_providers(&config, &groups, &endpoint, Some(server_node_id)).await?;
+    } = register_providers(&config, &groups, &endpoint, server_node_id).await?;
 
+    let server_display = server_node_id
+        .map(|id| id.fmt_short().to_string())
+        .unwrap_or_else(|| "-".to_string());
     info!(
         node_id = %node_id,
-        server = %server_node_id.fmt_short(),
+        server = %server_display,
         groups = groups
             .sessions
             .iter()
@@ -1536,8 +1629,9 @@ async fn run_inner(
 
     // A startup that fell back to `server-cache.json` (or any long-running
     // URL target) keeps refreshing discovery on the document TTL in the
-    // background instead of pinning the startup snapshot forever.
-    if target.url.is_some() {
+    // background instead of pinning the startup snapshot forever. A config
+    // that requires no control session never resolves discovery.
+    if target.url.is_some() && needs_control_session {
         tasks.spawn(refresh_discovery_loop(
             target.clone(),
             refresh_options,
@@ -1616,6 +1710,7 @@ async fn run_inner(
                             data_key: None,
                             control: control.clone(),
                         });
+                        groups.status.set_control_plane_required(true).await;
                         command_controls.push(control);
                         let mut registrations =
                             provider_registrations(&config, |_: &[String]| {

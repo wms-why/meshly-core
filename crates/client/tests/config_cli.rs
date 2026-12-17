@@ -12,6 +12,7 @@ fn cli(args: &[&str], home: &Path) -> std::process::Output {
         .env("HOME", home)
         // Keep `dirs` predictable on Linux too.
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("MESHLY_AUTH_TOKEN")
         .output()
         .expect("run meshly-core-client")
 }
@@ -48,28 +49,55 @@ fn config_init_writes_the_template_and_never_clobbers() {
 }
 
 #[test]
-fn run_exits_config_not_ready_for_a_missing_config() {
+fn run_starts_for_a_missing_config() {
     let home = std::env::temp_dir().join(format!("meshly-cfg-missing-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
     let missing = home.join("nope.toml");
-    let out = cli(&["run", "-c", missing.to_str().unwrap()], &home);
-    assert_eq!(out.status.code(), Some(78), "{}", stderr(&out));
-    assert!(stderr(&out).contains("exit 78"), "{}", stderr(&out));
+    let out = cli(
+        &[
+            "run",
+            "-c",
+            missing.to_str().unwrap(),
+            "--status",
+            "--status-timeout-secs",
+            "2",
+        ],
+        &home,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON status document");
+    assert_eq!(doc["control_plane_required"], false, "{doc}");
+    assert_eq!(doc["healthy"], true, "{doc}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn run_exits_config_not_ready_for_the_commented_template() {
+fn run_starts_for_the_commented_template() {
     let home = std::env::temp_dir().join(format!("meshly-cfg-template-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&home);
     let path = home.join("client.toml");
     let out = cli(&["config", "init", "--path", path.to_str().unwrap()], &home);
     assert!(out.status.success(), "{}", stderr(&out));
 
-    // The shipped file has nothing enabled, so `run` must wait, not start a
-    // do-nothing client and not report a crash.
-    let out = cli(&["run", "-c", path.to_str().unwrap()], &home);
-    assert_eq!(out.status.code(), Some(78), "{}", stderr(&out));
+    // The shipped file has nothing enabled: no control session is required,
+    // so `run` binds the endpoint and starts instead of waiting on a probe.
+    let out = cli(
+        &[
+            "run",
+            "-c",
+            path.to_str().unwrap(),
+            "--status",
+            "--status-timeout-secs",
+            "2",
+        ],
+        &home,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout is a JSON status document");
+    assert_eq!(doc["control_plane_required"], false, "{doc}");
+    assert_eq!(doc["healthy"], true, "{doc}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -85,7 +113,12 @@ fn config_path_names_every_search_location_when_empty() {
     // Both candidates, in priority order, plus the hint.
     let exe_dir = Path::new(BIN).parent().unwrap().to_path_buf();
     let first = err.find(&exe_dir.join("client.toml").display().to_string());
-    let second = err.find(&Path::new("meshly").join("client.toml").display().to_string());
+    let second = err.find(
+        &Path::new("meshly")
+            .join("client.toml")
+            .display()
+            .to_string(),
+    );
     assert!(first.is_some(), "{err}");
     assert!(second.is_some(), "{err}");
     assert!(first < second, "exe dir must be searched first: {err}");

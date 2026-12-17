@@ -163,16 +163,17 @@ restating it.
 | `2` | an update is available (`--check` / `--check-update`); `status` never returns it |
 | `3` | unreachable: missing socket, connection refused or timed out, non-2xx transport |
 | `64` | usage error (clap), or `status --url` without `--signing-key`/`--server-id`: refused before connecting, because the remote admin binding only accepts signed requests |
-| `78` | transient not-ready (`EXIT_NOT_READY`): the config requires a control session but the client could not reach its control plane (discovery, bind, probe); server config file is missing. A pure direct config never returns `78` because the server is unreachable. Supervisors retry on it |
+| `78` | transient not-ready (`EXIT_NOT_READY`): the config requires a control session but the client could not reach its control plane (discovery or probe), or the client could not bind its endpoint (any config; `StartupNotReady`); server config file is missing. A pure direct config never returns `78` because the server is unreachable. Supervisors retry on it |
 | `79` | invalid config (`EXIT_CONFIG_INVALID`): TOML parse error, unknown field, failed validation, or the template could not be written. Supervisors must not retry |
 
 Per-feature unavailability is reported in the status document (`features`),
 never affects the exit code and never becomes a startup failure. `78` appears
-only when a control session is required and the control plane is unreachable;
-losing every control session on such a config clears `healthy` and returns
-`78` from `status`, while a pure direct config stays `healthy = true` after
-binding its endpoint. `meshly-core-client run` returns `78` only in that
-control-session-required/unreachable case and `79` for an invalid config;
+when a control session is required and the control plane is unreachable, or
+when the endpoint cannot be bound; losing every control session on such a
+config clears `healthy` and returns `78` from `status`, while a pure direct
+config stays `healthy = true` after binding its endpoint. `meshly-core-client
+run` returns `78` in that control-session-required/unreachable case and on a
+bind failure, and `79` for an invalid config;
 `meshly-core-client run --status` and the server's top-level `--status` keep
 working as deprecated aliases of `status --json` and `status --offline`, with
 one line on stderr; both go away at the next minor.
@@ -199,11 +200,13 @@ resolves the control-plane address lazily).
 
 - When a control session is required, the startup gate is discovery resolution
   + endpoint bind + one control-ALPN probe (connect, then close without sending
-  `Hello`: no session, no quota, no audit entry). Failure is
-  `ServerUnreachable` → exit `78`.
+  `Hello`: no session, no quota, no audit entry). Discovery/probe failure is
+  `ServerUnreachable`; endpoint bind failure is `StartupNotReady`; both map to
+  exit `78`.
 - When no control session is required (a pure direct config, or every feature
   deferred with no session to attach to), startup does neither discovery nor
-  the probe: it binds the endpoint and starts normally with exit `0`.
+  the probe: it binds the endpoint and starts normally with exit `0` (an
+  endpoint bind failure is still a transient `StartupNotReady` → `78`).
 - With no config file at all, `run` writes the shipped template and starts with
   it. The template is an empty, valid config.
 - Resolving the control-plane address is lazy and retried with backoff inside
