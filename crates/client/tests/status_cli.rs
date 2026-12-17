@@ -243,3 +243,105 @@ fn json_and_quiet_together_are_a_usage_error() {
         stderr(&out)
     );
 }
+
+#[test]
+fn status_features_report_unavailable_reason_without_failing_health() {
+    use meshly_core_client::status::{ConsumerState, ConsumerStatus, ControlPlaneStatus};
+
+    let home = temp_home();
+    let config = home.path().join("features.toml");
+    let identity = home.path().join("features-identity.key");
+    let identity_toml = identity.display().to_string().replace('\\', "\\\\");
+    let body = format!(
+        r#"
+[common]
+identity_path = "{identity_toml}"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "service-secret"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+shared_secret = "service-secret"
+"#
+    );
+    std::fs::write(&config, body).expect("write feature config");
+
+    let state_path = state_file_path(Some(&identity)).expect("state path");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis() as i64;
+    let state = ClientState {
+        schema: 1,
+        pid: std::process::id(),
+        started_at_ms: now - 2_000,
+        node_id: "ab".repeat(32),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        config_path: Some(config.display().to_string()),
+        generated_at_ms: now,
+        runtime: RuntimeSnapshot {
+            control_plane: ControlPlaneStatus {
+                node_id: Some("cd".repeat(32)),
+                ..Default::default()
+            },
+            consumers: [(
+                "db".to_string(),
+                ConsumerStatus {
+                    state: ConsumerState::Deferred,
+                    kind: Some("tcp".into()),
+                    last_error: Some(
+                        "not started: no control session (add [[join]] or sign in)".into(),
+                    ),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+    };
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec(&state).expect("serialize state"),
+    )
+    .expect("write state file");
+
+    let out = cli(
+        &["status", "-c", config.to_str().unwrap(), "--json"],
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("status --json document");
+    assert_eq!(doc["healthy"], true, "{doc}");
+    let features = doc["features"].as_array().expect("features array");
+    let web = features
+        .iter()
+        .find(|f| f["kind"] == "expose" && f["name"] == "web")
+        .expect("expose feature entry");
+    assert_eq!(web["available"], true, "{web}");
+    assert!(web.get("reason").is_none(), "{web}");
+    let db = features
+        .iter()
+        .find(|f| f["kind"] == "consume" && f["name"] == "db")
+        .expect("consume feature entry");
+    assert_eq!(db["available"], false, "{db}");
+    assert!(
+        db["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no control session"),
+        "{db}"
+    );
+
+    let human = cli(&["status", "-c", config.to_str().unwrap()], home.path());
+    assert_eq!(human.status.code(), Some(0), "stderr: {}", stderr(&human));
+    let text = String::from_utf8(human.stdout).expect("stdout is utf-8");
+    assert!(
+        text.contains("feature consume db  unavailable  not started: no control session"),
+        "{text}"
+    );
+}

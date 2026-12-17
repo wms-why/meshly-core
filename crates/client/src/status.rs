@@ -6,7 +6,7 @@
 //! and `peers` can observe a running client without booting a second endpoint
 //! on the same NodeID.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -527,6 +527,218 @@ pub struct RuntimeSnapshot {
     pub auth: AuthStatus,
 }
 
+/// The optional feature table a [`FeatureStatus`] entry belongs to.
+///
+/// These are the configured features whose activation never decides whether
+/// the engine starts (see the startup contract in `docs/architecture.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureKind {
+    /// A joined group / legacy-token group / automatic account session.
+    Group,
+    /// One `[[expose]]` provider.
+    Expose,
+    /// One `[[static]]` provider.
+    Static,
+    /// One `[[ssh]]` provider.
+    Ssh,
+    /// One `[[consume]]` forwarder.
+    Consume,
+    /// One `[[ssh_forward]]` forwarder.
+    SshForward,
+}
+
+impl FeatureKind {
+    /// Lowercase spelling used by the status document and human output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FeatureKind::Group => "group",
+            FeatureKind::Expose => "expose",
+            FeatureKind::Static => "static",
+            FeatureKind::Ssh => "ssh",
+            FeatureKind::Consume => "consume",
+            FeatureKind::SshForward => "ssh_forward",
+        }
+    }
+}
+
+/// Availability of one configured feature in the running client.
+///
+/// Availability is diagnostic only: it never decides startup success,
+/// `healthy`, or the process exit code. Every configured table entry has one
+/// entry here, so a gap in one feature is visible without turning into a
+/// global failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureStatus {
+    /// Which config table / session kind the entry comes from.
+    pub kind: FeatureKind,
+    /// Local group name or service name (unique per table; service names are
+    /// unique across all provider/consumer tables by validation).
+    pub name: String,
+    /// Whether the feature can operate in this runtime right now.
+    pub available: bool,
+    /// Why it is unavailable. Absent when `available` is true; never contains
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Derive per-feature availability from the runtime snapshot and config.
+///
+/// Provider handlers are mounted unconditionally once the engine starts, so
+/// every configured provider is available (direct dial always works with its
+/// secret; server discovery is an independent group-session concern). Group
+/// features are available only when that group's control session is
+/// registered. Consumer features are available once their local listener is
+/// bound, and unavailable while deferred (no control session) or failed.
+pub fn feature_statuses(cfg: &ClientConfig, snapshot: &RuntimeSnapshot) -> Vec<FeatureStatus> {
+    let mut out = Vec::new();
+
+    // Groups: configured groups first, then any runtime-only account group.
+    let mut seen_groups = BTreeSet::new();
+    let mut group_names: Vec<String> = Vec::new();
+    for cred in cfg.group_credentials() {
+        let name = cred.name().to_string();
+        if seen_groups.insert(name.clone()) {
+            group_names.push(name);
+        }
+    }
+    for name in snapshot.groups.keys() {
+        if seen_groups.insert(name.clone()) {
+            group_names.push(name.clone());
+        }
+    }
+    for name in group_names {
+        let (available, reason) = match snapshot.groups.get(&name) {
+            Some(group) if group.control.state == ControlState::Registered => (true, None),
+            Some(group) => (
+                false,
+                Some(group.control.last_error.clone().unwrap_or_else(
+                    || match group.control.state {
+                        ControlState::Unregistered => {
+                            "not registered with the control plane".to_string()
+                        }
+                        ControlState::Registering => {
+                            "registering with the control plane".to_string()
+                        }
+                        ControlState::Reconnecting => {
+                            "control connection lost; reconnecting".to_string()
+                        }
+                        ControlState::Registered => unreachable!("handled above"),
+                    },
+                )),
+            ),
+            None => (
+                false,
+                Some("not registered with the control plane".to_string()),
+            ),
+        };
+        out.push(FeatureStatus {
+            kind: FeatureKind::Group,
+            name,
+            available,
+            reason,
+        });
+    }
+
+    // Providers: handlers are mounted up front and are not gated on a session.
+    for (kind, names) in [
+        (
+            FeatureKind::Expose,
+            cfg.expose
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            FeatureKind::Static,
+            cfg.static_services
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            FeatureKind::Ssh,
+            cfg.ssh.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+        ),
+    ] {
+        for name in names {
+            out.push(FeatureStatus {
+                kind,
+                name,
+                available: true,
+                reason: None,
+            });
+        }
+    }
+
+    // Consumers: available once the local listener is bound; deferred/failed
+    // entries carry the reason an operator needs to act on.
+    for (kind, names) in [
+        (
+            FeatureKind::Consume,
+            cfg.consume
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            FeatureKind::SshForward,
+            cfg.ssh_forward
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        for name in names {
+            let status = snapshot.consumers.get(&name);
+            let (available, reason) = consumer_availability(status);
+            out.push(FeatureStatus {
+                kind,
+                name,
+                available,
+                reason,
+            });
+        }
+    }
+
+    out
+}
+
+fn consumer_availability(status: Option<&ConsumerStatus>) -> (bool, Option<String>) {
+    let Some(status) = status else {
+        return (false, Some("not started".to_string()));
+    };
+    match status.state {
+        ConsumerState::Deferred => (
+            false,
+            Some(
+                status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "no control session (add [[join]] or sign in)".to_string()),
+            ),
+        ),
+        ConsumerState::Failed => (
+            false,
+            Some(
+                status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "consumer failed".to_string()),
+            ),
+        ),
+        ConsumerState::Live | ConsumerState::Dialing => (true, None),
+        ConsumerState::Idle => {
+            if status.local_addr.is_some() {
+                (true, None)
+            } else {
+                (false, Some("starting local listener".to_string()))
+            }
+        }
+    }
+}
+
 /// Fold per-group states into the embedder-facing aggregate.
 fn aggregate_control(groups: &BTreeMap<String, GroupStatus>) -> ControlStatus {
     if groups.is_empty() {
@@ -588,11 +800,12 @@ pub(crate) fn now_ms() -> i64 {
 
 /// Whether the snapshot counts as connected.
 ///
-/// Startup only requires reaching the control plane, so a group-less client
-/// that connected is healthy even though it holds no group session.
+/// Startup only requires reaching the control plane. A feature being
+/// unavailable (a group session still registering, a consumer deferred, a
+/// failed login) is reported by [`feature_statuses`] and never flips this
+/// top-level health flag or the exit code.
 pub fn is_healthy(snapshot: &RuntimeSnapshot) -> bool {
-    snapshot.control.state == ControlState::Registered
-        || (snapshot.groups.is_empty() && snapshot.control_plane.node_id.is_some())
+    snapshot.control_plane.node_id.is_some() || snapshot.control.state == ControlState::Registered
 }
 
 /// Exit code for a status document: 0 connected, 78 not reachable.
@@ -621,7 +834,7 @@ struct StatusMeta<'a> {
 ///
 /// Existing keys (`node_id`, `server_node_id`, `groups`, `expose`, `static`,
 /// `ssh`, `consume`, `ssh_forward`, `runtime`) keep their shape; the
-/// observability keys are additive. The probe path and the state-file path
+/// observability keys (including `features`) are additive. The probe path and the state-file path
 /// differ only in `version`, `generated_at_ms`, `uptime_ms`, `config_path` and
 /// `source`.
 fn status_document(
@@ -672,6 +885,7 @@ fn status_document(
         // source (live / cached / static) and the trust verdict. Additive; a
         // config that names no server reports the official default.
         "control_plane": snapshot.control_plane,
+        "features": feature_statuses(cfg, snapshot),
         "groups": groups,
         "expose": cfg.expose.iter().map(|e| serde_json::json!({
             "name": e.name,
@@ -817,6 +1031,23 @@ pub fn print_status_human(
             g.control.state.as_str(),
             g.peers.len()
         );
+    }
+    for feature in feature_statuses(cfg, snapshot) {
+        if !feature.available {
+            match &feature.reason {
+                Some(reason) => println!(
+                    "feature {} {}  unavailable  {}",
+                    feature.kind.as_str(),
+                    feature.name,
+                    reason
+                ),
+                None => println!(
+                    "feature {} {}  unavailable",
+                    feature.kind.as_str(),
+                    feature.name
+                ),
+            }
+        }
     }
     let auth = if snapshot.auth.signed_in {
         format!(
@@ -1476,5 +1707,267 @@ mod tests {
         assert_eq!(s.state, ConsumerState::Live);
         assert_eq!(s.forwarded_streams, 3);
         assert!(s.last_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    fn group_less_config() -> (tempfile::TempDir, ClientConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().display().to_string().replace('\\', "\\\\");
+        let body = format!(
+            r#"
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "service-secret"
+
+[[static]]
+name = "files"
+root_dir = "{root}"
+shared_secret = "service-secret"
+
+[[ssh]]
+name = "shell"
+local_addr = "127.0.0.1:22"
+shared_secret = "service-secret"
+
+[[consume]]
+name = "db"
+local_bind = "127.0.0.1:3307"
+shared_secret = "service-secret"
+
+[[ssh_forward]]
+name = "jump"
+local_bind = "127.0.0.1:2222"
+shared_secret = "service-secret"
+"#
+        );
+        let cfg = ClientConfig::load_from_str(&body).expect("group-less feature config");
+        (dir, cfg)
+    }
+
+    #[test]
+    fn provider_features_are_available_while_deferred_consumers_report_the_reason() {
+        let (_dir, cfg) = group_less_config();
+        let snapshot = RuntimeSnapshot {
+            consumers: [
+                (
+                    "db".to_string(),
+                    ConsumerStatus {
+                        state: ConsumerState::Deferred,
+                        kind: Some("tcp".into()),
+                        last_error: Some(
+                            "not started: no control session (add [[join]] or sign in)".into(),
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "jump".to_string(),
+                    ConsumerStatus {
+                        state: ConsumerState::Idle,
+                        kind: Some("ssh".into()),
+                        local_addr: Some("127.0.0.1:40000".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+
+        let features = feature_statuses(&cfg, &snapshot);
+        assert_eq!(
+            features
+                .iter()
+                .map(|f| (f.kind, f.name.as_str(), f.available))
+                .collect::<Vec<_>>(),
+            vec![
+                (FeatureKind::Expose, "web", true),
+                (FeatureKind::Static, "files", true),
+                (FeatureKind::Ssh, "shell", true),
+                (FeatureKind::Consume, "db", false),
+                (FeatureKind::SshForward, "jump", true),
+            ]
+        );
+        let db = features
+            .iter()
+            .find(|f| f.kind == FeatureKind::Consume)
+            .unwrap();
+        assert!(
+            db.reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("no control session"),
+            "{db:?}"
+        );
+        assert!(
+            features
+                .iter()
+                .filter(|f| f.available)
+                .all(|f| f.reason.is_none())
+        );
+
+        // JSON shape: enum kinds are snake_case, reasons are only present on
+        // unavailable entries.
+        let json = serde_json::to_value(&features).expect("serialize features");
+        assert_eq!(json[0]["kind"], "expose");
+        assert_eq!(json[3]["kind"], "consume");
+        assert_eq!(json[3]["available"], false);
+        assert!(json[3].get("reason").is_some());
+        assert!(json[0].get("reason").is_none());
+        assert_eq!(json[4]["kind"], "ssh_forward");
+    }
+
+    #[test]
+    fn consumer_availability_covers_starting_failed_and_live() {
+        assert_eq!(
+            consumer_availability(None),
+            (false, Some("not started".into()))
+        );
+        assert_eq!(
+            consumer_availability(Some(&ConsumerStatus::default())),
+            (false, Some("starting local listener".into()))
+        );
+        assert_eq!(
+            consumer_availability(Some(&ConsumerStatus {
+                state: ConsumerState::Failed,
+                last_error: Some("bind local 127.0.0.1:80: address in use".into()),
+                ..Default::default()
+            })),
+            (
+                false,
+                Some("bind local 127.0.0.1:80: address in use".into())
+            )
+        );
+        assert_eq!(
+            consumer_availability(Some(&ConsumerStatus {
+                state: ConsumerState::Live,
+                ..Default::default()
+            })),
+            (true, None)
+        );
+        assert_eq!(
+            consumer_availability(Some(&ConsumerStatus {
+                state: ConsumerState::Dialing,
+                ..Default::default()
+            })),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn group_features_report_control_state_and_account_group() {
+        let cfg = ClientConfig::load_from_str("group_token = \"legacy-test-token\"\n")
+            .expect("legacy config");
+        let mut snapshot = RuntimeSnapshot {
+            control_plane: ControlPlaneStatus {
+                node_id: Some("ab".repeat(32)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fn registered(name: &str, kind: &str) -> GroupStatus {
+            GroupStatus {
+                name: name.into(),
+                kind: kind.into(),
+                control: ControlStatus {
+                    state: ControlState::Registered,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+        snapshot
+            .groups
+            .insert("default".into(), registered("default", "legacy"));
+        snapshot.groups.insert(
+            "broken".into(),
+            GroupStatus {
+                name: "broken".into(),
+                kind: "derived".into(),
+                control: ControlStatus {
+                    state: ControlState::Reconnecting,
+                    last_error: Some("server rejected group".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        snapshot
+            .groups
+            .insert("account".into(), registered("account", "account"));
+
+        let features = feature_statuses(&cfg, &snapshot);
+        let by_name = |name: &str| {
+            features
+                .iter()
+                .find(|f| f.kind == FeatureKind::Group && f.name == name)
+                .unwrap()
+        };
+        assert!(by_name("default").available);
+        assert!(!by_name("broken").available);
+        assert_eq!(
+            by_name("broken").reason.as_deref(),
+            Some("server rejected group")
+        );
+        assert!(by_name("account").available);
+        assert!(is_healthy(&snapshot), "feature gaps never change healthy");
+    }
+
+    #[test]
+    fn status_document_exposes_features_without_adding_secret_fields() {
+        let (_dir, cfg) = group_less_config();
+        let snapshot = RuntimeSnapshot {
+            control_plane: ControlPlaneStatus {
+                node_id: Some("ab".repeat(32)),
+                ..Default::default()
+            },
+            consumers: [(
+                "db".to_string(),
+                ConsumerStatus {
+                    state: ConsumerState::Deferred,
+                    last_error: Some(
+                        "not started: no control session (add [[join]] or sign in)".into(),
+                    ),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let meta = StatusMeta {
+            config_path: "client.toml",
+            version: "test",
+            generated_at_ms: 0,
+            uptime_ms: 0,
+            source: "probe",
+        };
+        let doc = status_document(&cfg, &"cd".repeat(32), &snapshot, &meta);
+        let features = doc["features"].as_array().expect("features array");
+        assert_eq!(features.len(), 5, "{features:?}");
+        let db = features
+            .iter()
+            .find(|f| f["kind"] == "consume")
+            .expect("consume feature");
+        assert_eq!(db["name"], "db");
+        assert_eq!(db["available"], false);
+        assert!(
+            db["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no control session"),
+            "{db}"
+        );
+        let web = features
+            .iter()
+            .find(|f| f["kind"] == "expose")
+            .expect("expose feature");
+        assert_eq!(web["available"], true);
+        assert!(web.get("reason").is_none());
+        assert!(!doc.to_string().contains("service-secret"));
     }
 }

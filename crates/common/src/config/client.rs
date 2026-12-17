@@ -59,8 +59,9 @@ pub struct ExposeConfig {
     /// expose to every joined group. `"*"` may not be mixed with names.
     ///
     /// A config with no group at all (no `[[join]]`, no `group_token`) is a
-    /// direct-node-to-node provider: `shared_secret` is required and the
-    /// service is dialed by NodeID + service name, never registered.
+    /// direct-node-to-node provider: `shared_secret` is required. Signed out
+    /// it is never registered; signed in to an entitlement token it registers
+    /// in the implicit account group (`account`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
 }
@@ -561,8 +562,8 @@ fn validate_optional_secret(
         )),
         Some(_) => Ok(()),
         None if required => Err(format!(
-            "{table} {name:?}: shared_secret is required when using a legacy group_token \
-             (there is no group data_key to fall back to)"
+            "{table} {name:?}: shared_secret is required when the target group has no \
+             data_key (group-less config or legacy group_token)"
         )),
         None => Ok(()),
     }

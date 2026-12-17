@@ -118,9 +118,12 @@ direct-only, while a signed-in group-less client opens the automatic account
 group (`u1:<sha256(sub)>` on the server, local name `account`) and registers
 there. Consumers without a control session stay `deferred` (no local listener)
 unless they carry a direct `node_id` target; a signed-in account session
-counts as a control session. Tests in
-`crates/client/tests/engine.rs` (`group_less_config_starts_and_defers_consumers`)
-and `crates/client/tests/status_cli.rs` pin this.
+counts as a control session. Status reports every group and configured
+service table entry in a `features` array as `{kind, name, available,
+reason?}`; a feature gap stays on that entry and never affects `healthy` or
+the exit code. Tests in `crates/client/tests/engine.rs`
+(`group_less_config_starts_and_defers_consumers`) and
+`crates/client/tests/status_cli.rs` pin this.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's
