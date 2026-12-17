@@ -167,15 +167,17 @@ using it. `meshly1.` codes from `pair show` still import.
 
 ## SSH forwarding
 
-SSH works out of the box as a plain `[[expose]]` TCP service, but
-`[[ssh]]` / `[[ssh_forward]]` make it a first-class service kind so the
-client and the GUI can label it as SSH and so you can use an ephemeral
-local port. See `examples/client-ssh.toml`.
+SSH works out of the box as a plain `[[provide]]` `kind = "tcp"` service, but
+`kind = "ssh"` makes it a first-class service kind so the client and the GUI
+can label it as SSH and so you can use an ephemeral local port. See
+`examples/client-ssh.toml` (still written with the deprecated legacy aliases,
+which load unchanged).
 
 **Publishing an sshd** (on the host that has the `sshd`):
 
 ```toml
-[[ssh]]
+[[provide]]
+kind = "ssh"
 name = "home"
 local_addr = "127.0.0.1:22"
 shared_secret = "long-random-string"
@@ -186,7 +188,8 @@ user = "ubuntu"          # optional login hint, shown in logs/--status
 **Forwarding a peer's SSH service** (on the host that wants to log in):
 
 ```toml
-[[ssh_forward]]
+[[consume]]
+kind = "ssh"
 name = "office"
 local_bind = "127.0.0.1:0"   # port 0 = let the OS pick a free port
 shared_secret = "long-random-string"
@@ -213,15 +216,18 @@ Add `--json` when a script needs to read the document; the schema only grows.
 
 Notes:
 
-- The two tables are **wire-compatible** with `[[expose]]` /
-  `[[consume]]`: same ALPN (`meshly-core/<name>`), same HMAC handshake,
-  same byte bridge. The kind is advisory metadata for humans and UIs, not
-  a different protocol. A peer can consume your `[[ssh]]` service with
-  a plain `[[consume]]`, and vice versa.
-- All client-side tables share **one** service-name namespace. A name
-  declared in two of them (e.g. an `[[ssh]]` and an `[[expose]]` both
+- The `ssh` kind is **wire-compatible** with `tcp`: same ALPN
+  (`meshly-core/<name>`), same HMAC handshake, same byte bridge. The kind is
+  advisory metadata for humans and UIs, not a different protocol. A peer can
+  consume your `kind = "ssh"` provider with a `kind = "tcp"` consumer, and
+  vice versa.
+- All client-side service entries share **one** service-name namespace. A name
+  declared in two of them (e.g. an `ssh` provider and a `tcp` provider both
   named `home`) is a config error, because both would register the same
   ALPN.
+- Legacy table names (`[[expose]]`, `[[static]]`, `[[ssh]]`, `[[ssh_forward]]`)
+  remain readable as deprecated aliases; writers emit only `[[provide]]` /
+  `[[consume]]`.
 - `keepalive_secs` is optional. Omit it (or set `0`) to keep iroh's
   default, which is already an aggressive 5s. There is deliberately no
   "disable keep-alive" spelling: iroh 1.0 only exposes

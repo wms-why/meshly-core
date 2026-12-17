@@ -135,15 +135,16 @@ when the token carries an `akid` claim the account session derives a
 consumer stays `deferred` with a reason. A login performed while a signed-out
 group-less engine is running is picked up without restart (account session,
 providers and deferred consumers start then). Consumers without a control session stay `deferred` (no local listener)
-unless they carry a direct `node_id` target (`[[consume]]` or
-`[[ssh_forward]]`); a signed-in account session counts as a control session.
+unless they carry a direct `node_id` target (`[[consume]]`); a signed-in
+account session counts as a control session.
 Status reports every group and configured service table entry in a `features`
 array as `{kind, name, available, reason?}`; a feature gap stays on that
 entry. `healthy` is `true` when no control session is required (endpoint
 bound), otherwise it requires the aggregate control session to be `registered`
 once a group session exists; the top-level `control_plane_required` boolean
 tells the two cases apart. A missing or non-directory
-`[[static]].root_dir` is a feature `available: false` + `reason`, not a `79`.
+`[[provide]]` (`kind = "static"`) `root_dir` is a feature `available: false` +
+`reason`, not a `79`.
 Tests in `crates/client/tests/engine.rs`
 (`group_less_config_starts_and_defers_consumers`) and
 `crates/client/tests/status_cli.rs` pin this.
@@ -151,15 +152,15 @@ Tests in `crates/client/tests/engine.rs`
 **Direct pairing is not "no network".** A direct consumer (`node_id`,
 `ServiceInvite.direct`) never registers with the control plane and never falls
 back to relay, but it still needs address discovery (n0 or a configured relay;
-optional `addrs` / `relay_url` dial hints on `[[consume]]` / `[[ssh_forward]]`,
-carriable in a pairing code as `ServiceInvite.addrs` / `ServiceInvite.relay`,
+optional `addrs` / `relay_url` dial hints on `[[consume]]`, carriable in a
+pairing code as `ServiceInvite.addrs` / `ServiceInvite.relay`,
 and only valid with `node_id` / `direct`). It makes one dial attempt per local
 connection — no six-attempt backoff inside the dialer — and is exempt from the
 local-provider name-conflict check; consumers remain unique among themselves.
-Provider tables are unique among themselves and consumer tables among
+Provider entries are unique among themselves and consumer entries among
 themselves. `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
-absent = `tcp`); `meshly import` writes `[[ssh_forward]]` for `ssh` and
-`[[consume]]` otherwise.
+absent = `tcp`); `meshly import` writes `[[consume]] kind = "ssh"` for `ssh` and
+`tcp` otherwise.
 
 **Account group data key comes from the token's `akid` claim.** The implicit
 account group authenticates control-plane registration/subscription and
@@ -173,10 +174,13 @@ engine still starts). Never derive the key from `sub` — knowing `sub` must not
 grant data-plane access. The token issuer (`meshly-web` / server auth) must
 carry `akid` when minting tokens. See `docs/architecture.md`.
 
-**Table convergence is planned, not implemented.** The five service tables
-will converge to `[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]`
-(`kind = tcp|ssh`) with the old names as read-compatibility aliases; removal
-of the old names is deferred to the next major version.
+**Table convergence is implemented.** The five service tables converge to
+`[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]` (`kind = tcp|ssh`).
+The old names (`[[expose]]`, `[[static]]`, `[[ssh]]`, `[[ssh_forward]]`) are
+deprecated read-compatibility aliases that normalize to the same canonical
+entries on load; writers emit only the new tables, and mixing a legacy and a
+new entry for the same name and role is a config error. Removal of the old
+names is deferred to the next major version.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's

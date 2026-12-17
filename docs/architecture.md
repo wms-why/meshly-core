@@ -81,8 +81,8 @@ tables, because `toml` cannot emit a bare key after a table header.
 
 - `meshly-core-server` — control-plane registry + data-plane relay fallback.
 - `meshly-core-client run -c <toml>` — provider and consumer in one process;
-  `[[expose]]` / `[[static]]` / `[[ssh]]` vs `[[consume]]` / `[[ssh_forward]]`
-  may coexist.
+  `[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]`
+  (`kind = tcp|ssh`) may coexist. The legacy table names still load.
 - `meshly-core-client id` — print or generate this host's iroh NodeID.
 - `meshly-core-client pair` — emit a pairing QR for one published service, or
   read one back. A `[[join]]` config emits a `group` + `password` service
@@ -90,10 +90,10 @@ tables, because `toml` cannot emit a bare key after a table header.
   `group_token` config keeps the legacy token + secret shape; a group-less
   provider emits a direct invite (`direct = true`, `srv` is the provider's own
   NodeID, no control plane or group) carrying `--addr` / `--relay-url` dial
-  hints (relay defaults to `[server].relay_url`) that imports as
-  `[[consume]]` / `[[ssh_forward]]` with `node_id`, `addrs` and `relay_url`.
+  hints (relay defaults to `[server].relay_url`) that imports as `[[consume]]`
+  with `kind = "ssh"` or `"tcp"` plus `node_id`, `addrs` and `relay_url`.
   `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`, absent = `tcp`);
-  `import` picks `[[ssh_forward]]` for `ssh` and `[[consume]]` otherwise.
+  `import` writes `[[consume]] kind = "ssh"` for `ssh` and `tcp` otherwise.
 - `meshly-core-client import <code|file|->` — apply an invite code to
   `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
   stdin. One code can carry the control plane, a group and a service, so this
@@ -232,8 +232,8 @@ resolves the control-plane address lazily).
   `shared_secret`. The credential is also polled while a group-less engine
   runs signed out: a later `login` starts the account session, registers
   providers there and binds deferred consumers without a restart.
-- Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session,
-  unless they carry a direct `node_id`. In a group-less signed-out config they
+- Consumers (`[[consume]]`) require a control session, unless they carry a
+  direct `node_id`. In a group-less signed-out config they
   are reported as `deferred` and no local listener is bound (a later login
   starts them); provider handlers are always mounted and dial their local
   backend only after a peer's handshake succeeds.
@@ -246,8 +246,8 @@ resolves the control-plane address lazily).
   `healthy` is `true` once the endpoint is bound and availability is read from
   `features`; `control_plane_required` distinguishes the two cases.
 - Configuration errors (`79`) are field-level: an all-commented config is
-  valid, not "not ready". A missing `[[static]].root_dir` (or one that is not
-  a directory) is **not** a configuration error: the static feature reports
+  valid, not "not ready". A missing `[[provide]]` (`kind = "static"`) `root_dir`
+  (or one that is not a directory) is **not** a configuration error: the static feature reports
   `available: false` with a `reason` in `features`.
 
 ## Library targets and the embedding API
@@ -414,9 +414,9 @@ the provider advertised `"multi-stream"`, dialing fresh otherwise — and hands
 
 ## Dialling: consumer per stream, server per pool
 
-There is **one `Router::accept(meshly-core/<name>, handler)` per `[[expose]]`**
-entry, and the consumer side dials **per forwarded stream**, not per
-`[[consume]]`: every accepted local TCP connection calls
+There is **one `Router::accept(meshly-core/<name>, handler)` per provider entry
+(`[[provide]]`, or legacy `[[expose]]` / `[[static]]` / `[[ssh]]`)**, and the
+consumer side dials **per forwarded stream**, not per consumer entry: every accepted local TCP connection calls
 `client::consume::dial_stream`, which retries with exponential backoff.
 
 - `consume::dial_stream(state)` — the entry point used by the local accept
@@ -498,77 +498,96 @@ lives for the whole response body — not just until `forward()` returns.
 
 ## Service tables and the shared name namespace
 
-Five client-side tables differ only in what they mean to humans and UIs; the
-wire protocol is identical for all of them (ALPN, HMAC handshake, raw byte
-bridge):
+The client config has two canonical service tables:
 
-| Table | Side | Handler / path |
+- `[[provide]]` — providers, `kind = "tcp" | "static" | "ssh"` (default
+  `"tcp"`), replacing; and
+- `[[consume]]` — consumers, `kind = "tcp" | "ssh"` (default `"tcp"`).
+
+The legacy spellings `[[expose]]`, `[[static]]`, `[[ssh]]` and
+`[[ssh_forward]]` remain readable as **deprecated read-compatibility aliases**
+and are normalized to the canonical model on load. Writers (`profile::save`,
+`import`, `server set`) emit only `[[provide]]` / `[[consume]]`; a legacy file
+is migrated when a writer touches it. Mixing a legacy entry and a new
+`[[provide]]` / `[[consume]]` entry for the same name and role is a config
+error. Removal of the old names is deferred to the next major version.
+
+The kinds differ only in what they mean to humans and UIs; the wire protocol is
+identical for all of them (ALPN, HMAC handshake, raw byte bridge):
+
+| Canonical table | Side | Handler / path |
 | --- | --- | --- |
-| `[[expose]]` | provider | `expose::ExposeHandler` |
-| `[[static]]` | provider | `static_http::StaticHandler` (HTTP/1.1) |
-| `[[ssh]]` | provider | `ssh::SshHandler` |
-| `[[consume]]` | consumer | `consume::ConsumeState` (kind `"tcp"`) |
-| `[[ssh_forward]]` | consumer | `consume::ConsumeState` (kind `"ssh"`) |
+| `[[provide]]` kind `tcp` (legacy `[[expose]]`) | provider | `expose::ExposeHandler` |
+| `[[provide]]` kind `static` (legacy `[[static]]`) | provider | `static_http::StaticHandler` (HTTP/1.1) |
+| `[[provide]]` kind `ssh` (legacy `[[ssh]]`) | provider | `ssh::SshHandler` |
+| `[[consume]]` kind `tcp` (old `[[consume]]`) | consumer | `consume::ConsumeState` (kind `"tcp"`) |
+| `[[consume]]` kind `ssh` (legacy `[[ssh_forward]]`) | consumer | `consume::ConsumeState` (kind `"ssh"`) |
 
-- **Name uniqueness.** Provider tables (`[[expose]]` / `[[static]]` / `[[ssh]]`)
-  are unique among themselves; consumer tables (`[[consume]]` /
-  `[[ssh_forward]]`) are unique among themselves. A group consumer naming a
+Kind-specific fields are not silently ignored: `local_addr` / `root_dir` /
+`allow_directory_listing` / `keepalive_secs` / `user` written under a kind
+that does not accept them is a configuration error, as is an unknown `kind`.
+
+- **Name uniqueness.** Provider entries are unique among themselves; consumer
+  entries are unique among themselves. A group consumer naming a
   service this client publishes is still rejected as ambiguous, but a direct
   consumer carrying `node_id` does **not** participate in that local-provider
   name check (consumers remain unique among themselves). `validate_client`
-  enforces this in one pass.
+  enforces this in one pass for both spellings.
 - **`kind` is advisory wire metadata.** `Register` carries
   `kind: Option<"tcp"|"static"|"ssh">` and `requires_service_secret`, which the
   server only echoes back in `Discover` results so a UI can render the service
   type. Routing never depends on it; an old client that omits both decodes as
   `kind = None` (reported as `"tcp"`). The consumer side is surfaced in
   `--status` under `runtime.consumers.<name>.kind`.
-- The consumer side is deliberately kind-agnostic: `[[ssh_forward]]` and
-  `[[consume]]` build the *same* `ConsumeState`. Don't fork the dial/bridge
-  path for SSH — that duplicates the relay fallback and the provider-cache
-  invalidation.
-- `[[ssh_forward]].local_bind` may use port `0` (ephemeral); the resolved
-  address is written to `runtime.consumers.<name>.local_addr`.
+- The consumer side is deliberately kind-agnostic: `[[consume]]` kind `"ssh"`
+  (legacy `[[ssh_forward]]`) and kind `"tcp"` build the *same* `ConsumeState`.
+  Don't fork the dial/bridge path for SSH — that duplicates the relay fallback
+  and the provider-cache invalidation.
+- `[[consume]]` kind `"ssh"` `local_bind` may use port `0` (ephemeral); the
+  resolved address is written to `runtime.consumers.<name>.local_addr`.
 - The provider handshake lives in `common::handshake::server_handshake`, and
   all three handlers (`expose`, `static_http`, `ssh`) use it. Don't inline
   another copy: the frame order is shared with the consumer half
   (`client_hmac_handshake`) and the server's relay leg
   (`relay_open_handshake`).
-- `[[expose]]` / `[[static]]` have no `uuid` field: public HTTP publishing is
+- Provider entries (`[[provide]]` kind `tcp` / `static`, legacy `[[expose]]` /
+  `[[static]]`) have no `uuid` field: public HTTP publishing is
   disabled until the public identity is designed per service (see
   [`public-http.md`](public-http.md), "Open issue"). A provider service with no
   joined group may omit `shared_secret`; signed out it is direct-only (and
   unavailable unless it has an explicit secret), signed in it registers in the
   implicit account group and uses the token-derived `akid` data key when
   present (see "Account group data-plane key").
-- A `[[static]].root_dir` that is missing or is not a directory is **not** a
-  configuration error (`79`): it degrades that feature to `available: false`
-  with a `reason` in the status `features` array.
+- A `[[provide]]` (`kind = "static"`) `root_dir` that is missing or is not a
+  directory is **not** a configuration error (`79`): it degrades that feature
+  to `available: false` with a `reason` in the status `features` array.
 - No group is not the legacy group: `join_names()` is empty for a group-less
   config and `"default"` only for a legacy `group_token`. Never collapse the
   two.
-- A direct pairing (`[[consume]].node_id` / `[[ssh_forward]].node_id`,
-  `ServiceInvite.direct`) does not use the control plane: it does not register,
+- A direct pairing (`[[consume]].node_id`, `ServiceInvite.direct`) does not
+  use the control plane: it does not register,
   has no group session and never falls back to relay. It **still needs address
-  discovery**, defaulting to n0 or a configured relay; `[[consume]]` /
-  `[[ssh_forward]]` accept optional `addrs` / `relay_url` dial hints (only
-  valid together with `node_id`), which a pairing code (`ServiceInvite`) may
-  carry as `ServiceInvite.addrs` / `ServiceInvite.relay` (only when
-  `direct = true`). `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`,
-  absent = `tcp`); `import` picks `[[ssh_forward]]` for `ssh` and `[[consume]]`
-  otherwise. A direct consumer makes a single dial attempt and returns its
+  discovery**, defaulting to n0 or a configured relay; `[[consume]]` accepts
+  optional `addrs` / `relay_url` dial hints (only valid together with
+  `node_id`), which a pairing code (`ServiceInvite`) may carry as
+  `ServiceInvite.addrs` / `ServiceInvite.relay` (only when `direct = true`).
+  `ServiceInvite.kind` is advisory (`tcp` / `ssh` / `static`, absent = `tcp`);
+  `import` writes `[[consume]] kind = "ssh"` for `ssh` and `tcp` otherwise. A
+  direct consumer makes a single dial attempt and returns its
   error (no six-attempt backoff retry); retries are left to the next local
   connection. `group` and `node_id` are mutually exclusive and a direct
   consumer requires an explicit `shared_secret`. Direct entries bypass group
   resolution even in multi-group configs.
 
-### Planned config table convergence
+### Config table convergence
 
-Not implemented yet: the plan is to converge the five tables into `[[provide]]`
+**Implemented.** The five old tables converge to `[[provide]]`
 (`kind = "tcp" | "static" | "ssh"`) and `[[consume]]` (`kind = "tcp" |
-"ssh"`), keeping the old table names as read-compatibility aliases. Whether the
-old names are removed is deferred to the next major version. Until then the
-five tables above remain the schema.
+"ssh"`). The old table names (`[[expose]]`, `[[static]]`, `[[ssh]]`,
+`[[ssh_forward]]`) remain readable as deprecated aliases and normalize to the
+same canonical entries on load; writers emit only the new tables. Mixing a
+legacy entry and a new entry for the same name and role is rejected. Removal
+of the old names is deferred to the next major version.
 
 ## Groups
 
@@ -598,12 +617,13 @@ A **node group** is defined by `name` + `password`. From that pair the
   mutually exclusive with `[[join]]`. Joining `N` groups starts `N` control
   loops on **one** iroh `Endpoint` (one NodeID), so a failure in one group never
   touches another.
-- Provider tables (`[[expose]]`, `[[static]]`, `[[ssh]]`) take
-  `groups: Vec<String>`; consumer tables (`[[consume]]`, `[[ssh_forward]]`) take
-  `group: Option<String>`. Single-group configs may omit both. Multi-group
+- Provider entries (`[[provide]]` / legacy `[[expose]]`, `[[static]]`,
+  `[[ssh]]`) take `groups: Vec<String>`; consumer entries (`[[consume]]` /
+  legacy `[[ssh_forward]]`) take `group: Option<String>`. Single-group configs may omit both. Multi-group
   configs must specify them: `groups = ["*"]` is "every joined group" and may
   not be mixed with concrete names.
-- `shared_secret` is `Option<String>` on all five tables. Absent means "use the
+- `shared_secret` is `Option<String>` on both canonical tables (and their
+  legacy aliases). Absent means "use the
   group `data_key`" — **except** with a legacy `group_token`, where it stays
   required (there is no `data_key`; this is the only config that still fails
   validation for a missing secret). In the implicit account group it uses the

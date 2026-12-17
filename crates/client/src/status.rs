@@ -2200,4 +2200,93 @@ shared_secret = "service-secret"
         assert!(ssh["node_id"].is_null(), "{ssh}");
         assert_eq!(ssh["group"], "account");
     }
+
+    #[test]
+    fn legacy_and_canonical_tables_produce_the_same_status_features() {
+        let here = std::env::current_dir().unwrap();
+        let dir = here.display().to_string().replace('\\', "\\\\");
+        let legacy = format!(
+            r#"
+group_token = "tok"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[static]]
+name = "files"
+root_dir = "{dir}"
+shared_secret = "s"
+
+[[ssh]]
+name = "shell"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[consume]]
+name = "remote-web"
+local_bind = "127.0.0.1:18080"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+"#
+        );
+        let canonical = format!(
+            r#"
+group_token = "tok"
+
+[[provide]]
+kind = "tcp"
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[provide]]
+kind = "static"
+name = "files"
+root_dir = "{dir}"
+shared_secret = "s"
+
+[[provide]]
+kind = "ssh"
+name = "shell"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+
+[[consume]]
+kind = "tcp"
+name = "remote-web"
+local_bind = "127.0.0.1:18080"
+shared_secret = "s"
+
+[[consume]]
+kind = "ssh"
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+"#
+        );
+        let legacy = ClientConfig::load_from_str(&legacy).expect("legacy config");
+        let canonical = ClientConfig::load_from_str(&canonical).expect("canonical config");
+        let meta = StatusMeta {
+            config_path: "client.toml",
+            version: "test",
+            generated_at_ms: 0,
+            uptime_ms: 0,
+            source: "probe",
+        };
+        let snapshot = RuntimeSnapshot::default();
+        let legacy_doc = status_document(&legacy, &"cd".repeat(32), &snapshot, &meta);
+        let canonical_doc = status_document(&canonical, &"cd".repeat(32), &snapshot, &meta);
+        assert_eq!(legacy_doc["features"], canonical_doc["features"]);
+        assert_eq!(legacy_doc["expose"], canonical_doc["expose"]);
+        assert_eq!(legacy_doc["static"], canonical_doc["static"]);
+        assert_eq!(legacy_doc["ssh"], canonical_doc["ssh"]);
+        assert_eq!(legacy_doc["consume"], canonical_doc["consume"]);
+        assert_eq!(legacy_doc["ssh_forward"], canonical_doc["ssh_forward"]);
+    }
 }

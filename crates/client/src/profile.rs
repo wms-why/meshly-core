@@ -18,10 +18,9 @@
 //!
 //! Rewriting the file means serialising a [`ClientConfig`], and TOML cannot
 //! express a bare key *after* a table: `[common]` would swallow anything that
-//! followed it. `ClientConfig`'s own field order puts `server_node_id` after
-//! `common`, so a naive `toml::to_string(config)` is invalid. [`to_toml`]
-//! writes an explicit mirror with scalars first, then tables, then arrays of
-//! tables — which is valid for every shape the schema allows.
+//! followed it. `ClientConfig`'s own `Serialize` writes scalars first, then
+//! tables, then arrays of tables — and only the canonical `[[provide]]` /
+//! `[[consume]]` spellings — which is valid for every shape the schema allows.
 //!
 //! Comments are not preserved: once an import has touched the file, it belongs
 //! to the tooling. That is why `config init` and `import` are separate: the
@@ -30,12 +29,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
 
-use meshly_core_common::config::{
-    ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, JoinGroupConfig, ReconnectConfig,
-    ServerTargetConfig, SshExposeConfig, SshForwardConfig, StaticConfig,
-};
+use meshly_core_common::config::ClientConfig;
 
 /// A `client.toml` under edit: where it is, what it holds, and whether it
 /// existed before.
@@ -214,58 +209,18 @@ pub fn validate_for_write(config: &ClientConfig) -> Result<()> {
 
 /// Serialise a config as TOML, in an order TOML accepts.
 ///
-/// See the module docs for why this is a mirror rather than
-/// `toml::to_string(config)`.
+/// [`ClientConfig::serialize`] owns the ordering and canonical table names
+/// (`[[provide]]` / `[[consume]]`); see the module docs.
 pub fn to_toml(config: &ClientConfig) -> Result<String> {
-    // Scalars first.
-    let disk = OnDisk {
-        server_node_id: config.server_node_id.as_deref(),
-        group_token: config.group_token.as_deref(),
-        // Then tables.
-        common: &config.common,
-        server: config.server.as_ref(),
-        reconnect: &config.reconnect,
-        // Then arrays of tables.
-        join: &config.join,
-        expose: &config.expose,
-        static_services: &config.static_services,
-        ssh: &config.ssh,
-        consume: &config.consume,
-        ssh_forward: &config.ssh_forward,
-    };
-    toml::to_string_pretty(&disk).context("serialize client.toml")
-}
-
-/// The on-disk ordering of [`ClientConfig`]. Field order *is* the TOML order;
-/// see [`to_toml`].
-#[derive(Serialize)]
-struct OnDisk<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    server_node_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_token: Option<&'a str>,
-    common: &'a CommonConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    server: Option<&'a ServerTargetConfig>,
-    reconnect: &'a ReconnectConfig,
-    #[serde(rename = "join", skip_serializing_if = "Vec::is_empty")]
-    join: &'a Vec<JoinGroupConfig>,
-    #[serde(rename = "expose", skip_serializing_if = "Vec::is_empty")]
-    expose: &'a Vec<ExposeConfig>,
-    #[serde(rename = "static", skip_serializing_if = "Vec::is_empty")]
-    static_services: &'a Vec<StaticConfig>,
-    #[serde(rename = "ssh", skip_serializing_if = "Vec::is_empty")]
-    ssh: &'a Vec<SshExposeConfig>,
-    #[serde(rename = "consume", skip_serializing_if = "Vec::is_empty")]
-    consume: &'a Vec<ConsumeConfig>,
-    #[serde(rename = "ssh_forward", skip_serializing_if = "Vec::is_empty")]
-    ssh_forward: &'a Vec<SshForwardConfig>,
+    toml::to_string_pretty(config).context("serialize client.toml")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::{ServerTargetConfig as Target, ServerTargetMode};
+    use meshly_core_common::config::{
+        ConsumeConfig, JoinGroupConfig, ServerTargetConfig as Target, ServerTargetMode,
+    };
 
     fn sample() -> ClientConfig {
         ClientConfig {
@@ -447,5 +402,52 @@ mod tests {
         let err = profile.save().expect_err("must refuse");
         assert!(format!("{err:#}").contains("would not load"), "{err:#}");
         assert!(!path.exists(), "nothing is written on a validation failure");
+    }
+
+    #[test]
+    fn saving_migrates_legacy_tables_to_the_canonical_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        let here = std::env::current_dir().unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+"#,
+                here.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let profile = Profile::load_or_default(&path).unwrap();
+        profile.save().expect("save");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[[provide]]"), "{text}");
+        assert!(text.contains("[[consume]]"), "{text}");
+        for legacy in ["[[expose]]", "[[static]]", "[[ssh_forward]]"] {
+            assert!(!text.contains(legacy), "{legacy} leaked:\n{text}");
+        }
+        let reloaded = ClientConfig::load_from_str(&text).expect("reloads");
+        assert_eq!(reloaded.expose.len(), 1);
+        assert_eq!(reloaded.expose[0].name, "web");
+        assert_eq!(reloaded.static_services.len(), 1);
+        assert_eq!(reloaded.static_services[0].name, "files");
+        assert_eq!(reloaded.ssh_forward.len(), 1);
+        assert_eq!(reloaded.ssh_forward[0].name, "office");
     }
 }

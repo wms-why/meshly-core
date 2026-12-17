@@ -455,11 +455,9 @@ impl ResolvedServerTarget {
 /// copy-pasted `server.toml` into a parse error instead of silently ignored
 /// keys. A caller that already holds a `ClientConfig` never has to ask whether
 /// it is really the client half of the pair.
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default)]
 pub struct ClientConfig {
     /// Common fields shared by both server and client (logging, identity path).
-    #[serde(default)]
     pub common: CommonConfig,
     /// The server's Iroh NodeID (hex): the control plane this client dials.
     ///
@@ -467,39 +465,33 @@ pub struct ClientConfig {
     /// before the connection rework keep loading. Setting it together with
     /// `[server].node_id` is a validation error, because two identities in one
     /// file is exactly the ambiguity the `[server]` table removes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_node_id: Option<String>,
     /// Which control plane to use; absent means the official default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerTargetConfig>,
     /// Legacy shared group token.
     ///
     /// Mutually exclusive with `[[join]]`. Kept for configs written before
     /// groups existed; a legacy token must not start with `g1:` so it can
     /// never be confused with a derived `scope_key`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_token: Option<String>,
     /// The node groups this client joins.
-    #[serde(default, rename = "join", skip_serializing_if = "Vec::is_empty")]
     pub join: Vec<JoinGroupConfig>,
 
-    /// TCP services to publish to the group.
-    #[serde(default, rename = "expose", skip_serializing_if = "Vec::is_empty")]
+    /// TCP services to publish to the group (legacy spelling of `[[provide]]
+    /// kind = "tcp"`).
     pub expose: Vec<ExposeConfig>,
-    /// HTTP static file services to publish.
-    #[serde(default, rename = "static", skip_serializing_if = "Vec::is_empty")]
+    /// HTTP static file services to publish (legacy spelling of `[[provide]]`
+    /// kind = "static"`).
     pub static_services: Vec<StaticConfig>,
-    /// SSH services to publish.
-    #[serde(default, rename = "ssh", skip_serializing_if = "Vec::is_empty")]
+    /// SSH services to publish (legacy spelling of `[[provide]]` kind = "ssh"`).
     pub ssh: Vec<SshExposeConfig>,
-    /// Services to consume from peers in the group.
-    #[serde(default, rename = "consume", skip_serializing_if = "Vec::is_empty")]
+    /// Services to consume from peers in the group (canonical `[[consume]]`,
+    /// kind = "tcp").
     pub consume: Vec<ConsumeConfig>,
-    /// SSH services to consume from peers in the group.
-    #[serde(default, rename = "ssh_forward", skip_serializing_if = "Vec::is_empty")]
+    /// SSH services to consume from peers in the group (legacy spelling of
+    /// `[[consume]]` kind = "ssh"`).
     pub ssh_forward: Vec<SshForwardConfig>,
     /// Reconnect tuning.
-    #[serde(default)]
     pub reconnect: ReconnectConfig,
 }
 
@@ -523,6 +515,463 @@ impl std::fmt::Debug for ClientConfig {
             .field("ssh_forward", &self.ssh_forward)
             .field("reconnect", &self.reconnect)
             .finish()
+    }
+}
+
+/// Raw on-disk shape accepted by serde: legacy tables plus the new
+/// `[[provide]]` / `[[consume]]` tables, normalized into one canonical config
+/// by [`RawClientConfig::into_config`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClientConfig {
+    #[serde(default)]
+    common: CommonConfig,
+    #[serde(default)]
+    server_node_id: Option<String>,
+    #[serde(default)]
+    server: Option<ServerTargetConfig>,
+    #[serde(default)]
+    group_token: Option<String>,
+    #[serde(default, rename = "join")]
+    join: Vec<JoinGroupConfig>,
+    #[serde(default, rename = "expose")]
+    expose: Vec<ExposeConfig>,
+    #[serde(default, rename = "static")]
+    static_services: Vec<StaticConfig>,
+    #[serde(default, rename = "ssh")]
+    ssh: Vec<SshExposeConfig>,
+    #[serde(default, rename = "provide")]
+    provide: Vec<RawProvideConfig>,
+    #[serde(default, rename = "consume")]
+    consume: Vec<RawConsumeConfig>,
+    #[serde(default, rename = "ssh_forward")]
+    ssh_forward: Vec<SshForwardConfig>,
+    #[serde(default)]
+    reconnect: ReconnectConfig,
+}
+
+/// One `[[provide]]` entry before its `kind` routes it into the canonical
+/// provider table. Every kind-specific field is optional here so a mismatch
+/// (e.g. `kind = "tcp"` with `root_dir`) is reported instead of silently
+/// dropped.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProvideConfig {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    local_addr: Option<SocketAddr>,
+    #[serde(default)]
+    root_dir: Option<PathBuf>,
+    #[serde(default)]
+    allow_directory_listing: Option<bool>,
+    #[serde(default)]
+    shared_secret: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    keepalive_secs: Option<u64>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+/// One `[[consume]]` entry (old spelling without `kind` is `kind = "tcp"`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsumeConfig {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    local_bind: SocketAddr,
+    #[serde(default)]
+    shared_secret: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    addrs: Vec<SocketAddr>,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    keepalive_secs: Option<u64>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+fn reject_kind_fields(entry: &str, kind: &str, fields: &[(&str, bool)]) -> Result<(), String> {
+    let present: Vec<&str> = fields
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| *name)
+        .collect();
+    if !present.is_empty() {
+        return Err(format!(
+            "{entry}: kind = {kind:?} does not accept {}",
+            present.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+impl RawClientConfig {
+    fn into_config(self) -> Result<ClientConfig, String> {
+        let RawClientConfig {
+            common,
+            server_node_id,
+            server,
+            group_token,
+            join,
+            expose,
+            static_services,
+            ssh,
+            provide,
+            consume,
+            ssh_forward,
+            reconnect,
+        } = self;
+
+        let legacy_providers: std::collections::HashMap<String, &'static str> = expose
+            .iter()
+            .map(|e| (e.name.clone(), "expose"))
+            .chain(static_services.iter().map(|s| (s.name.clone(), "static")))
+            .chain(ssh.iter().map(|s| (s.name.clone(), "ssh")))
+            .collect();
+        let legacy_ssh_forward_names: std::collections::HashSet<String> =
+            ssh_forward.iter().map(|s| s.name.clone()).collect();
+
+        let mut out_expose = expose;
+        let mut out_static = static_services;
+        let mut out_ssh = ssh;
+        for p in provide {
+            let entry = format!("provide {:?}", p.name);
+            if let Some(legacy_table) = legacy_providers.get(&p.name) {
+                return Err(format!(
+                    "service {:?} is declared in both legacy [[{legacy_table}]] and new \
+                     [[provide]]; keep only one entry",
+                    p.name
+                ));
+            }
+            let kind = match p.kind.as_deref() {
+                None | Some("tcp") => "tcp",
+                Some("static") => "static",
+                Some("ssh") => "ssh",
+                Some(other) => {
+                    return Err(format!(
+                        "{entry}: unknown kind {other:?} (expected \"tcp\", \"static\" or \"ssh\")"
+                    ));
+                }
+            };
+            match kind {
+                "tcp" => {
+                    reject_kind_fields(
+                        &entry,
+                        kind,
+                        &[
+                            ("root_dir", p.root_dir.is_some()),
+                            (
+                                "allow_directory_listing",
+                                p.allow_directory_listing.is_some(),
+                            ),
+                            ("keepalive_secs", p.keepalive_secs.is_some()),
+                            ("user", p.user.is_some()),
+                        ],
+                    )?;
+                    let local_addr = p
+                        .local_addr
+                        .ok_or_else(|| format!("{entry}: kind = \"tcp\" requires `local_addr`"))?;
+                    out_expose.push(ExposeConfig {
+                        name: p.name,
+                        local_addr,
+                        shared_secret: p.shared_secret,
+                        groups: p.groups,
+                    });
+                }
+                "static" => {
+                    reject_kind_fields(
+                        &entry,
+                        kind,
+                        &[
+                            ("local_addr", p.local_addr.is_some()),
+                            ("keepalive_secs", p.keepalive_secs.is_some()),
+                            ("user", p.user.is_some()),
+                        ],
+                    )?;
+                    let root_dir = p
+                        .root_dir
+                        .ok_or_else(|| format!("{entry}: kind = \"static\" requires `root_dir`"))?;
+                    out_static.push(StaticConfig {
+                        name: p.name,
+                        root_dir,
+                        allow_directory_listing: p.allow_directory_listing.unwrap_or(false),
+                        shared_secret: p.shared_secret,
+                        groups: p.groups,
+                    });
+                }
+                "ssh" => {
+                    reject_kind_fields(
+                        &entry,
+                        kind,
+                        &[
+                            ("root_dir", p.root_dir.is_some()),
+                            (
+                                "allow_directory_listing",
+                                p.allow_directory_listing.is_some(),
+                            ),
+                        ],
+                    )?;
+                    let local_addr = p
+                        .local_addr
+                        .ok_or_else(|| format!("{entry}: kind = \"ssh\" requires `local_addr`"))?;
+                    out_ssh.push(SshExposeConfig {
+                        name: p.name,
+                        local_addr,
+                        shared_secret: p.shared_secret,
+                        groups: p.groups,
+                        keepalive_secs: p.keepalive_secs,
+                        user: p.user,
+                    });
+                }
+                _ => unreachable!("kind checked above"),
+            }
+        }
+
+        let mut out_consume = Vec::new();
+        let mut out_ssh_forward = ssh_forward;
+        for c in consume {
+            let entry = format!("consume {:?}", c.name);
+            let kind = match c.kind.as_deref() {
+                None | Some("tcp") => "tcp",
+                Some("ssh") => "ssh",
+                Some(other) => {
+                    return Err(format!(
+                        "{entry}: unknown kind {other:?} (expected \"tcp\" or \"ssh\")"
+                    ));
+                }
+            };
+            match kind {
+                "tcp" => {
+                    reject_kind_fields(
+                        &entry,
+                        kind,
+                        &[
+                            ("keepalive_secs", c.keepalive_secs.is_some()),
+                            ("user", c.user.is_some()),
+                        ],
+                    )?;
+                    out_consume.push(ConsumeConfig {
+                        name: c.name,
+                        local_bind: c.local_bind,
+                        shared_secret: c.shared_secret,
+                        group: c.group,
+                        node_id: c.node_id,
+                        addrs: c.addrs,
+                        relay_url: c.relay_url,
+                    });
+                }
+                "ssh" => {
+                    if legacy_ssh_forward_names.contains(&c.name) {
+                        return Err(format!(
+                            "service {:?} is declared in both legacy [[ssh_forward]] and new \
+                             [[consume]] (kind = \"ssh\"); keep only one entry",
+                            c.name
+                        ));
+                    }
+                    out_ssh_forward.push(SshForwardConfig {
+                        name: c.name,
+                        local_bind: c.local_bind,
+                        shared_secret: c.shared_secret,
+                        group: c.group,
+                        node_id: c.node_id,
+                        addrs: c.addrs,
+                        relay_url: c.relay_url,
+                        keepalive_secs: c.keepalive_secs,
+                        user: c.user,
+                    });
+                }
+                _ => unreachable!("kind checked above"),
+            }
+        }
+
+        Ok(ClientConfig {
+            common,
+            server_node_id,
+            server,
+            group_token,
+            join,
+            expose: out_expose,
+            static_services: out_static,
+            ssh: out_ssh,
+            consume: out_consume,
+            ssh_forward: out_ssh_forward,
+            reconnect,
+        })
+    }
+}
+
+/// Serialisation writes only the canonical `[[provide]]` / `[[consume]]`
+/// tables; legacy entries are mapped onto them with their `kind`.
+impl Serialize for ClientConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct ProvideOnDisk<'a> {
+            name: &'a str,
+            kind: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_addr: Option<SocketAddr>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            root_dir: Option<&'a Path>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            allow_directory_listing: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            shared_secret: Option<&'a str>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            groups: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            keepalive_secs: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            user: Option<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        struct ConsumeOnDisk<'a> {
+            name: &'a str,
+            kind: &'static str,
+            local_bind: SocketAddr,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            shared_secret: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            group: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            node_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            addrs: &'a [SocketAddr],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            relay_url: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            keepalive_secs: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            user: Option<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        struct ClientConfigOnDisk<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server_node_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            group_token: Option<&'a str>,
+            common: &'a CommonConfig,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            server: Option<&'a ServerTargetConfig>,
+            reconnect: &'a ReconnectConfig,
+            #[serde(rename = "join", skip_serializing_if = "slice_is_empty")]
+            join: &'a [JoinGroupConfig],
+            #[serde(rename = "provide", skip_serializing_if = "Vec::is_empty")]
+            provide: Vec<ProvideOnDisk<'a>>,
+            #[serde(rename = "consume", skip_serializing_if = "Vec::is_empty")]
+            consume: Vec<ConsumeOnDisk<'a>>,
+        }
+
+        fn slice_is_empty<T>(slice: &[T]) -> bool {
+            slice.is_empty()
+        }
+
+        let mut provide = Vec::new();
+        for e in &self.expose {
+            provide.push(ProvideOnDisk {
+                name: &e.name,
+                kind: "tcp",
+                local_addr: Some(e.local_addr),
+                root_dir: None,
+                allow_directory_listing: None,
+                shared_secret: e.shared_secret.as_deref(),
+                groups: &e.groups,
+                keepalive_secs: None,
+                user: None,
+            });
+        }
+        for s in &self.static_services {
+            provide.push(ProvideOnDisk {
+                name: &s.name,
+                kind: "static",
+                local_addr: None,
+                root_dir: Some(&s.root_dir),
+                allow_directory_listing: Some(s.allow_directory_listing),
+                shared_secret: s.shared_secret.as_deref(),
+                groups: &s.groups,
+                keepalive_secs: None,
+                user: None,
+            });
+        }
+        for s in &self.ssh {
+            provide.push(ProvideOnDisk {
+                name: &s.name,
+                kind: "ssh",
+                local_addr: Some(s.local_addr),
+                root_dir: None,
+                allow_directory_listing: None,
+                shared_secret: s.shared_secret.as_deref(),
+                groups: &s.groups,
+                keepalive_secs: s.keepalive_secs,
+                user: s.user.as_deref(),
+            });
+        }
+
+        let mut consume = Vec::new();
+        for c in &self.consume {
+            consume.push(ConsumeOnDisk {
+                name: &c.name,
+                kind: "tcp",
+                local_bind: c.local_bind,
+                shared_secret: c.shared_secret.as_deref(),
+                group: c.group.as_deref(),
+                node_id: c.node_id.as_deref(),
+                addrs: &c.addrs,
+                relay_url: c.relay_url.as_deref(),
+                keepalive_secs: None,
+                user: None,
+            });
+        }
+        for s in &self.ssh_forward {
+            consume.push(ConsumeOnDisk {
+                name: &s.name,
+                kind: "ssh",
+                local_bind: s.local_bind,
+                shared_secret: s.shared_secret.as_deref(),
+                group: s.group.as_deref(),
+                node_id: s.node_id.as_deref(),
+                addrs: &s.addrs,
+                relay_url: s.relay_url.as_deref(),
+                keepalive_secs: s.keepalive_secs,
+                user: s.user.as_deref(),
+            });
+        }
+
+        let disk = ClientConfigOnDisk {
+            server_node_id: self.server_node_id.as_deref(),
+            group_token: self.group_token.as_deref(),
+            common: &self.common,
+            server: self.server.as_ref(),
+            reconnect: &self.reconnect,
+            join: &self.join,
+            provide,
+            consume,
+        };
+        disk.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClientConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawClientConfig::deserialize(deserializer)?;
+        raw.into_config().map_err(serde::de::Error::custom)
     }
 }
 
@@ -747,7 +1196,8 @@ impl ClientConfig {
 
     /// Parse and validate a `ClientConfig` from a TOML string.
     pub fn load_from_str(text: &str) -> Result<Self, ConfigError> {
-        let cfg: ClientConfig = toml::from_str(text)?;
+        let raw: RawClientConfig = toml::from_str(text)?;
+        let cfg = raw.into_config().map_err(ConfigError::Validate)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -2910,5 +3360,260 @@ relay_url = "ftp://relay.example.com"
                 "unexpected error: {err}"
             );
         }
+    }
+
+    // -- canonical [[provide]] / [[consume]] ------------------------------
+
+    #[test]
+    fn new_provide_and_consume_tables_parse_every_kind() {
+        let here = std::env::current_dir().unwrap();
+        let cfg_str = format!(
+            r#"
+server_node_id = "{PROVIDER}"
+
+[[provide]]
+kind = "tcp"
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[provide]]
+kind = "static"
+name = "files"
+root_dir = "{}"
+allow_directory_listing = true
+shared_secret = "s"
+
+[[provide]]
+kind = "ssh"
+name = "shell"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+user = "ubuntu"
+keepalive_secs = 15
+
+[[consume]]
+kind = "tcp"
+name = "remote-web"
+local_bind = "127.0.0.1:18080"
+shared_secret = "s"
+
+[[consume]]
+kind = "ssh"
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+user = "root"
+keepalive_secs = 0
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = ClientConfig::load_from_str(&cfg_str).expect("new tables load");
+        assert_eq!(cfg.expose.len(), 1);
+        assert_eq!(cfg.expose[0].name, "web");
+        assert_eq!(cfg.static_services.len(), 1);
+        assert_eq!(cfg.static_services[0].name, "files");
+        assert!(cfg.static_services[0].allow_directory_listing);
+        assert_eq!(cfg.ssh.len(), 1);
+        assert_eq!(cfg.ssh[0].name, "shell");
+        assert_eq!(cfg.ssh[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(cfg.consume.len(), 1);
+        assert_eq!(cfg.consume[0].name, "remote-web");
+        assert_eq!(cfg.ssh_forward.len(), 1);
+        assert_eq!(cfg.ssh_forward[0].name, "office");
+        assert_eq!(cfg.ssh_forward[0].user.as_deref(), Some("root"));
+        assert_eq!(cfg.ssh_forward[0].keepalive_secs, Some(0));
+    }
+
+    #[test]
+    fn provide_and_consume_kind_defaults_to_tcp() {
+        let cfg = ClientConfig::load_from_str(&format!(
+            r#"
+server_node_id = "{PROVIDER}"
+
+[[provide]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[consume]]
+name = "remote-web"
+local_bind = "127.0.0.1:18080"
+shared_secret = "s"
+"#
+        ))
+        .expect("default kind is tcp");
+        assert_eq!(cfg.expose.len(), 1);
+        assert!(cfg.static_services.is_empty() && cfg.ssh.is_empty());
+        assert_eq!(cfg.consume.len(), 1);
+        assert!(cfg.ssh_forward.is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_kind_and_kind_field_mismatches() {
+        let cases = [
+            (
+                "[[provide]]\nkind = \"udp\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:80\"\nshared_secret = \"s\"\n",
+                "unknown kind",
+            ),
+            (
+                "[[provide]]\nkind = \"tcp\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:80\"\nroot_dir = \"/tmp\"\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[provide]]\nkind = \"tcp\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:80\"\nallow_directory_listing = false\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[provide]]\nkind = \"static\"\nname = \"x\"\nroot_dir = \"/tmp\"\nlocal_addr = \"127.0.0.1:80\"\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[provide]]\nkind = \"ssh\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:22\"\nroot_dir = \"/tmp\"\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[provide]]\nkind = \"tcp\"\nname = \"x\"\nshared_secret = \"s\"\n",
+                "requires `local_addr`",
+            ),
+            (
+                "[[provide]]\nkind = \"ssh\"\nname = \"x\"\nshared_secret = \"s\"\n",
+                "requires `local_addr`",
+            ),
+            (
+                "[[provide]]\nkind = \"static\"\nname = \"x\"\nshared_secret = \"s\"\n",
+                "requires `root_dir`",
+            ),
+            (
+                "[[consume]]\nkind = \"udp\"\nname = \"x\"\nlocal_bind = \"127.0.0.1:0\"\nshared_secret = \"s\"\n",
+                "unknown kind",
+            ),
+            (
+                "[[consume]]\nkind = \"tcp\"\nname = \"x\"\nlocal_bind = \"127.0.0.1:0\"\nuser = \"root\"\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[consume]]\nkind = \"tcp\"\nname = \"x\"\nlocal_bind = \"127.0.0.1:0\"\nkeepalive_secs = 5\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+        ];
+        for (body, expected) in cases {
+            let text = format!("server_node_id = \"{PROVIDER}\"\n{body}");
+            let err = ClientConfig::load_from_str(&text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validate(_)),
+                "expected a config error for {body:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in error for {body:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mixing_legacy_and_new_tables_for_the_same_entry() {
+        let provider = format!(
+            r#"
+server_node_id = "{PROVIDER}"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[provide]]
+kind = "tcp"
+name = "web"
+local_addr = "127.0.0.1:8081"
+shared_secret = "s"
+"#
+        );
+        let err = ClientConfig::load_from_str(&provider).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)), "{err:?}");
+        assert!(err.to_string().contains("both legacy"), "{err}");
+
+        let ssh_consume = format!(
+            r#"
+server_node_id = "{PROVIDER}"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+
+[[consume]]
+kind = "ssh"
+name = "office"
+local_bind = "127.0.0.1:1"
+shared_secret = "s"
+"#
+        );
+        let err = ClientConfig::load_from_str(&ssh_consume).unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(_)), "{err:?}");
+        assert!(err.to_string().contains("both legacy"), "{err}");
+    }
+
+    #[test]
+    fn serialization_writes_only_the_canonical_tables() {
+        let here = std::env::current_dir().unwrap();
+        let legacy = format!(
+            r#"
+server_node_id = "{PROVIDER}"
+
+[[expose]]
+name = "web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[static]]
+name = "files"
+root_dir = "{}"
+shared_secret = "s"
+
+[[ssh]]
+name = "shell"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+user = "ubuntu"
+
+[[consume]]
+name = "remote-web"
+local_bind = "127.0.0.1:18080"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "office"
+local_bind = "127.0.0.1:0"
+shared_secret = "s"
+user = "root"
+keepalive_secs = 15
+"#,
+            here.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = ClientConfig::load_from_str(&legacy).expect("legacy config");
+        let text = toml::to_string(&cfg).expect("serialize");
+        assert!(text.contains("[[provide]]"), "{text}");
+        assert!(text.contains("[[consume]]"), "{text}");
+        for legacy_table in ["[[expose]]", "[[static]]", "[[ssh]]", "[[ssh_forward]]"] {
+            assert!(
+                !text.contains(legacy_table),
+                "{legacy_table} leaked:\n{text}"
+            );
+        }
+        let back: ClientConfig = toml::from_str(&text).expect("canonical file loads");
+        assert_eq!(back.expose.len(), 1);
+        assert_eq!(back.expose[0].name, "web");
+        assert_eq!(back.static_services.len(), 1);
+        assert_eq!(back.static_services[0].name, "files");
+        assert_eq!(back.ssh.len(), 1);
+        assert_eq!(back.ssh[0].name, "shell");
+        assert_eq!(back.ssh[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(back.consume.len(), 1);
+        assert_eq!(back.consume[0].name, "remote-web");
+        assert_eq!(back.ssh_forward.len(), 1);
+        assert_eq!(back.ssh_forward[0].name, "office");
+        assert_eq!(back.ssh_forward[0].user.as_deref(), Some("root"));
+        assert_eq!(back.ssh_forward[0].keepalive_secs, Some(15));
     }
 }

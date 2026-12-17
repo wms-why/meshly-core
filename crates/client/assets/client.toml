@@ -57,9 +57,12 @@
 # group_token = "long-random-string-shared-with-clients"
 
 # --- publish (provider side) ------------------------------------------------
-# TCP service. `name` must match [a-z0-9-]{1,32}; `local_addr` is the backend
-# on this host.
-# [[expose]]
+# One `[[provide]]` table covers every provider kind; `kind` defaults to
+# "tcp". `name` must match [a-z0-9-]{1,32}.
+#
+# TCP service: `local_addr` is the backend on this host.
+# [[provide]]
+# kind        = "tcp"
 # name        = "postgres"
 # local_addr  = "127.0.0.1:5432"
 # Omit `shared_secret` to authenticate consumers with the group data key.
@@ -73,7 +76,8 @@
 
 # Static files over HTTP/1.1. `allow_directory_listing = true` renders an HTML
 # index for a directory GET; false returns 403.
-# [[static]]
+# [[provide]]
+# kind                    = "static"
 # name                    = "files"
 # root_dir                = "/srv/files"
 # allow_directory_listing = false
@@ -81,8 +85,9 @@
 # groups                  = ["home"]
 
 # SSH service: the provider side of a forwarded port. Wire-compatible with
-# `[[expose]]`; the extra keys only label the service and tune keep-alive.
-# [[ssh]]
+# kind "tcp"; the extra keys only label the service and tune keep-alive.
+# [[provide]]
+# kind       = "ssh"
 # name       = "home"
 # local_addr = "127.0.0.1:22"
 # optional login hint, informational only (never used for authentication)
@@ -97,6 +102,7 @@
 # (a joined group, or the automatic account group after login); with no
 # group/session they are reported as `deferred` and no local listener is bound.
 # [[consume]]
+# kind       = "tcp"
 # name       = "postgres"
 # local_bind = "127.0.0.1:5432"
 # group      = "home"        # omit for the only joined group
@@ -110,7 +116,8 @@
 
 # SSH forwarding: same machinery, plus an ephemeral-port bind (`port 0`) and a
 # keep-alive knob. The resolved port is logged and reported by `--status`.
-# [[ssh_forward]]
+# [[consume]]
+# kind       = "ssh"
 # name       = "office"
 # local_bind = "127.0.0.1:0"
 # group      = "home"        # or set node_id for a direct pairing
@@ -120,6 +127,11 @@
 # shared_secret = "long-random-string"
 # user       = "root"
 # keepalive_secs = 15
+#
+# Deprecated legacy spellings still load for backward compatibility:
+# `[[expose]]`, `[[static]]`, `[[ssh]]` (providers) and `[[ssh_forward]]`
+# (consumer). They are normalized to `[[provide]]` / `[[consume]]` and rewritten
+# in the new form by `import` / `server set`.
 
 # --- tuning (all optional) --------------------------------------------------
 # [common]
