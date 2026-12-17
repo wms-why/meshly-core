@@ -168,7 +168,7 @@ async fn serve_echo(
     let ctx = ServeContext {
         service: &spec.service,
         accepted_secrets: &spec.accepted_secrets,
-        server_node_id: spec.server_node_id,
+        server_node_id: Some(spec.server_node_id),
         public: spec.public,
     };
     let (mut recv, mut send) = match server_handshake(&ctx, conn.remote_id(), send, recv).await {

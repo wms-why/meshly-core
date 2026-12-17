@@ -23,7 +23,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use meshly_core_common::alpn::alpn_for_service;
+use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
 
+use meshly_core_client::ServerAddrCell;
 use meshly_core_client::consume;
 use meshly_core_client::consume::{ConsumeSpec, ConsumeState, ReconnectConfig};
 use meshly_core_client::control_client::GroupControl;
@@ -92,7 +94,7 @@ async fn spawn_ssh_provider(
             local_addr: backend_addr,
             accepted_secrets: vec![secret.to_vec()],
             user: Some("ubuntu".into()),
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
         }),
     });
     let dir = tempdir().unwrap();
@@ -129,7 +131,18 @@ fn ssh_forward_state(
             shared_secret: TEST_SECRET.to_vec(),
             provider_node_id: None,
         },
-        server_addr: EndpointAddr::new(provider_id),
+        server_addr: ServerAddrCell::new(
+            ResolvedServerTarget {
+                mode: ServerTargetMode::SelfHosted,
+                url: None,
+                node_id: Some(meshly_core_common::canonical_node_id(&provider_id)),
+                region: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            None,
+            Some(EndpointAddr::new(provider_id)),
+        ),
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         // Pre-cached so the dial skips `subscribe()`; these tests are

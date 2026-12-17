@@ -26,9 +26,11 @@ use tokio::net::TcpListener;
 use tracing::debug;
 
 use meshly_core_common::alpn::{alpn_data, alpn_for_service};
+use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
 use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
+use meshly_core_client::ServerAddrCell;
 use meshly_core_client::consume::{
     ConsumeSpec, ConsumeState, ReconnectConfig, dial_direct, dial_relay, dial_stream,
 };
@@ -94,7 +96,7 @@ async fn spawn_expose_provider(
             name: service.to_string(),
             local_addr: backend_addr,
             accepted_secrets: vec![secret.to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         }),
     });
@@ -150,7 +152,18 @@ async fn make_consume_state(
     let status = RuntimeStatus::new(vec![service.to_string()]);
     Arc::new(ConsumeState {
         spec,
-        server_addr: EndpointAddr::new(server_node_id),
+        server_addr: ServerAddrCell::new(
+            ResolvedServerTarget {
+                mode: ServerTargetMode::SelfHosted,
+                url: None,
+                node_id: Some(meshly_core_common::canonical_node_id(&server_node_id)),
+                region: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            None,
+            Some(EndpointAddr::new(server_node_id)),
+        ),
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
         endpoint,
         cached_provider: tokio::sync::Mutex::new(Some(provider_id)),

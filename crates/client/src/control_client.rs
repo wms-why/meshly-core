@@ -32,6 +32,7 @@ use meshly_core_common::protocol::{
     Register, RegisterOk, Subscribe, SubscribeOk,
 };
 
+use crate::server_addr::ServerAddrCell;
 use crate::status::{self, AuthStatus, ControlState, RuntimeStatus};
 use crate::{ClientEvent, ClientPhase, emit};
 
@@ -1031,9 +1032,9 @@ impl ControlWait {
 /// from the engine.
 pub(crate) struct ControlContext {
     pub(crate) endpoint: Endpoint,
-    /// Control-plane identity **plus** every resolved dial hint. Shared so a
-    /// background discovery refresh updates future reconnect attempts.
-    pub(crate) server_addr: Arc<tokio::sync::RwLock<EndpointAddr>>,
+    /// Control-plane identity **plus** every resolved dial hint. Resolved on
+    /// demand when the cell is empty, and updated by background discovery.
+    pub(crate) server_addr: Arc<ServerAddrCell>,
     /// Shared handle consumers use to reach this group's session.
     pub(crate) control: Arc<GroupControl>,
     pub(crate) registration: Registration,
@@ -1096,7 +1097,38 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
         }
         update_auth_status(&ctx, auth_token.as_deref()).await;
 
-        let server_addr = ctx.server_addr.read().await.clone();
+        let server_addr = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return,
+            r = ctx.server_addr.resolve() => r,
+        };
+        let server_addr = match server_addr {
+            Ok(addr) => addr,
+            Err(e) => {
+                let delay_ms = backoff.next_delay_ms(rand::random::<f64>());
+                let msg = format!("resolve control plane: {e:#}");
+                warn!(group = %ctx.group_name, err = %msg,
+                    retry_in_ms = delay_ms,
+                    "resolve control plane failed; retrying with backoff");
+                ctx.control.set_connection(None).await;
+                ctx.status
+                    .set_group_control_state(
+                        &ctx.group_name,
+                        ControlState::Reconnecting,
+                        Some(&msg),
+                    )
+                    .await;
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                }
+                if ctx.cancel.is_cancelled() {
+                    return;
+                }
+                continue;
+            }
+        };
         let registered = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return,

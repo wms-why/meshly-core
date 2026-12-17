@@ -30,6 +30,7 @@ use meshly_core_common::protocol::Frame;
 use meshly_core_common::tunnel::{BiStream, bridge};
 
 use crate::control_client::GroupControl;
+use crate::server_addr::ServerAddrCell;
 use crate::status::{ConsumerState, RuntimeStatus};
 
 /// Upper bound on concurrently bridged local TCP connections per consumer.
@@ -117,8 +118,8 @@ impl Drop for ConsumeState {
 pub struct ConsumeState {
     pub spec: ConsumeSpec,
     /// Control-plane identity **plus** the `addrs` / `relay_url` hints that
-    /// discovery supplied, so the relay dial does not depend on DNS alone.
-    pub server_addr: EndpointAddr,
+    /// discovery supplied, resolved lazily if the cell is empty.
+    pub server_addr: Arc<ServerAddrCell>,
     /// The control session of the group this consumer resolves in.
     ///
     /// Subscriptions go through the group's long-lived session (`Hello`
@@ -247,12 +248,20 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
         .status
         .set_consumer_local_addr(&state.spec.name, &local_addr.to_string())
         .await;
-    let provider = state.spec.provider_node_id.unwrap_or(state.server_addr.id);
+    let provider = match state.spec.provider_node_id {
+        Some(id) => id.fmt_short().to_string(),
+        None => state
+            .server_addr
+            .current()
+            .await
+            .map(|addr| addr.id.fmt_short().to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    };
     info!(
         service = %state.spec.name,
         requested = %state.spec.local_bind,
         local = %local_addr,
-        provider = %provider.fmt_short(),
+        provider = %provider,
         "consumer service ready"
     );
     if let Some(hint) = connect_hint(state.kind, state.ssh_user.as_deref(), local_addr) {
@@ -605,9 +614,14 @@ pub async fn dial_relay(
     iroh::endpoint::RecvStream,
 )> {
     let alpn = alpn_data();
+    let server_addr = state
+        .server_addr
+        .resolve()
+        .await
+        .context("resolve control plane for relay")?;
     let conn = state
         .endpoint
-        .connect(state.server_addr.clone(), &alpn)
+        .connect(server_addr, &alpn)
         .await
         .context("connect to server relay")?;
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -863,6 +877,22 @@ mod tests {
             .expect("bind minimal endpoint")
     }
 
+    fn server_addr_cell(addr: EndpointAddr) -> Arc<ServerAddrCell> {
+        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
+        ServerAddrCell::new(
+            ResolvedServerTarget {
+                mode: ServerTargetMode::SelfHosted,
+                url: None,
+                node_id: Some(meshly_core_common::canonical_node_id(&addr.id)),
+                region: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            None,
+            Some(addr),
+        )
+    }
+
     fn test_state(
         endpoint: Endpoint,
         local_bind: SocketAddr,
@@ -877,7 +907,7 @@ mod tests {
                 shared_secret: b"super-secret-consumer-key".to_vec(),
                 provider_node_id: None,
             },
-            server_addr: EndpointAddr::new(node_id(3)),
+            server_addr: server_addr_cell(EndpointAddr::new(node_id(3))),
             group: GroupControl::new("test", "g1:test"),
             endpoint,
             cached_provider: Mutex::new(Some(provider)),

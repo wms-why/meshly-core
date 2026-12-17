@@ -38,7 +38,7 @@ pub struct StaticSpec {
     pub accepted_secrets: Vec<Vec<u8>>,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.
-    pub server_node_id: iroh::EndpointId,
+    pub server_node_id: Option<iroh::EndpointId>,
     /// Whether the config gave this service a `uuid`.
     pub public: bool,
 }
@@ -865,7 +865,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -920,7 +920,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -969,7 +969,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -1012,7 +1012,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -1058,7 +1058,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -1103,7 +1103,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -1231,7 +1231,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let req = Request {
@@ -1368,7 +1368,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let (a, mut client) = duplex(4096);
@@ -1408,7 +1408,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let (a, mut client) = duplex(4096);
@@ -1466,7 +1466,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
 
@@ -1518,7 +1518,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
 
@@ -1588,7 +1588,7 @@ mod tests {
             root_dir: dir.path().to_path_buf(),
             allow_directory_listing: true,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
 
@@ -1641,7 +1641,7 @@ mod tests {
             root_dir: dir.path().join("missing-root"),
             allow_directory_listing: false,
             accepted_secrets: vec![b"unused".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         };
         let status = match build_response(

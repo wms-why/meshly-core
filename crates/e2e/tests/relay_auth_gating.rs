@@ -12,12 +12,15 @@ use tokio::sync::Mutex;
 
 use meshly_core_client::status::RuntimeStatus;
 use meshly_core_client::{
-    CancellationToken, ConsumeSpec, ConsumeState, ReconnectConfig, RelayPolicyError, dial_stream,
-    is_non_retryable_relay_error,
+    CancellationToken, ConsumeSpec, ConsumeState, ReconnectConfig, RelayPolicyError,
+    ServerAddrCell, dial_stream, is_non_retryable_relay_error,
 };
 use meshly_core_client::{GroupControl, Registration, ServiceRegistration, register_with_server};
 use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
+use meshly_core_common::config::{
+    AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig, ResolvedServerTarget,
+    ServerTargetMode,
+};
 use meshly_core_common::protocol::AUTH_ERR_AUTH_REQUIRED;
 
 use meshly_core_server::audit::AuditLog;
@@ -136,7 +139,18 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
             shared_secret: b"secret".to_vec(),
             provider_node_id: None,
         },
-        server_addr: iroh::EndpointAddr::new(server.id()),
+        server_addr: ServerAddrCell::new(
+            ResolvedServerTarget {
+                mode: ServerTargetMode::SelfHosted,
+                url: None,
+                node_id: Some(meshly_core_common::canonical_node_id(&server.id())),
+                region: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            None,
+            Some(iroh::EndpointAddr::new(server.id())),
+        ),
         group,
         endpoint: consumer,
         cached_provider: Mutex::new(None),

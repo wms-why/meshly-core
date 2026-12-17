@@ -73,7 +73,7 @@ pub struct SshSpec {
     /// `[[ssh]]` is never public in v1 (there is no `uuid` field), so this
     /// is only used to reject a relayed peer with a precise `AuthErr`
     /// instead of a generic protocol error.
-    pub server_node_id: iroh::EndpointId,
+    pub server_node_id: Option<iroh::EndpointId>,
 }
 
 /// Per-service `ProtocolHandler` for an `[[ssh]]` service.
@@ -185,7 +185,7 @@ mod tests {
             local_addr: addr("127.0.0.1:22"),
             accepted_secrets: vec![b"s".to_vec()],
             user: Some("root".into()),
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
         };
         assert_eq!(spec.local_addr.port(), 22, "precondition: backend is on 22");
         let hint = render_connect_hint(spec.user.as_deref(), addr("127.0.0.1:49213"));

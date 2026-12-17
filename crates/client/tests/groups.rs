@@ -43,7 +43,7 @@ async fn spawn_provider_in(
             name: SERVICE.to_string(),
             local_addr: backend,
             accepted_secrets,
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         }),
     });

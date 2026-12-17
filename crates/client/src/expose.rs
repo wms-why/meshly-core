@@ -37,7 +37,7 @@ pub struct ExposeSpec {
     pub accepted_secrets: Vec<Vec<u8>>,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.
-    pub server_node_id: iroh::EndpointId,
+    pub server_node_id: Option<iroh::EndpointId>,
     /// Whether the config gave this service a `uuid`.
     pub public: bool,
 }

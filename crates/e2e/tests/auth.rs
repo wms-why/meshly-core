@@ -106,7 +106,7 @@ async fn spawn_expose_provider_with(
             name: service.to_string(),
             local_addr: backend_addr,
             accepted_secrets: vec![secret.to_vec()],
-            server_node_id,
+            server_node_id: Some(server_node_id),
             public,
         }),
     });

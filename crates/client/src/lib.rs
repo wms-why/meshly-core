@@ -46,6 +46,8 @@ pub mod profile;
 /// cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod provider;
+/// Lazily resolved control-plane address shared across the engine.
+pub mod server_addr;
 /// SSH provider handler, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod ssh;
@@ -78,6 +80,7 @@ pub use meshly_core_common::config_edit::{
 #[cfg(feature = "pair-image")]
 pub use pair::decode_image;
 pub use pair::{PairError, PairingPayload, decode};
+pub use server_addr::ServerAddrCell;
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
     PeerStatus, RuntimeSnapshot, RuntimeStatus,
@@ -787,7 +790,7 @@ async fn register_providers(
     config: &ClientConfig,
     groups: &Groups,
     endpoint: &Endpoint,
-    server_node_id: EndpointId,
+    server_node_id: Option<EndpointId>,
 ) -> Result<Providers> {
     let registrations = provider_registrations(config, |declared| {
         provider_targets(config, groups, declared)
@@ -876,11 +879,9 @@ async fn register_providers(
 /// seven-argument signature.
 struct Engine<'a> {
     endpoint: &'a Endpoint,
-    /// The same identity plus every dial hint discovery resolved, used for the
-    /// relay dials.
-    server_addr: EndpointAddr,
-    /// Shared with the control loops and the background discovery refresh.
-    server_addr_shared: Arc<tokio::sync::RwLock<EndpointAddr>>,
+    /// The control-plane identity plus every dial hint discovery resolved,
+    /// shared with the control loops, consumers and background refresh.
+    server_addr: Arc<ServerAddrCell>,
     auth: &'a crate::auth::AuthCredential,
     cancel: &'a CancellationToken,
     events: &'a mpsc::Sender<ClientEvent>,
@@ -906,7 +907,7 @@ fn spawn_control_loops(
         let name = session.name.clone();
         control_tasks.spawn(control_loop(ControlContext {
             endpoint: engine.endpoint.clone(),
-            server_addr: engine.server_addr_shared.clone(),
+            server_addr: engine.server_addr.clone(),
             control: session.control.clone(),
             registration: Registration {
                 scope_key: session.scope_key.clone(),
@@ -952,7 +953,7 @@ fn spawn_account_control_loop(
 ) -> AbortHandle {
     control_tasks.spawn(control_loop(ControlContext {
         endpoint: engine.endpoint.clone(),
-        server_addr: engine.server_addr_shared.clone(),
+        server_addr: engine.server_addr.clone(),
         control: account.control.clone(),
         registration: Registration {
             scope_key: account.scope_key.clone(),
@@ -1422,13 +1423,15 @@ async fn run_inner(
     // One resolution, at startup: discovery only runs for a target that has a
     // URL. A self-hosted `[server].node_id` resolves without touching the
     // network at all (see `crate::discovery`).
-    let control_plane = match discovery_options {
-        Some(options) => crate::discovery::resolve_with(&target, &options).await,
+    let control_plane = match &discovery_options {
+        Some(options) => crate::discovery::resolve_with(&target, options).await,
         None => crate::discovery::resolve(&target).await,
     }
     .map_err(|e| server_unreachable(e.context("resolve the control plane")))?;
     let server_node_id = control_plane.endpoint_id()?;
     let server_addr = control_plane.endpoint_addr()?;
+    let server_addr_cell =
+        ServerAddrCell::new(target.clone(), discovery_options, Some(server_addr.clone()));
     info!(
         mode = control_plane.mode.as_str(),
         source = control_plane.source.as_str(),
@@ -1477,7 +1480,7 @@ async fn run_inner(
     let Providers {
         router,
         registrations,
-    } = register_providers(&config, &groups, &endpoint, server_node_id).await?;
+    } = register_providers(&config, &groups, &endpoint, Some(server_node_id)).await?;
 
     info!(
         node_id = %node_id,
@@ -1502,11 +1505,9 @@ async fn run_inner(
         }),
     );
 
-    let server_addr_shared = Arc::new(tokio::sync::RwLock::new(server_addr.clone()));
     let engine = Engine {
         endpoint: &endpoint,
-        server_addr,
-        server_addr_shared: server_addr_shared.clone(),
+        server_addr: server_addr_cell.clone(),
         auth: &auth,
         cancel: &cancel,
         events: &events,
@@ -1541,7 +1542,7 @@ async fn run_inner(
             target.clone(),
             refresh_options,
             groups.status.clone(),
-            server_addr_shared,
+            server_addr_cell.clone(),
             cancel.clone(),
         ));
     }
@@ -2037,12 +2038,12 @@ async fn refresh_discovery_once(
     target: &meshly_core_common::config::ResolvedServerTarget,
     options: &crate::discovery::DiscoveryOptions,
     status: &Arc<crate::status::RuntimeStatus>,
-    server_addr: &Arc<tokio::sync::RwLock<EndpointAddr>>,
+    server_addr: &Arc<ServerAddrCell>,
 ) -> Result<()> {
     let resolved = crate::discovery::resolve_with(target, options).await?;
     let node_id = resolved.node_id.clone();
     let refreshed_addr = resolved.endpoint_addr()?;
-    *server_addr.write().await = refreshed_addr;
+    server_addr.set(refreshed_addr).await;
     status
         .set_control_plane(crate::status::ControlPlaneStatus {
             mode: resolved.mode.as_str().to_string(),
@@ -2070,7 +2071,7 @@ async fn refresh_discovery_loop(
     target: meshly_core_common::config::ResolvedServerTarget,
     options: crate::discovery::DiscoveryOptions,
     status: Arc<crate::status::RuntimeStatus>,
-    server_addr: Arc<tokio::sync::RwLock<EndpointAddr>>,
+    server_addr: Arc<ServerAddrCell>,
     cancel: CancellationToken,
 ) {
     let period = Duration::from_secs(meshly_core_common::discovery::TTL_MIN_SECS);
@@ -2197,13 +2198,16 @@ mod tests {
             anchors: Vec::new(),
         };
         let status = crate::status::RuntimeStatus::new(Vec::new());
-        let shared = Arc::new(tokio::sync::RwLock::new(EndpointAddr::new(old_key)));
+        let shared = ServerAddrCell::new(target.clone(), None, Some(EndpointAddr::new(old_key)));
 
         refresh_discovery_once(&target, &options, &status, &shared)
             .await
             .expect("unreachable control plane refreshes from cache");
 
-        assert_eq!(shared.read().await.id, server_key.public());
+        assert_eq!(
+            shared.current().await.expect("address cached").id,
+            server_key.public()
+        );
         assert_eq!(
             status.snapshot().await.control_plane.source,
             "cached",

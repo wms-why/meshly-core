@@ -633,7 +633,7 @@ async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
             name: "probe".into(),
             local_addr: backend,
             accepted_secrets: vec![b"direct-secret".to_vec()],
-            server_node_id: iroh::SecretKey::generate().public(),
+            server_node_id: Some(iroh::SecretKey::generate().public()),
             public: false,
         }),
     });

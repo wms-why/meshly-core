@@ -48,8 +48,9 @@ pub struct ServeContext<'a> {
     /// exposed to (so a peer in any of those groups can connect with the
     /// group default). An empty list rejects every proof.
     pub accepted_secrets: &'a [Vec<u8>],
-    /// The only NodeID allowed to use the `AuthRelay` path.
-    pub server_node_id: EndpointId,
+    /// The only NodeID allowed to use the `AuthRelay` path, when the control
+    /// plane has been resolved.
+    pub server_node_id: Option<EndpointId>,
     /// Whether this service carries a public `uuid`. Group-only services
     /// (`[[ssh]]`, or `[[expose]]` without `uuid`) reject `AuthRelay`.
     pub public: bool,
@@ -71,8 +72,8 @@ pub enum ServerHandshake {
 /// Whether a `AuthRelay` first frame is acceptable for this service.
 ///
 /// Split out so the policy is testable without a live QUIC stream.
-pub fn relay_allowed(public: bool, remote: EndpointId, server_node_id: EndpointId) -> bool {
-    public && remote == server_node_id
+pub fn relay_allowed(public: bool, remote: EndpointId, server_node_id: Option<EndpointId>) -> bool {
+    public && server_node_id == Some(remote)
 }
 
 /// Whether `proof` matches any accepted secret, in constant time.
@@ -130,10 +131,14 @@ pub async fn server_handshake(
         }
         Frame::AuthRelay => {
             if !relay_allowed(ctx.public, remote, ctx.server_node_id) {
+                let expected = ctx
+                    .server_node_id
+                    .map(|id| id.fmt_short().to_string())
+                    .unwrap_or_else(|| "-".to_string());
                 tracing::warn!(
                     service,
                     remote = %remote.fmt_short(),
-                    expected = %ctx.server_node_id.fmt_short(),
+                    expected = %expected,
                     public = ctx.public,
                     "rejected AuthRelay: not the configured server, or service is not public"
                 );
@@ -416,15 +421,19 @@ mod tests {
     fn relay_requires_the_configured_server_and_a_public_service() {
         let server = id();
         let other = id();
-        assert!(relay_allowed(true, server, server));
+        assert!(relay_allowed(true, server, Some(server)));
         assert!(
-            !relay_allowed(true, other, server),
+            !relay_allowed(true, other, Some(server)),
             "wrong peer must be denied"
         );
         assert!(
-            !relay_allowed(false, server, server),
+            !relay_allowed(false, server, Some(server)),
             "group-only services must never accept a relayed peer"
         );
-        assert!(!relay_allowed(false, other, server));
+        assert!(!relay_allowed(false, other, Some(server)));
+        assert!(
+            !relay_allowed(true, server, None),
+            "an unresolved control plane must never allow relay"
+        );
     }
 }
