@@ -104,29 +104,68 @@ build time and are never committed.
 `default-features = false` and the `ring` feature, so the musl and cross
 release matrix stays free of the C/CMake TLS stack.
 
-**Startup contract.** Client startup depends on exactly one thing: reaching
-the control plane. `run` may read only identity, server target and logging; it
-must never consult a group, login or service table to decide whether to start.
-A missing config file is written from the shipped template and started; an
-empty template is valid. The gate is discovery resolution + endpoint bind +
-one control-ALPN connect/close probe (no `Hello`, so no session, quota or audit
-entry). Exit codes: `0` reachable, `78` unreachable (supervisor retries), `79`
-invalid config (never retried), `64` usage, `1` runtime failure. Feature
-unavailability is reported in status, never as a startup failure: a group-less
-provider needs an explicit `shared_secret`; without a sign-in it is
-direct-only, while a signed-in group-less client opens the automatic account
-group (`u1:<sha256(sub)>` on the server, local name `account`) and registers
-there; a login performed while a signed-out group-less engine is running is
-picked up without restart (account session, providers and deferred consumers
-start then). Consumers without a control session stay `deferred` (no local
-listener) unless they carry a direct `node_id` target (`[[consume]]` or
+**Startup contract.** Whether startup touches the control plane is decided by
+one predicate: a control session is required when `[[join]]` is non-empty, or
+a legacy top-level `group_token` is set, or startup resolves a usable login
+credential (`auth.resolve()` returns a token, establishing the implicit
+`account` session) — i.e. `!cfg.join.is_empty() || cfg.group_token.is_some() ||
+auth.resolve().is_some()`. In every other case (no groups and not signed in,
+including only direct consumers, only group-less providers, or only consumers
+that will be deferred) no control session is required: consumers stay
+`deferred` until a runtime `login` appears, whose account control loop resolves
+the control-plane address lazily. When required, the gate is discovery resolution +
+endpoint bind + one control-ALPN connect/close probe (no `Hello`, so no
+session, quota or audit entry). When not required (a pure direct config, or
+everything deferred), startup does neither discovery nor the probe: endpoint
+bind only, exit `0`. A missing config file is written from the shipped
+template and started; an empty template is valid. Control-plane address
+resolution inside the control loop is lazy and retried with backoff; a
+resolution failure is that group's `Reconnecting` + `last_error`, never a
+process exit. Exit codes: `0` started/healthy, `78` only when a control
+session is required and the control plane is unreachable (a pure direct config
+never returns `78` for an unreachable server), `79` invalid config (never
+retried), `64` usage, `1` runtime failure. Feature unavailability is reported
+in status and never affects the exit code: a group-less provider needs an
+explicit `shared_secret`; without a sign-in it is direct-only, while a
+signed-in group-less client opens the automatic account group
+(`u1:<sha256(sub)>` on the server, local name `account`) and registers there;
+a login performed while a signed-out group-less engine is running is picked up
+without restart (account session, providers and deferred consumers start
+then). Consumers without a control session stay `deferred` (no local listener)
+unless they carry a direct `node_id` target (`[[consume]]` or
 `[[ssh_forward]]`); a signed-in account session counts as a control session.
 Status reports every group and configured service table entry in a `features`
 array as `{kind, name, available, reason?}`; a feature gap stays on that
-entry, while `healthy` follows control-plane reachability (and registered
-aggregate control once a group session exists). Tests in `crates/client/tests/engine.rs`
+entry. `healthy` is `true` when no control session is required (endpoint
+bound), otherwise it requires the aggregate control session to be `registered`
+once a group session exists; the top-level `control_plane_required` boolean
+tells the two cases apart. A missing or non-directory
+`[[static]].root_dir` is a feature `available: false` + `reason`, not a `79`.
+Tests in `crates/client/tests/engine.rs`
 (`group_less_config_starts_and_defers_consumers`) and
 `crates/client/tests/status_cli.rs` pin this.
+
+**Direct pairing is not "no network".** A direct consumer (`node_id`,
+`ServiceInvite.direct`) never registers with the control plane and never falls
+back to relay, but it still needs address discovery (n0 or a configured relay;
+optional `addrs` / `relay_url` dial hints, also carriable in a pairing code).
+It makes one dial attempt per local connection — no six-attempt backoff inside
+the dialer — and is exempt from the local-provider name-conflict check;
+consumers remain unique among themselves. Provider tables are unique among
+themselves and consumer tables among themselves.
+
+**Account group is discovery-only.** The implicit account group authenticates
+control-plane registration/subscription; it supplies no data-plane key, so
+providers and consumers still need an explicit `shared_secret`. Planned (not
+implemented): an entitlement-token `akid` claim (base64url 32 bytes) derives
+the account `data_key`, falling back to explicit `shared_secret` when absent;
+never derive it from `sub`, and the token issuer (`meshly-web` / server auth)
+must carry the claim. See `docs/architecture.md`.
+
+**Table convergence is planned, not implemented.** The five service tables
+will converge to `[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]`
+(`kind = tcp|ssh`) with the old names as read-compatibility aliases; removal
+of the old names is deferred to the next major version.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's

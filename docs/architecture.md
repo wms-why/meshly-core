@@ -121,8 +121,9 @@ tables, because `toml` cannot emit a bare key after a table header.
   a live client's control session; see the Gotchas note in
   [`AGENTS.md`](../AGENTS.md) about two processes sharing one `identity.key`.
   `source` is `state_file` for the default and `probe` for the opt-in. `--json` adds `schema`, `version`, `healthy`,
-  `state`, `generated_at_ms`, `uptime_ms`, `config_path`, `features` and
-  `source` at the top level; `--quiet` prints the first summary line only.
+  `control_plane_required`, `state`, `generated_at_ms`, `uptime_ms`,
+  `config_path`, `features` and `source` at the top level; `--quiet` prints
+  the first summary line only.
   `features` is a list of `{kind, name, available, reason?}` entries — one per
   configured group (`group`, including the implicit `account` group) and per
   service in `expose` / `static` / `ssh` / `consume` / `ssh_forward`. `reason`
@@ -131,9 +132,12 @@ tables, because `toml` cannot emit a bare key after a table header.
   session `registered`; consumers require a bound local listener and report
   the deferral/failure reason otherwise (for example no control session).
   Human output prints one `feature <kind> <name>  unavailable  <reason>` line
-  per unavailable feature. Availability is diagnostic only; `healthy` is
-  derived from control-plane reachability and aggregate control registration
-  (see Exit codes), not from individual feature entries. The top-level config
+  per unavailable feature. Availability is diagnostic only. `healthy` is
+  `true` without further checks when the config does not require a control
+  session (the endpoint is bound; availability lives in `features`), and
+  otherwise requires the aggregate control session to be `registered` (see
+  Exit codes); the top-level `control_plane_required` boolean records which
+  rule applies. The top-level config
   listings show each
   consumer's effective `group` (for example `account` after a login, null
   while deferred) and the direct-pairing `node_id` (consumers only for
@@ -154,35 +158,57 @@ restating it.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | client: control plane reachable — a group-less client resolved/reached its control plane, or all configured/account group control sessions are `registered` (per-feature availability lives in `features`); server: live under a licence that is neither expired nor invalid |
+| `0` | client: started/healthy — a config that requires no control session bound its endpoint (`control_plane_required = false`), or the control plane is reachable: a group-less client resolved/reached its control plane, or all configured/account group control sessions are `registered` (per-feature availability lives in `features`); server: live under a licence that is neither expired nor invalid |
 | `1` | runtime failure / server degraded (licence expired or invalid, remote admin read `403 not_licensed`, client engine crash) |
 | `2` | an update is available (`--check` / `--check-update`); `status` never returns it |
 | `3` | unreachable: missing socket, connection refused or timed out, non-2xx transport |
 | `64` | usage error (clap), or `status --url` without `--signing-key`/`--server-id`: refused before connecting, because the remote admin binding only accepts signed requests |
-| `78` | transient not-ready (`EXIT_NOT_READY`): client could not reach its control plane (discovery, bind, probe); server config file is missing. Supervisors retry on it |
+| `78` | transient not-ready (`EXIT_NOT_READY`): the config requires a control session but the client could not reach its control plane (discovery, bind, probe); server config file is missing. A pure direct config never returns `78` because the server is unreachable. Supervisors retry on it |
 | `79` | invalid config (`EXIT_CONFIG_INVALID`): TOML parse error, unknown field, failed validation, or the template could not be written. Supervisors must not retry |
 
-Per-feature unavailability is reported in the status document (`features`) and
-never becomes a startup failure; losing every control session still clears
-`healthy` and returns `78` from `status`. `meshly-core-client run` returns `78` for an unreachable server and `79`
-for an invalid config; `meshly-core-client run --status` and the server's
-top-level `--status` keep working as deprecated aliases of `status --json` and
-`status --offline`, with one line on stderr; both go away at the next minor.
+Per-feature unavailability is reported in the status document (`features`),
+never affects the exit code and never becomes a startup failure. `78` appears
+only when a control session is required and the control plane is unreachable;
+losing every control session on such a config clears `healthy` and returns
+`78` from `status`, while a pure direct config stays `healthy = true` after
+binding its endpoint. `meshly-core-client run` returns `78` only in that
+control-session-required/unreachable case and `79` for an invalid config;
+`meshly-core-client run --status` and the server's top-level `--status` keep
+working as deprecated aliases of `status --json` and `status --offline`, with
+one line on stderr; both go away at the next minor.
 
 ### Client startup contract
 
-Startup depends on **one** thing: whether the client can reach its control
-plane. It never depends on a group, a login, or any service table.
+Whether startup touches the control plane is decided by one predicate:
+**a control session is required** when any of these holds:
 
-- The startup path reads only the identity path, the server target and the
-  logging level. `[[join]]`, `group_token`, `[[expose]]`, `[[static]]`,
-  `[[ssh]]`, `[[consume]]` and `[[ssh_forward]]` are never consulted to decide
-  whether the process starts.
+- `[[join]]` is non-empty;
+- a legacy top-level `group_token` is set;
+- startup resolves a usable login credential (`auth.resolve()` returns a
+  token), which establishes the implicit `account` session.
+
+Equivalently: `!cfg.join.is_empty() || cfg.group_token.is_some() ||
+auth.resolve().is_some()`.
+
+In every other case — no groups and not signed in, including a config with only
+direct consumers, only group-less providers, or only consumers that will be
+deferred — no control session is required: startup does no discovery and no
+probe, only binds the endpoint and exits `0`, and those consumers stay
+`deferred` until a runtime `login` appears (the account control loop then
+resolves the control-plane address lazily).
+
+- When a control session is required, the startup gate is discovery resolution
+  + endpoint bind + one control-ALPN probe (connect, then close without sending
+  `Hello`: no session, no quota, no audit entry). Failure is
+  `ServerUnreachable` → exit `78`.
+- When no control session is required (a pure direct config, or every feature
+  deferred with no session to attach to), startup does neither discovery nor
+  the probe: it binds the endpoint and starts normally with exit `0`.
 - With no config file at all, `run` writes the shipped template and starts with
   it. The template is an empty, valid config.
-- The gate is discovery resolution + endpoint bind + one control-ALPN probe
-  (connect, then close without sending `Hello`: no session, no quota, no audit
-  entry). Failure is `ServerUnreachable` → exit 78.
+- Resolving the control-plane address is lazy and retried with backoff inside
+  the control loop. A resolution failure surfaces as that group's
+  `Reconnecting` state plus `last_error`, never as a process exit.
 - A config with no group at all is valid. Provider services then need an
   explicit `shared_secret`. Without a resolved login they are direct-only
   (`provider_groups` is empty, nothing registered with the server). When a
@@ -191,9 +217,12 @@ plane. It never depends on a group, a login, or any service table.
   `u1:` prefix is reserved; the server derives `u1:<sha256(sub)>` from the
   verified token) and local status names the group `account`. Providers
   register into that account group and it counts as the control session for
-  config-edit and consumers. The credential is also polled while a group-less
-  engine runs signed out: a later `login` starts the account session, registers
-  providers there and binds deferred consumers without a restart.
+  config-edit and consumers. The account group provides service discovery
+  only, not a data-plane key: providers and consumers still need an explicit
+  `shared_secret` (see "Account group data-plane key (Open issue)"). The
+  credential is also polled while a group-less engine runs signed out: a later
+  `login` starts the account session, registers providers there and binds
+  deferred consumers without a restart.
 - Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session,
   unless they carry a direct `node_id`. In a group-less signed-out config they
   are reported as `deferred` and no local listener is bound (a later login
@@ -201,11 +230,16 @@ plane. It never depends on a group, a login, or any service table.
   backend only after a peer's handshake succeeds.
 - Status exposes per-feature `available` + `reason` in the `features` array
   (groups and every provider/consumer table entry). A feature gap is reported
-  on that entry; top-level `healthy` follows control-plane reachability and,
-  once any group session exists, requires the aggregate control session to be
-  `registered` so a lost server cannot stay healthy from startup state.
+  on that entry. When a control session is required, top-level `healthy`
+  follows control-plane reachability and, once any group session exists,
+  requires the aggregate control session to be `registered` so a lost server
+  cannot stay healthy from startup state. When no control session is required,
+  `healthy` is `true` once the endpoint is bound and availability is read from
+  `features`; `control_plane_required` distinguishes the two cases.
 - Configuration errors (`79`) are field-level: an all-commented config is
-  valid, not "not ready".
+  valid, not "not ready". A missing `[[static]].root_dir` (or one that is not
+  a directory) is **not** a configuration error: the static feature reports
+  `available: false` with a `reason` in `features`.
 
 ## Library targets and the embedding API
 
@@ -469,10 +503,13 @@ bridge):
 | `[[consume]]` | consumer | `consume::ConsumeState` (kind `"tcp"`) |
 | `[[ssh_forward]]` | consumer | `consume::ConsumeState` (kind `"ssh"`) |
 
-- **All five share one name namespace.** Two tables may not declare the same
-  name — both would claim the same ALPN, and a `[[consume]]` naming a service
-  this client publishes would resolve ambiguously. `validate_client` enforces
-  this in one pass.
+- **Name uniqueness.** Provider tables (`[[expose]]` / `[[static]]` / `[[ssh]]`)
+  are unique among themselves; consumer tables (`[[consume]]` /
+  `[[ssh_forward]]`) are unique among themselves. A group consumer naming a
+  service this client publishes is still rejected as ambiguous, but a direct
+  consumer carrying `node_id` does **not** participate in that local-provider
+  name check (consumers remain unique among themselves). `validate_client`
+  enforces this in one pass.
 - **`kind` is advisory wire metadata.** `Register` carries
   `kind: Option<"tcp"|"static"|"ssh">` and `requires_service_secret`, which the
   server only echoes back in `Discover` results so a UI can render the service
@@ -494,15 +531,35 @@ bridge):
   disabled until the public identity is designed per service (see
   [`public-http.md`](public-http.md), "Open issue"). A provider service with no
   joined group requires an explicit `shared_secret`; signed out it is
-  direct-only, signed in it registers in the implicit account group.
+  direct-only, signed in it registers in the implicit account group. The
+  account group only handles discovery — it does not supply a data-plane key,
+  so the explicit `shared_secret` stays required (see "Account group data-plane
+  key (Open issue)").
+- A `[[static]].root_dir` that is missing or is not a directory is **not** a
+  configuration error (`79`): it degrades that feature to `available: false`
+  with a `reason` in the status `features` array.
 - No group is not the legacy group: `join_names()` is empty for a group-less
   config and `"default"` only for a legacy `group_token`. Never collapse the
   two.
 - A direct pairing (`[[consume]].node_id` / `[[ssh_forward]].node_id`,
-  `ServiceInvite.direct`) never touches `[server]`, never registers and never
-  falls back to relay. `group` and `node_id` are mutually exclusive and a
-  direct consumer requires an explicit `shared_secret`. Direct entries bypass
-  group resolution even in multi-group configs.
+  `ServiceInvite.direct`) does not use the control plane: it does not register,
+  has no group session and never falls back to relay. It **still needs address
+  discovery**, defaulting to n0 or a configured relay; `[[consume]]` /
+  `[[ssh_forward]]` accept optional `addrs` / `relay_url` dial hints, which a
+  pairing code (`ServiceInvite`) may carry too. A direct consumer makes a
+  single dial attempt and returns its error (no six-attempt backoff retry);
+  retries are left to the next local connection. `group` and `node_id` are
+  mutually exclusive and a direct consumer requires an explicit
+  `shared_secret`. Direct entries bypass group resolution even in multi-group
+  configs.
+
+### Planned config table convergence
+
+Not implemented yet: the plan is to converge the five tables into `[[provide]]`
+(`kind = "tcp" | "static" | "ssh"`) and `[[consume]]` (`kind = "tcp" |
+"ssh"`), keeping the old table names as read-compatibility aliases. Whether the
+old names are removed is deferred to the next major version. Until then the
+five tables above remain the schema.
 
 ## Groups
 
@@ -538,12 +595,29 @@ A **node group** is defined by `name` + `password`. From that pair the
   not be mixed with concrete names.
 - `shared_secret` is `Option<String>` on all five tables. Absent means "use the
   group `data_key`" — **except** with a legacy `group_token`, where it stays
-  required (there is no `data_key`). When present it *replaces* the group keys:
-  only that secret is accepted.
+  required (there is no `data_key`), and **except** in the implicit account
+  group, which has no `data_key` today: both provider and consumer still need
+  an explicit `shared_secret`. When present it *replaces* the group keys: only
+  that secret is accepted.
 - Server: `[groups] allow_adhoc / max_adhoc_groups` (default `false` / `0` =
   unlimited). `[[group]]` takes `password` or the legacy `group_token`, never
   both. A server may have zero `[[group]]` rows when `allow_adhoc = true`.
   Validation enforces `!groups.is_empty() || allow_adhoc`.
+
+### Account group data-plane key (Open issue)
+
+The implicit `account` group authenticates the control plane only. It solves
+service discovery (registration/subscription) but does not automatically
+provide a data-plane key: provider and consumer still must carry an explicit
+`shared_secret`.
+
+Planned, not implemented: an entitlement token may carry a stable account-key
+claim (tentatively `akid`, base64url-encoded 32 bytes); the client would derive
+the account group's `data_key` from it, falling back to "an explicit
+`shared_secret` is required" when the claim is absent. The token issuer
+(`meshly-web` / server auth) must include that claim when minting a token. Do
+**not** derive the key from `sub`: anyone who knows `sub` could bypass the
+control plane and pass a provider's HMAC check.
 
 ### Runtime
 
