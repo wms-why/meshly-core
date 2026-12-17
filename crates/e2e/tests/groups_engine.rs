@@ -97,7 +97,6 @@ fn expose(name: &str, groups: &[&str]) -> ExposeConfig {
         local_addr: "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
         shared_secret: None,
         groups: groups.iter().map(|g| (*g).to_string()).collect(),
-        uuid: None,
     }
 }
 

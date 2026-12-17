@@ -8,10 +8,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use iroh::Endpoint;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::Endpoint;
 use serde_json::json;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
@@ -151,14 +151,9 @@ async fn spawn_scripted(
     lookup: Arc<MemoryLookup>,
 ) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
-    meshly_core_test_support::test_provider_in_lookup(
-        dir.path(),
-        alpn_control(),
-        handler,
-        lookup,
-    )
-    .await
-    .unwrap()
+    meshly_core_test_support::test_provider_in_lookup(dir.path(), alpn_control(), handler, lookup)
+        .await
+        .unwrap()
 }
 
 async fn connect(endpoint: &Endpoint, server: &Endpoint) -> Connection {
@@ -262,15 +257,10 @@ async fn capability_advertisement_and_old_server_gating() {
     );
     let (server, router) = spawn_scripted(capable.clone(), lookup.clone()).await;
     let client = make_client(lookup.clone()).await;
-    let session = register_with_server_with_config_edit(
-        &client,
-        server.id(),
-        &registration(),
-        None,
-        true,
-    )
-    .await
-    .expect("register with target capability");
+    let session =
+        register_with_server_with_config_edit(&client, server.id(), &registration(), None, true)
+            .await
+            .expect("register with target capability");
     assert!(session.supports(CAPABILITY_CONFIG_EDIT));
     let captured = capable.captured();
     match &captured[0] {
@@ -316,14 +306,9 @@ async fn capability_advertisement_and_old_server_gating() {
     let old = ScriptedControlServer::new(Vec::new(), Vec::new());
     let (old_server, old_router) = spawn_scripted(old.clone(), lookup.clone()).await;
     let old_client = make_client(lookup).await;
-    let old_session = register_with_server(
-        &old_client,
-        old_server.id(),
-        &registration(),
-        None,
-    )
-    .await
-    .expect("register against old server");
+    let old_session = register_with_server(&old_client, old_server.id(), &registration(), None)
+        .await
+        .expect("register against old server");
     assert!(!old_session.supports(CAPABILITY_CONFIG_EDIT));
     match &old.captured()[0] {
         Frame::Hello(hello) => assert!(
@@ -491,11 +476,7 @@ async fn send_fake_request(
         .expect("target response frame");
     match frame {
         Frame::ConfigEditResponse(response) => {
-            records
-                .lock()
-                .unwrap()
-                .responses
-                .push(response.clone());
+            records.lock().unwrap().responses.push(response.clone());
             response
         }
         other => panic!("expected ConfigEditResponse, got {other:?}"),
@@ -618,9 +599,7 @@ async fn engine_target_handles_requests_state_updates_and_failures() {
     {
         let rec = records.lock().unwrap();
         assert!(
-            rec.hello_caps
-                .iter()
-                .any(|c| c == CAPABILITY_CONFIG_EDIT),
+            rec.hello_caps.iter().any(|c| c == CAPABILITY_CONFIG_EDIT),
             "target Hello advertises config-edit: {:?}",
             rec.hello_caps
         );
@@ -885,9 +864,8 @@ async fn engine_command_config_edit_success_errors_and_old_server() {
 #[tokio::test]
 async fn engine_command_config_edit_timeout_and_offline() {
     let lookup = Arc::new(MemoryLookup::new());
-    let stalling = ScriptedControlServer::new_stalling_config_edit(vec![
-        CAPABILITY_CONFIG_EDIT.to_string(),
-    ]);
+    let stalling =
+        ScriptedControlServer::new_stalling_config_edit(vec![CAPABILITY_CONFIG_EDIT.to_string()]);
     let (server, router) = spawn_scripted(stalling.clone(), lookup.clone()).await;
     let cfg_dir = tempdir().unwrap();
     let cfg = base_config(&cfg_dir, &server);
@@ -936,7 +914,8 @@ async fn engine_command_config_edit_timeout_and_offline() {
     drop(cmd_tx);
     router.shutdown().await.ok();
 
-    // Offline control plane: bounded local target_offline result.
+    // Offline control plane: startup fails before any session, and the error
+    // is the retryable `ServerUnreachable` (CLI exit 78), not a crash.
     let offline_lookup = Arc::new(MemoryLookup::new());
     let (dead_server, dead_router) = spawn_scripted(
         ScriptedControlServer::new(Vec::new(), Vec::new()),
@@ -949,7 +928,7 @@ async fn engine_command_config_edit_timeout_and_offline() {
     dead_router.shutdown().await.ok();
 
     let (offline_cmd_tx, offline_cmd_rx) = mpsc::unbounded_channel();
-    let (offline_events_tx, mut offline_events_rx) = mpsc::channel(128);
+    let (offline_events_tx, _offline_events_rx) = mpsc::channel(128);
     let offline_cancel = CancellationToken::new();
     let offline_engine = tokio::spawn(
         run_with_config_edit_commands_and_address_lookup_with_timeout(
@@ -962,26 +941,15 @@ async fn engine_command_config_edit_timeout_and_offline() {
             offline_lookup,
         ),
     );
-    offline_cmd_tx
-        .send(ClientCommand::ConfigEdit {
-            target_node_id: "d".repeat(64),
-            request_id: "cmd-offline".into(),
-            base_revision: 0,
-            payload: payload(),
-        })
-        .unwrap();
-    let offline = wait_config_edit_result(&mut offline_events_rx, "cmd-offline").await;
-    assert!(!offline.ok);
-    assert_eq!(
-        offline.error.expect("offline error").kind,
-        ConfigEditErrorKind::TargetOffline
-    );
-    offline_cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), offline_engine)
+    let err = tokio::time::timeout(Duration::from_secs(20), offline_engine)
         .await
-        .expect("offline engine stops")
+        .expect("offline engine returns promptly")
         .expect("engine task")
-        .expect("engine ok");
+        .expect_err("unreachable server must fail startup");
+    assert!(
+        meshly_core_client::is_server_unreachable(&err),
+        "expected ServerUnreachable, got: {err:#}"
+    );
     drop(offline_cmd_tx);
 }
 
@@ -1080,9 +1048,8 @@ async fn engine_command_refresh_peers_triggers_immediate_discover() {
 #[tokio::test]
 async fn engine_command_cancel_aborts_pending_config_edit() {
     let lookup = Arc::new(MemoryLookup::new());
-    let stalling = ScriptedControlServer::new_stalling_config_edit(vec![
-        CAPABILITY_CONFIG_EDIT.to_string(),
-    ]);
+    let stalling =
+        ScriptedControlServer::new_stalling_config_edit(vec![CAPABILITY_CONFIG_EDIT.to_string()]);
     let (server, router) = spawn_scripted(stalling.clone(), lookup.clone()).await;
     let cfg_dir = tempdir().unwrap();
     let cfg = base_config(&cfg_dir, &server);

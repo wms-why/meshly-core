@@ -8,6 +8,27 @@ production.
 registry (`registry.rs`) own the bookkeeping. This document explains the
 behaviour, not a deployment runbook.
 
+## Open issue — public identity is not designed yet
+
+The public identity is currently a v4 `uuid` chosen by the client. It was
+removed from the client schema and CLI (`meshly uuid`) because it is really a
+**per-service** public identity, and the design should tie it to the service
+(or to its `[[expose]]` / `[[static]]` entry), not to a node or an operator
+invented label. Until that design lands:
+
+- `[[expose]]` / `[[static]]` reject `uuid` (`deny_unknown_fields`) and the
+  `meshly uuid` subcommand is gone. A client never sends `Publish`.
+- The server-side `Publish` / `Unpublish` frames, registry `published` map,
+  `[http]` ingress and policy allow-list stay in place so nothing else breaks
+  and the stack is ready for the per-service identity.
+- The open questions to resolve first: how a service's public identity is
+  allocated (server-assigned vs. client-requested), where it is stored (config
+  vs. server registry), how it is revoked/rotated per service, and how it
+  survives config-edit applied on another node.
+
+Everything below describes the retained mechanics assuming a per-service
+public identity is supplied.
+
 ## Enablement
 
 Turn it on with a `[http]` section (`base_domain`, `listen`, optional

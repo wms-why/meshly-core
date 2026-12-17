@@ -31,7 +31,7 @@ declares only its own role's sections and sets `#[serde(deny_unknown_fields)]`,
 so `[policy]` in a client file or `[[expose]]` in a server file is a TOML parse
 error — a config cannot be "half server", and no call site has to sniff the role
 back out. The pieces both share (`CommonConfig`, `LoggingConfig`,
-`ConfigError`, `EXIT_CONFIG_NOT_READY`, `GroupCredential`) live in
+`ConfigError`, `EXIT_NOT_READY`, `EXIT_CONFIG_INVALID`, `GroupCredential`) live in
 `common::config`, which also re-exports every public section type so
 `meshly_core_common::config::<Type>` stays the one import path.
 
@@ -85,9 +85,6 @@ leaves behind — and (c) writes with the scalars before the tables, because
   `[[expose]]` / `[[static]]` / `[[ssh]]` vs `[[consume]]` / `[[ssh_forward]]`
   may coexist.
 - `meshly-core-client id` — print or generate this host's iroh NodeID.
-- `meshly-core-client uuid` — print a fresh canonical v4 uuid for a public
-  endpoint. Writes nothing; paste it into `uuid` on an `[[expose]]` /
-  `[[static]]` entry.
 - `meshly-core-client pair` — emit a pairing QR (legacy group token +
   per-service secret) for one published service, or read one back.
 - `meshly-core-client import <code|file|->` — apply an invite code to
@@ -140,18 +137,43 @@ restating it.
 
 | Code | Meaning |
 | --- | --- |
-| `0` | healthy: the client is `registered`; the server is live under a licence that is neither expired nor invalid |
-| `1` | degraded: the client is not `registered` (`registering`/`reconnecting`/`unregistered`), the licence is expired or invalid, or a remote admin read answered `403 not_licensed` |
+| `0` | client: control plane reachable (and, when groups are joined, `registered`); server: live under a licence that is neither expired nor invalid |
+| `1` | runtime failure / server degraded (licence expired or invalid, remote admin read `403 not_licensed`, client engine crash) |
 | `2` | an update is available (`--check` / `--check-update`); `status` never returns it |
 | `3` | unreachable: missing socket, connection refused or timed out, non-2xx transport |
 | `64` | usage error (clap), or `status --url` without `--signing-key`/`--server-id`: refused before connecting, because the remote admin binding only accepts signed requests |
-| `78` | config not ready (`EXIT_CONFIG_NOT_READY`, `common::config`) |
+| `78` | transient not-ready (`EXIT_NOT_READY`): client could not reach its control plane (discovery, bind, probe); server config file is missing. Supervisors retry on it |
+| `79` | invalid config (`EXIT_CONFIG_INVALID`): TOML parse error, unknown field, failed validation, or the template could not be written. Supervisors must not retry |
 
-Degradation is printed, not raised: a degraded run writes its document to
-stdout and returns `1`, where returning an `Err` would print `error:` and read
-like a crash. `meshly-core-client run --status` and the server's top-level
-`--status` keep working as deprecated aliases of `status --json` and
+Feature unavailability is reported in the status document, never as a failure
+code. `meshly-core-client run` returns `78` for an unreachable server and `79`
+for an invalid config; `meshly-core-client run --status` and the server's
+top-level `--status` keep working as deprecated aliases of `status --json` and
 `status --offline`, with one line on stderr; both go away at the next minor.
+
+### Client startup contract
+
+Startup depends on **one** thing: whether the client can reach its control
+plane. It never depends on a group, a login, or any service table.
+
+- The startup path reads only the identity path, the server target and the
+  logging level. `[[join]]`, `group_token`, `[[expose]]`, `[[static]]`,
+  `[[ssh]]`, `[[consume]]` and `[[ssh_forward]]` are never consulted to decide
+  whether the process starts.
+- With no config file at all, `run` writes the shipped template and starts with
+  it. The template is an empty, valid config.
+- The gate is discovery resolution + endpoint bind + one control-ALPN probe
+  (connect, then close without sending `Hello`: no session, no quota, no audit
+  entry). Failure is `ServerUnreachable` → exit 78.
+- A config with no group at all is valid. Provider services then need an
+  explicit `shared_secret` and are reachable by direct node-to-node dial only
+  (`provider_groups` is empty, so nothing is registered with the server).
+- Consumers (`[[consume]]` / `[[ssh_forward]]`) require a control session. In a
+  group-less config they are reported as `deferred` and no local listener is
+  bound; provider handlers are always mounted and dial their local backend only
+  after a peer's handshake succeeds.
+- Configuration errors (`79`) are field-level: an all-commented config is
+  valid, not "not ready".
 
 ## Library targets and the embedding API
 
@@ -436,9 +458,13 @@ bridge):
   another copy: the frame order is shared with the consumer half
   (`client_hmac_handshake`) and the server's relay leg
   (`relay_open_handshake`).
-- `[[expose]]` and `[[static]]` accept an optional `uuid`. It is **not** a name:
-  it does not occupy the shared service-name namespace, and an entry without it
-  stays group-only. `[[ssh]]` has no `uuid` (v1 does not publish SSH).
+- `[[expose]]` / `[[static]]` have no `uuid` field: public HTTP publishing is
+  disabled until the public identity is designed per service (see
+  [`public-http.md`](public-http.md), "Open issue"). A provider service with no
+  joined group is direct-only and requires an explicit `shared_secret`.
+- No group is not the legacy group: `join_names()` is empty for a group-less
+  config and `"default"` only for a legacy `group_token`. Never collapse the
+  two.
 
 ## Groups
 

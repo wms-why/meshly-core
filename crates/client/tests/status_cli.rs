@@ -77,7 +77,7 @@ fn unreachable_config(home: &Path) -> PathBuf {
 }
 
 #[test]
-fn unreachable_server_reports_degraded_json() {
+fn unreachable_server_exits_78() {
     let home = temp_home();
     let config = unreachable_config(home.path());
     let out = cli(
@@ -93,15 +93,16 @@ fn unreachable_server_reports_degraded_json() {
         home.path(),
     );
 
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    let doc: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("stdout is a JSON document");
-    assert_eq!(doc["healthy"], false, "{doc}");
-    assert!(doc["state"].is_string(), "state must be present: {doc}");
-    assert_eq!(doc["schema"], 1, "{doc}");
-    assert_eq!(doc["source"], "probe", "{doc}");
-    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"), "{doc}");
-    assert_eq!(doc["config_path"], config.display().to_string(), "{doc}");
+    assert_eq!(out.status.code(), Some(78), "stderr: {}", stderr(&out));
+    assert!(
+        out.stdout.is_empty(),
+        "no document on an unreachable server"
+    );
+    assert!(
+        stderr(&out).contains("unreachable"),
+        "stderr should say the server was unreachable: {}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -170,18 +171,36 @@ fn missing_state_file_is_an_error_not_a_silent_probe() {
 }
 
 #[test]
-fn config_that_is_not_filled_in_exits_78() {
+fn invalid_config_exits_79_without_retry() {
     let home = temp_home();
-    let config = home.path().join("empty.toml");
-    // Valid TOML, but the validator reports "config defines no ...", which the
-    // supervisor contract maps to EX_CONFIG.
-    std::fs::write(&config, "").expect("write empty config");
+    let config = home.path().join("broken.toml");
+    std::fs::write(&config, "this is [not toml").expect("write broken config");
 
     let out = cli(
         &["status", "-c", config.to_str().unwrap(), "--json"],
         home.path(),
     );
-    assert_eq!(out.status.code(), Some(78), "stderr: {}", stderr(&out));
+    assert_eq!(out.status.code(), Some(79), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn empty_template_config_is_valid_and_starts() {
+    let home = temp_home();
+    let config = home.path().join("empty.toml");
+    std::fs::write(&config, "").expect("write empty config");
+
+    // No state file yet: the hard error is "no state file", not "invalid
+    // config". This pins the empty template as accepted.
+    let out = cli(
+        &["status", "-c", config.to_str().unwrap(), "--json"],
+        home.path(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no client state file"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -200,15 +219,17 @@ fn run_status_is_deprecated_but_still_reports() {
         home.path(),
     );
 
-    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(out.status.code(), Some(78), "stderr: {}", stderr(&out));
     assert!(
         stderr(&out).contains("deprecated"),
         "the old spelling must say so on stderr: {}",
         stderr(&out)
     );
-    let doc: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("--status still prints the JSON document");
-    assert_eq!(doc["healthy"], false, "{doc}");
+    assert!(
+        stderr(&out).contains("unreachable"),
+        "the unreachable startup error is reported: {}",
+        stderr(&out)
+    );
 }
 
 #[test]

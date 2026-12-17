@@ -15,10 +15,6 @@ pub mod auth;
 /// `Cli::try_parse_from` is testable without running an engine.
 #[cfg(feature = "cli")]
 pub mod cli;
-/// `meshly server {set,reset,status,trust}`: which control plane to dial, and
-/// whether a changed discovery fingerprint is accepted.
-#[cfg(feature = "cli")]
-pub mod control_plane;
 /// Config discovery (`client.toml` lookup order) and the `config init` template.
 pub mod config;
 /// Consumer engine internals, needed by the cross-crate end-to-end suites.
@@ -28,6 +24,10 @@ pub mod consume;
 /// loop, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod control_client;
+/// `meshly server {set,reset,status,trust}`: which control plane to dial, and
+/// whether a changed discovery fingerprint is accepted.
+#[cfg(feature = "cli")]
+pub mod control_plane;
 /// Control-plane resolution: discovery fetch, trust gate, `server-cache.json`
 /// and the offline fallback.
 ///
@@ -39,13 +39,13 @@ pub mod expose;
 #[cfg(feature = "cli")]
 pub mod import;
 pub mod pair;
+/// Reading and writing `client.toml` without dropping what it already holds.
+#[cfg(feature = "cli")]
+pub mod profile;
 /// Provider helpers (the shared per-connection stream loop), needed by the
 /// cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod provider;
-/// Reading and writing `client.toml` without dropping what it already holds.
-#[cfg(feature = "cli")]
-pub mod profile;
 /// SSH provider handler, needed by the cross-crate end-to-end suites.
 #[doc(hidden)]
 pub mod ssh;
@@ -70,15 +70,15 @@ pub use control_client::{
     register_with_server, register_with_server_with_config_edit, send_config_edit_state,
     subscribe_on,
 };
+pub use discovery::{DiscoveryOptions, ResolutionSource, ResolvedControlPlane};
 pub use meshly_core_common::config_edit::{
-    CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_MAX_OPS, CONFIG_EDIT_MAX_PAYLOAD_BYTES,
-    ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
-    ConfigEditResult, ConfigEditState, validate_payload_envelope,
+    CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_MAX_OPS, CONFIG_EDIT_MAX_PAYLOAD_BYTES, ConfigEdit,
+    ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse, ConfigEditResult,
+    ConfigEditState, validate_payload_envelope,
 };
-pub use pair::{PairError, PairingPayload, decode};
 #[cfg(feature = "pair-image")]
 pub use pair::decode_image;
-pub use discovery::{DiscoveryOptions, ResolutionSource, ResolvedControlPlane};
+pub use pair::{PairError, PairingPayload, decode};
 pub use status::{
     ConsumerState, ConsumerStatus, ControlState, ControlStatus, GroupStatus, PeerServiceStatus,
     PeerStatus, PublisherState, PublisherStatus, RuntimeSnapshot, RuntimeStatus,
@@ -476,15 +476,53 @@ struct Groups {
     status: Arc<RuntimeStatus>,
 }
 
+/// Startup gate: the engine may run only if the control plane answers on the
+/// control ALPN. This opens one connection and closes it without sending
+/// `Hello`, so it creates no session, consumes no quota and writes no audit
+/// entry.
+fn server_unreachable(err: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(ServerUnreachable(err.into()))
+}
+
+/// Marker error for "the control plane could not be reached at startup".
+///
+/// The CLI maps this to exit code 78 (transient, a supervisor retries) and
+/// keeps it distinct from a bad config (79, never retried) and a runtime
+/// crash (1).
+#[derive(Debug, thiserror::Error)]
+#[error("control plane unreachable: {0}")]
+pub struct ServerUnreachable(#[source] anyhow::Error);
+
+/// Whether `err` (or anything in its context chain) is a startup
+/// control-plane reachability failure.
+pub fn is_server_unreachable(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<ServerUnreachable>().is_some())
+}
+
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn probe_control_plane(endpoint: &Endpoint, server_addr: &EndpointAddr) -> Result<()> {
+    let alpn = alpn_control();
+    let connect = endpoint.connect(server_addr.clone(), &alpn);
+    match tokio::time::timeout(STARTUP_PROBE_TIMEOUT, connect).await {
+        Ok(Ok(conn)) => {
+            conn.close(0u32.into(), b"startup-probe");
+            Ok(())
+        }
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context("connect to server")),
+        Err(_) => Err(anyhow::anyhow!("timed out connecting to server")),
+    }
+}
+
 /// Derive the group credentials and build the state every group needs.
 ///
 /// One shared handle per joined group: the control loop owns the live session,
-/// and that group's consumers subscribe over it.
+/// and that group's consumers subscribe over it. A config with no group is
+/// valid: the engine starts (the control plane is the only startup gate),
+/// exposes direct-only services and waits.
 async fn init_groups(config: &ClientConfig) -> Result<Groups> {
     let joined = config.group_credentials();
-    if joined.is_empty() {
-        anyhow::bail!("client config has neither [[join]] nor a legacy group_token");
-    }
 
     let mut credentials = HashMap::new();
     let mut scope_keys = HashMap::new();
@@ -548,41 +586,11 @@ async fn register_providers(
     server_node_id: EndpointId,
 ) -> Result<Providers> {
     let mut registrations: HashMap<String, Vec<ServiceRegistration>> = HashMap::new();
-    let mut publishes: HashMap<String, Vec<PublishRequest>> = HashMap::new();
+    let publishes: HashMap<String, Vec<PublishRequest>> = HashMap::new();
 
-    // Public endpoints: every `[[expose]]` / `[[static]]` that carries a
-    // `uuid`. The uuid is a request, not a grant — the server decides
-    // (v1 has no allow-list, but it still rejects collisions and non-owners).
-    //
-    // A uuid is globally unique on the server, so a service exposed to
-    // several groups publishes through the **first** group only; the public
-    // HTTP ingress resolves the uuid to whatever provider registered it
-    // there.
-    for (service, uuid, declared_groups) in config
-        .expose
-        .iter()
-        .map(|e| (e.name.clone(), e.uuid.clone(), e.groups.as_slice()))
-        .chain(
-            config
-                .static_services
-                .iter()
-                .map(|s| (s.name.clone(), s.uuid.clone(), s.groups.as_slice())),
-        )
-    {
-        let Some(uuid) = uuid else { continue };
-        groups.status.describe_publisher(&service, &uuid).await;
-        let target = config.provider_groups(declared_groups);
-        let Some(first) = target.first() else {
-            continue;
-        };
-        publishes
-            .entry(first.clone())
-            .or_default()
-            .push(PublishRequest {
-                service: service.clone(),
-                uuid,
-            });
-    }
+    // Public endpoints: uuid publish was removed together with the `uuid`
+    // schema field. The server-side publish protocol is kept for a future
+    // per-service public identity (see docs/public-http.md, "Open issue").
 
     // Build the router with per-service handlers (registered up front).
     // Register a handler for the control ALPN so the server's heartbeats
@@ -624,7 +632,7 @@ async fn register_providers(
             local_addr: e.local_addr,
             accepted_secrets: accepted,
             server_node_id,
-            public: e.uuid.is_some(),
+            public: false,
         });
         let alpn = meshly_core_common::alpn::alpn_for_service(&e.name)?;
         router_builder = router_builder.accept(alpn, expose::ExposeHandler { spec });
@@ -649,7 +657,7 @@ async fn register_providers(
             allow_directory_listing: s.allow_directory_listing,
             accepted_secrets: accepted,
             server_node_id,
-            public: s.uuid.is_some(),
+            public: false,
         });
         let alpn = meshly_core_common::alpn::alpn_for_service(&s.name)?;
         router_builder = router_builder.accept(alpn, static_http::StaticHandler { spec });
@@ -819,6 +827,38 @@ async fn spawn_consumers(
         }));
 
     let mut tasks: JoinSet<()> = JoinSet::new();
+
+    // No control session exists without a joined group. Consumers are gated on
+    // a session: in a group-less config they are not started at all (no local
+    // listener), only reported as deferred.
+    if groups.controls.is_empty() {
+        for c in &config.consume {
+            groups.status.describe_consumer(&c.name, "tcp").await;
+            groups
+                .status
+                .set_consumer_state(
+                    &c.name,
+                    crate::status::ConsumerState::Deferred,
+                    None,
+                    Some("not started: no control session (add [[join]] or sign in)"),
+                )
+                .await;
+        }
+        for s in &config.ssh_forward {
+            groups.status.describe_consumer(&s.name, "ssh").await;
+            groups
+                .status
+                .set_consumer_state(
+                    &s.name,
+                    crate::status::ConsumerState::Deferred,
+                    None,
+                    Some("not started: no control session (add [[join]] or sign in)"),
+                )
+                .await;
+        }
+        return Ok(tasks);
+    }
+
     for entry in entries {
         let group_name = config.consumer_group(entry.group).ok_or_else(|| {
             anyhow::anyhow!("{} {:?}: no group resolved", entry.table, entry.name)
@@ -948,9 +988,9 @@ impl EndpointNetworkMode {
     fn relay_mode(&self) -> Option<iroh::RelayMode> {
         match self {
             Self::PublicN0 => None,
-            Self::CustomRelay(relay) => Some(iroh::RelayMode::Custom(iroh::RelayMap::from(
-                relay.clone(),
-            ))),
+            Self::CustomRelay(relay) => {
+                Some(iroh::RelayMode::Custom(iroh::RelayMap::from(relay.clone())))
+            }
         }
     }
 
@@ -988,6 +1028,10 @@ async fn run_inner(
 ) -> Result<()> {
     let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
+    if cancel.is_cancelled() {
+        emit(&events, ClientEvent::Phase(ClientPhase::Stopped));
+        return Ok(());
+    }
 
     let (secret_key, node_id, identity_file) =
         load_identity_for_client(config.common.identity_path.as_deref())?;
@@ -1003,7 +1047,7 @@ async fn run_inner(
         Some(options) => crate::discovery::resolve_with(&target, &options).await,
         None => crate::discovery::resolve(&target).await,
     }
-    .context("resolve the control plane")?;
+    .map_err(|e| server_unreachable(e.context("resolve the control plane")))?;
     let server_node_id = control_plane.endpoint_id()?;
     let server_addr = control_plane.endpoint_addr()?;
     info!(
@@ -1043,7 +1087,13 @@ async fn run_inner(
     let endpoint = endpoint_builder
         .bind()
         .await
-        .context("bind Iroh endpoint")?;
+        .map_err(|e| server_unreachable(anyhow::Error::new(e).context("bind Iroh endpoint")))?;
+
+    // The only startup gate: can this host reach its control plane? No group,
+    // login, expose or consume section is consulted here.
+    probe_control_plane(&endpoint, &server_addr)
+        .await
+        .map_err(|e| server_unreachable(e.context("probe the control plane")))?;
 
     let Providers {
         router,
@@ -1225,9 +1275,7 @@ fn command_config_edit_error(
 /// any live session (so an old server answers `capability_unsupported`
 /// without waiting), then to the first group so the existing bounded
 /// connection wait can apply.
-async fn select_config_edit_control(
-    controls: &[Arc<GroupControl>],
-) -> Option<Arc<GroupControl>> {
+async fn select_config_edit_control(controls: &[Arc<GroupControl>]) -> Option<Arc<GroupControl>> {
     let mut fallback = None;
     for control in controls {
         if control.wait_connection(Duration::ZERO).await.is_some() {
@@ -1625,11 +1673,11 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "discovery")]
     async fn background_discovery_refresh_updates_the_shared_address_and_status() {
+        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
         use meshly_core_common::discovery::{
             CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryServerEntry,
             ServerCache, ServerCacheEntry,
         };
-        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
 
         let server_key = iroh::SecretKey::from_bytes(&[21u8; 32]);
         let server_id = meshly_core_common::canonical_node_id(&server_key.public());
@@ -1723,5 +1771,4 @@ mod tests {
         assert!(matches!(mode, EndpointNetworkMode::PublicN0));
         assert!(mode.relay_mode().is_none());
     }
-
 }

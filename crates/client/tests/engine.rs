@@ -1,23 +1,56 @@
 //! Engine-level tests for the embeddable client.
 //!
-//! These bind a real Iroh endpoint on loopback/UDP but never touch the
-//! control plane: the config has no reachable server, so the control loop
-//! just retries in the background. That is exactly the state we cancel from.
+//! These bind a real Iroh endpoint on loopback/UDP and dial a local probe
+//! server for the startup reachability gate; the control plane itself never
+//! answers `Hello`, so the control loop stays in its pre-registration states.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::Endpoint;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use meshly_core_client::{
-    CancellationToken, ClientEvent, ClientPhase, ControlState, RuntimeSnapshot, run,
+    CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState, RuntimeSnapshot,
+    is_server_unreachable, run_with_address_lookup,
 };
-use meshly_core_common::config::ClientConfig;
+use meshly_core_common::alpn::alpn_control;
+use meshly_core_common::config::{ClientConfig, ConsumeConfig};
 use tokio::sync::mpsc;
 
+/// Accepts the startup probe connection and holds it until the client closes.
+#[derive(Debug)]
+struct ProbeServer;
+
+impl ProtocolHandler for ProbeServer {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let _ = conn.closed().await;
+        Ok(())
+    }
+}
+
+/// Spawn an endpoint that answers the control ALPN well enough for the
+/// startup reachability probe (connect + close, no `Hello`).
+async fn spawn_probe_server(
+    dir: &tempfile::TempDir,
+    lookup: &Arc<MemoryLookup>,
+) -> (Endpoint, Router) {
+    meshly_core_test_support::test_provider_in_lookup(
+        dir.path(),
+        alpn_control(),
+        Arc::new(ProbeServer),
+        lookup.clone(),
+    )
+    .await
+    .expect("spawn probe server")
+}
+
 /// A client config with no services and its own freshly generated identity.
-fn test_config(dir: &tempfile::TempDir) -> ClientConfig {
+fn test_config(dir: &tempfile::TempDir, server_node_id: &str) -> ClientConfig {
     let identity_path = dir.path().join("identity.key");
-    let server = iroh::SecretKey::generate().public().to_string();
     ClientConfig {
-        server_node_id: Some(server),
+        server_node_id: Some(server_node_id.to_string()),
         group_token: Some("test-group-token".to_string()),
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(identity_path),
@@ -30,11 +63,14 @@ fn test_config(dir: &tempfile::TempDir) -> ClientConfig {
 #[tokio::test]
 async fn run_emits_phase_and_status_then_stops_on_cancel() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = test_config(&dir);
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+    let cfg = test_config(&dir, &server.id().to_string());
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run(cfg, cancel.clone(), tx));
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
 
     // Starting → EndpointBound is the proof the config started successfully.
     let mut phase_started = false;
@@ -84,20 +120,40 @@ async fn run_emits_phase_and_status_then_stops_on_cancel() {
     // Stopping/Stopped go through `try_send`, so they are best-effort: drain
     // whatever is left without asserting on it.
     while rx.try_recv().is_ok() {}
+    router.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn unreachable_control_plane_fails_startup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = test_config(&dir, &iroh::SecretKey::generate().public().to_string());
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+    )
+    .await
+    .expect("unreachable server fails startup promptly")
+    .expect_err("startup must fail when the control plane is unreachable");
+    assert!(is_server_unreachable(&err), "{err:#}");
 }
 
 #[tokio::test]
 async fn pre_cancelled_token_returns_promptly() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cfg = test_config(&dir);
+    let cfg = test_config(&dir, &iroh::SecretKey::generate().public().to_string());
 
     let (tx, mut rx) = mpsc::channel(8);
     let cancel = CancellationToken::new();
     cancel.cancel();
 
-    let outcome = tokio::time::timeout(Duration::from_secs(20), run(cfg, cancel, tx))
-        .await
-        .expect("run returned promptly for a pre-cancelled token");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+    )
+    .await
+    .expect("run returned promptly for a pre-cancelled token");
     outcome.expect("run returned Ok");
 
     // The initial snapshot is best-effort here: `run` observes an
@@ -121,6 +177,70 @@ group_token = "t"
     assert!(format!("{err}").contains("group"), "got: {err}");
 }
 
+/// The startup contract: a config with no group, no login and no provider
+/// section still starts and reports healthy once the control plane is
+/// reachable. Consumers are deferred (no local listener) without a session.
+#[tokio::test]
+async fn group_less_config_starts_and_defers_consumers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "probe".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("group-less config is valid");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap)) if snap.consumers.contains_key("probe") => {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before reporting status"),
+            }
+        }
+    })
+    .await
+    .expect("zero-group engine reported status");
+    assert!(snapshot.groups.is_empty());
+    assert!(
+        meshly_core_client::status::is_healthy(&snapshot),
+        "{snapshot:?}"
+    );
+    let consumer = &snapshot.consumers["probe"];
+    assert_eq!(consumer.state, ConsumerState::Deferred);
+    assert!(
+        consumer.local_addr.is_none(),
+        "no listener binds without a session"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+    router.shutdown().await.ok();
+}
+
 /// A client joining two groups describes both in the snapshot, and never
 /// leaks a password or a full scope key.
 #[tokio::test]
@@ -128,7 +248,10 @@ async fn multi_group_config_reports_every_group_without_secrets() {
     use meshly_core_common::config::{CommonConfig, JoinGroupConfig};
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut cfg = test_config(&dir);
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+    let mut cfg = test_config(&dir, &server.id().to_string());
     cfg.group_token = None;
     cfg.join = vec![
         JoinGroupConfig {
@@ -147,7 +270,7 @@ async fn multi_group_config_reports_every_group_without_secrets() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run(cfg, cancel.clone(), tx));
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -194,6 +317,7 @@ async fn multi_group_config_reports_every_group_without_secrets() {
         .expect("run task did not panic")
         .expect("run returned Ok");
     while rx.try_recv().is_ok() {}
+    router.shutdown().await.ok();
 }
 
 fn assert_status_is_initial(snap: &RuntimeSnapshot) {

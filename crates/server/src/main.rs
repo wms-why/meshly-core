@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::config::{EXIT_CONFIG_NOT_READY, ServerConfig};
+use meshly_core_common::config::{ConfigError, EXIT_NOT_READY, ServerConfig};
 use meshly_core_common::license::{LicenseState, ServerMode};
 use meshly_core_common::policy::Capability;
 use meshly_core_server::cli::{Cli, Command, CtlAction, LicenseAction, PolicyAction};
@@ -618,18 +618,18 @@ fn read_password_stdin() -> Result<String> {
 /// `status --offline`: the resolved-config document, built the way startup
 /// builds its state and policy, with `pid: null` and `source: "offline"`.
 ///
-/// Exit codes: 78 when there is no usable config yet (the code the client uses
-/// for that state), 1 when the licence makes the server unhealthy, else 0.
+/// Exit codes: 78 when the config file is missing (the code a supervisor
+/// retries on), 1 when the licence makes the server unhealthy, else 0.
 fn run_status_offline(config_path: &Path, compact: bool) -> Result<ExitCode> {
     let cfg = match ServerConfig::load(config_path) {
         Ok(cfg) => cfg,
-        Err(e) if e.is_not_ready() => {
+        Err(ConfigError::Io { .. }) => {
             eprintln!(
-                "meshly-core-server: no usable config at {} ({e}); \
+                "meshly-core-server: no usable config at {}; \
                  `status --offline` needs a server.toml",
                 config_path.display()
             );
-            return Ok(ExitCode::from(EXIT_CONFIG_NOT_READY));
+            return Ok(ExitCode::from(EXIT_NOT_READY));
         }
         Err(e) => {
             let err =

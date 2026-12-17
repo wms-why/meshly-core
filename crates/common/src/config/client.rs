@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use super::{CommonConfig, ConfigError, GroupCredential, LEGACY_GROUP_NAME, REDACTED};
 use crate::alpn::{alpn_for_service, validate_service_name};
 use crate::discovery::{normalize_node_id, normalize_server_url, validate_relay_url};
-use crate::uuid::{redact_public_uuid, validate_public_uuid};
 
 /// Client-side: one node group this client joins.
 ///
@@ -58,16 +57,12 @@ pub struct ExposeConfig {
     /// Empty means "the only joined group" (the single-group shorthand).
     /// Multi-group configs must name groups explicitly, or use `["*"]` to
     /// expose to every joined group. `"*"` may not be mixed with names.
+    ///
+    /// A config with no group at all (no `[[join]]`, no `group_token`) is a
+    /// direct-node-to-node provider: `shared_secret` is required and the
+    /// service is dialed by NodeID + service name, never registered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
-    /// Publish this service as `https://{uuid}.{server base domain}`.
-    ///
-    /// Absent means "group-only": the HMAC handshake is the only way in.
-    /// Present means the server may relay visitor HTTP requests to this
-    /// service after checking that the caller really is the configured
-    /// server NodeID (see `AuthRelay`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uuid: Option<String>,
 }
 
 /// Client-side: an HTTP static file service to publish to the group.
@@ -93,10 +88,6 @@ pub struct StaticConfig {
     /// Groups this service is visible to; see [`ExposeConfig::groups`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
-    /// Publish this service as `https://{uuid}.{server base domain}`.
-    /// Same semantics as [`ExposeConfig::uuid`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uuid: Option<String>,
 }
 
 /// Client-side: a remote service to subscribe to and expose locally.
@@ -222,7 +213,6 @@ impl std::fmt::Debug for ExposeConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("groups", &self.groups)
-            .field("uuid", &self.uuid.as_deref().map(redact_public_uuid))
             .finish()
     }
 }
@@ -238,7 +228,6 @@ impl std::fmt::Debug for StaticConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("groups", &self.groups)
-            .field("uuid", &self.uuid.as_deref().map(redact_public_uuid))
             .finish()
     }
 }
@@ -587,15 +576,25 @@ impl ClientConfig {
         if has_star && groups.len() > 1 {
             return Err("`groups` must not mix \"*\" with concrete group names".into());
         }
+        let names = self.join_names();
+        if names.is_empty() {
+            // No group at all: direct node-to-node provider, no registration.
+            if groups.is_empty() {
+                return Ok(names);
+            }
+            return Err(format!(
+                "`groups` references {groups:?}, but this config joins no group \
+                 (add [[join]] or a legacy group_token)"
+            ));
+        }
         if self.join.is_empty() {
             if has_star || groups.is_empty() {
-                return Ok(vec![LEGACY_GROUP_NAME.to_string()]);
+                return Ok(names);
             }
             return Err(format!(
                 "`groups` references {groups:?}, but a legacy group_token config has no [[join]] groups"
             ));
         }
-        let names = self.join_names();
         if has_star {
             return Ok(names);
         }
@@ -620,22 +619,32 @@ impl ClientConfig {
         Ok(groups.to_vec())
     }
 
-    fn resolve_consumer_group(&self, group: Option<&str>) -> Result<String, String> {
+    fn resolve_consumer_group(&self, group: Option<&str>) -> Result<Option<String>, String> {
         if self.join.is_empty() {
+            if self.group_token.is_none() {
+                // No group: consumers are not started until a control session
+                // exists (login account group or a future [[join]]).
+                if group.is_some() {
+                    return Err(format!(
+                        "`group` is {group:?}, but this config joins no group"
+                    ));
+                }
+                return Ok(None);
+            }
             if group.is_some() {
                 return Err(format!(
                     "`group` is {group:?}, but a legacy group_token config has no [[join]] groups"
                 ));
             }
-            return Ok(LEGACY_GROUP_NAME.to_string());
+            return Ok(Some(LEGACY_GROUP_NAME.to_string()));
         }
         let names = self.join_names();
         match group {
-            None if names.len() == 1 => Ok(names.into_iter().next().expect("non-empty")),
+            None if names.len() == 1 => Ok(names.into_iter().next()),
             None => Err("`group` is required when the client joins more than one group".into()),
             Some(g) => {
                 if names.iter().any(|n| n == g) {
-                    Ok(g.to_string())
+                    Ok(Some(g.to_string()))
                 } else {
                     Err(format!(
                         "`group` references {g:?}, which is not declared in [[join]] \
@@ -666,31 +675,17 @@ impl ClientConfig {
 
     /// Validate a client config.
     ///
+    /// Validation is **field-level only**: an empty config (the shipped
+    /// template, every section commented out) is valid and starts the engine,
+    /// which then only needs its control plane to be reachable. Startup never
+    /// depends on a group, a login, or any service table being filled in.
+    ///
     /// Server-only sections never reach here: `deny_unknown_fields` rejects
     /// them at parse time. What is left is the client contract — one group
     /// source, unique service names across every provider table, and sane
     /// per-service options.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let v = |s: String| ConfigError::Validate(s);
-
-        // An all-commented file (the template `config init` writes) is not
-        // *wrong*, just not filled in yet. The message has to keep this exact
-        // prefix: `ConfigError::is_not_ready()` keys on it to exit with
-        // `EXIT_CONFIG_NOT_READY` instead of looking like a crash.
-        if self.group_token.is_none()
-            && self.join.is_empty()
-            && self.expose.is_empty()
-            && self.static_services.is_empty()
-            && self.ssh.is_empty()
-            && self.consume.is_empty()
-            && self.ssh_forward.is_empty()
-        {
-            return Err(v(
-                "config defines no group_token, [[join]], [[expose]], [[static]], [[ssh]], \
-                 [[consume]], or [[ssh_forward]] sections"
-                    .into(),
-            ));
-        }
 
         self.validate_sections()?;
 
@@ -703,8 +698,7 @@ impl ClientConfig {
         Ok(())
     }
 
-    /// The per-section client rules, split out so [`ClientConfig::validate`]
-    /// can answer "is this file even filled in?" first.
+    /// The per-section client rules.
     fn validate_sections(&self) -> Result<(), ConfigError> {
         let v = |s: String| ConfigError::Validate(s);
 
@@ -716,11 +710,7 @@ impl ClientConfig {
                  use `[[join]]` (name + password) or the legacy `group_token`, not both"
                 .into()));
         }
-        if self.join.is_empty() {
-            let token = self
-                .group_token
-                .as_ref()
-                .ok_or_else(|| v("client config missing group_token or [[join]]".into()))?;
+        if let Some(token) = self.group_token.as_deref() {
             if token.is_empty() {
                 return Err(v("group_token is empty".into()));
             }
@@ -744,9 +734,9 @@ impl ClientConfig {
                 )));
             }
         }
-        // A legacy config has no `data_key`, so every service must carry an
-        // explicit `shared_secret` exactly as before groups existed.
-        let secret_required = self.join.is_empty();
+        // A legacy config (or a group-less config) has no `data_key`, so
+        // every service must carry an explicit `shared_secret`.
+        let secret_required = self.group_credentials().iter().all(|c| c.is_legacy());
 
         // Every client-side table publishes into the same ALPN namespace
         // (`meshly-core/<name>`), so a name may be declared at most once
@@ -864,31 +854,9 @@ impl ClientConfig {
             .map_err(v)?;
         }
 
-        // Public uuids: canonical v4 shape, and unique within the client.
-        // Two services mapping to one uuid would make the server's reverse
-        // lookup ambiguous; the server rejects the second publish, but
-        // catching it here makes the failure obvious before we dial.
-        let mut seen_uuid: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        for (table, name, uuid) in self
-            .expose
-            .iter()
-            .map(|e| ("expose", e.name.as_str(), e.uuid.as_deref()))
-            .chain(
-                self.static_services
-                    .iter()
-                    .map(|s| ("static", s.name.as_str(), s.uuid.as_deref())),
-            )
-        {
-            let Some(uuid) = uuid else { continue };
-            validate_public_uuid(uuid)
-                .map_err(|err| v(format!("{table} {name:?}: uuid {uuid:?}: {err}")))?;
-            if let Some(prev) = seen_uuid.insert(uuid, name) {
-                return Err(v(format!(
-                    "duplicate uuid {uuid:?}: declared for both {prev:?} and {name:?}"
-                )));
-            }
-        }
-
+        // Public HTTP publish is disabled until the public identity is
+        // designed per service. `uuid` is intentionally absent from the
+        // schema (see docs/public-http.md, "Open issue").
         Ok(())
     }
 
@@ -1031,12 +999,16 @@ impl ClientConfig {
 
     /// Names of the groups this client joins, in config order.
     ///
-    /// Legacy single-token configs report [`LEGACY_GROUP_NAME`].
+    /// A legacy single-token config reports [`LEGACY_GROUP_NAME`]. A config
+    /// that joins no group at all reports an empty list — "no group" is not a
+    /// synonym for the legacy group.
     pub fn join_names(&self) -> Vec<String> {
-        if self.join.is_empty() {
+        if !self.join.is_empty() {
+            self.join.iter().map(|j| j.name.clone()).collect()
+        } else if self.group_token.is_some() {
             vec![LEGACY_GROUP_NAME.to_string()]
         } else {
-            self.join.iter().map(|j| j.name.clone()).collect()
+            Vec::new()
         }
     }
 
@@ -1069,11 +1041,14 @@ impl ClientConfig {
     /// list.
     pub fn provider_groups(&self, declared: &[String]) -> Vec<String> {
         let names = self.join_names();
+        if names.is_empty() {
+            return Vec::new();
+        }
         if declared.iter().any(|g| g == "*") {
             return names;
         }
         if declared.is_empty() {
-            return if self.join.is_empty() || names.len() == 1 {
+            return if names.len() == 1 {
                 names
             } else {
                 // Invalid config, but never silently expose to nobody.
@@ -1090,18 +1065,10 @@ impl ClientConfig {
     /// Resolve `group` on a consumer table (`[[consume]]` /
     /// `[[ssh_forward]]`).
     ///
-    /// Assumes [`ClientConfig::validate`] passed.
+    /// `None` means the entry is not bound to a group yet (a group-less config
+    /// whose consumer only starts once a control session exists).
     pub fn consumer_group(&self, declared: Option<&str>) -> Option<String> {
-        if self.join.is_empty() {
-            return Some(LEGACY_GROUP_NAME.to_string());
-        }
-        let names = self.join_names();
-        match declared {
-            Some(g) if names.iter().any(|n| n == g) => Some(g.to_string()),
-            Some(_) => None,
-            None if names.len() == 1 => names.into_iter().next(),
-            None => None,
-        }
+        self.resolve_consumer_group(declared).ok().flatten()
     }
 }
 
@@ -1410,10 +1377,14 @@ name = "ssh"
 local_addr = "127.0.0.1:22"
 shared_secret = "a"
 "#;
-        let cfg = ClientConfig::load_from_str(cfg).expect("official default needs no server_node_id");
+        let cfg =
+            ClientConfig::load_from_str(cfg).expect("official default needs no server_node_id");
         let target = cfg.resolved_server_target();
         assert_eq!(target.mode, ServerTargetMode::Official);
-        assert_eq!(target.url.as_deref(), Some(crate::defaults::DEFAULT_SERVER_URL));
+        assert_eq!(
+            target.url.as_deref(),
+            Some(crate::defaults::DEFAULT_SERVER_URL)
+        );
         assert_eq!(target.node_id, None);
     }
 
@@ -1436,18 +1407,36 @@ shared_secret = "a"
     }
 
     #[test]
-    fn rejects_client_missing_group_token() {
-        let bad = r#"
+    fn group_less_expose_with_explicit_secret_starts_direct_only() {
+        let cfg = ClientConfig::load_from_str(
+            r#"
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 
 [[expose]]
 name = "ssh"
 local_addr = "127.0.0.1:22"
 shared_secret = "a"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.join_names().is_empty());
+        assert!(cfg.provider_groups(&cfg.expose[0].groups).is_empty());
+    }
+
+    #[test]
+    fn group_less_expose_without_secret_is_a_config_error() {
+        let bad = r#"
+server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+
+[[expose]]
+name = "ssh"
+local_addr = "127.0.0.1:22"
 "#;
         let err = ClientConfig::load_from_str(bad).unwrap_err();
         match err {
-            ConfigError::Validate(s) => assert!(s.contains("group_token")),
+            ConfigError::Validate(s) => {
+                assert!(s.contains("shared_secret is required"), "{s}")
+            }
             other => panic!("expected validate error, got {other:?}"),
         }
     }
@@ -1486,25 +1475,22 @@ name = "remote-only-service"
 local_bind = "127.0.0.1:9000"
 shared_secret = "s"
 "#;
-        let cfg = ClientConfig::load_from_str(cfg_str).expect("consume of unknown peer svc is valid");
+        let cfg =
+            ClientConfig::load_from_str(cfg_str).expect("consume of unknown peer svc is valid");
         assert_eq!(cfg.consume.len(), 1);
         assert_eq!(cfg.consume[0].name, "remote-only-service");
     }
 
     // -- the whole-file contract -------------------------------------------
 
-    /// Every line of the shipped template is commented out, so it deserializes
-    /// to `ClientConfig::default()`. `validate()` has to say so in the words
-    /// `ConfigError::is_not_ready()` looks for, or `meshly-core-client run`
-    /// would report a broken config instead of exiting 78.
+    /// The shipped template is commented out, so it deserializes to
+    /// `ClientConfig::default()` — which is now a valid config: startup only
+    /// needs a reachable control plane, not a group or a service.
     #[test]
-    fn empty_client_config_is_not_ready() {
+    fn empty_client_config_is_valid_and_group_less() {
         let cfg: ClientConfig = toml::from_str("").unwrap();
-        assert_eq!(cfg.join_names(), vec![LEGACY_GROUP_NAME.to_string()]);
-        let err = cfg.validate().unwrap_err();
-        assert!(matches!(err, ConfigError::Validate(_)), "{err:?}");
-        assert!(err.to_string().contains("config defines no "), "{err}");
-        assert!(err.is_not_ready(), "{err}");
+        assert!(cfg.join_names().is_empty());
+        cfg.validate().expect("an empty config starts");
     }
 
     #[test]
@@ -1543,7 +1529,10 @@ local_addr = "127.0.0.1:8080"
 shared_secret = "s"
 "#;
         for (key, section) in [
-            ("group", "[[group]]\nname = \"homelab\"\ngroup_token = \"tok\""),
+            (
+                "group",
+                "[[group]]\nname = \"homelab\"\ngroup_token = \"tok\"",
+            ),
             ("groups", "[groups]\nallow_adhoc = true"),
             (
                 "heartbeat",
@@ -1610,37 +1599,6 @@ shared_secret = "consumer-secret"
     }
 
     #[test]
-    fn public_uuids_are_redacted_from_debug() {
-        let cfg = ClientConfig::load_from_str(
-            r#"
-server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
-group_token = "tok"
-
-[[expose]]
-name = "nas"
-local_addr = "127.0.0.1:8080"
-shared_secret = "s"
-uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
-
-[[static]]
-name = "site"
-root_dir = "/tmp"
-shared_secret = "s"
-uuid = "4a2b1c9e-7b4d-4a10-9c2e-6f8b1d3a5c71"
-"#,
-        )
-        .unwrap();
-        let debug = format!("{cfg:?}");
-        for uuid in [
-            "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70",
-            "4a2b1c9e-7b4d-4a10-9c2e-6f8b1d3a5c71",
-        ] {
-            assert!(!debug.contains(uuid), "Debug leaked uuid {uuid}: {debug}");
-        }
-        assert!(debug.contains("3f2a1c9e"), "{debug}");
-    }
-
-    #[test]
     fn client_config_debug_redacts_the_legacy_group_token() {
         let cfg = ClientConfig::load_from_str(
             r#"
@@ -1661,7 +1619,6 @@ shared_secret = "s"
         );
         assert!(debug.contains("<redacted>"));
     }
-
 
     // -- [[ssh]] / [[ssh_forward]] ---------------------------------------
 
@@ -1923,18 +1880,14 @@ keepalive_secs = 0
         );
     }
 
-    // -- Public endpoints: `uuid`, `[http]`, `[[publish]]` ---------------
+    // -- public identity: removed until designed per service --------------
 
-    // -- public endpoints: `uuid` ----------------------------------------
-
-    const UUID_A: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
-
-    const UUID_B: &str = "11111111-2222-4333-8444-555555555555";
-
+    /// `uuid` was removed from the schema: public identity is not a node-level
+    /// or ad-hoc label. The parse error is the contract until the per-service
+    /// design lands (docs/public-http.md, "Open issue").
     #[test]
-    fn parses_expose_with_public_uuid() {
-        let cfg_str = format!(
-            r#"
+    fn uuid_field_is_rejected() {
+        let cfg_str = r#"
 server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 group_token = "tok"
 
@@ -1942,101 +1895,11 @@ group_token = "tok"
 name = "web"
 local_addr = "127.0.0.1:8080"
 shared_secret = "s"
-uuid = "{UUID_A}"
-"#
-        );
-        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
-        assert_eq!(cfg.expose[0].uuid.as_deref(), Some(UUID_A));
-        // Serialisation keeps it, and an omitted uuid stays omitted.
-        let round = toml::to_string(&cfg).unwrap();
-        assert!(round.contains(UUID_A), "uuid should survive round-trip");
-    }
-
-    #[test]
-    fn rejects_malformed_public_uuid() {
-        for bad in [
-            "not-a-uuid",
-            "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
-            "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
-            "3f2a1c9e-7b4d-1a10-9c2e-6f8b1d3a5c70",
-        ] {
-            let cfg_str = format!(
-                r#"
-server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
-group_token = "tok"
-
-[[expose]]
-name = "web"
-local_addr = "127.0.0.1:8080"
-shared_secret = "s"
-uuid = "{bad}"
-"#
-            );
-            let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
-            match err {
-                ConfigError::Validate(msg) => assert!(
-                    msg.contains("uuid"),
-                    "error should name uuid for {bad:?}: {msg}"
-                ),
-                other => panic!("expected validate error for {bad:?}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_duplicate_uuid_across_expose_and_static() {
-        let here = std::env::current_dir().unwrap();
-        let cfg_str = format!(
-            r#"
-server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
-group_token = "tok"
-
-[[expose]]
-name = "web"
-local_addr = "127.0.0.1:8080"
-shared_secret = "s"
-uuid = "{UUID_A}"
-
-[[static]]
-name = "files"
-root_dir = "{}"
-shared_secret = "s"
-uuid = "{UUID_A}"
-"#,
-            here.display().to_string().replace('\\', "\\\\")
-        );
-        let err = ClientConfig::load_from_str(&cfg_str).unwrap_err();
-        match err {
-            ConfigError::Validate(msg) => assert!(msg.contains("duplicate uuid"), "msg: {msg}"),
-            other => panic!("expected validate error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn uuid_does_not_occupy_the_service_name_namespace() {
-        // A `uuid` is a DNS label, not an ALPN suffix: two services with
-        // different names and different uuids are fine, and a uuid never
-        // collides with a service name.
-        let cfg_str = format!(
-            r#"
-server_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
-group_token = "tok"
-
-[[expose]]
-name = "web"
-local_addr = "127.0.0.1:8080"
-shared_secret = "s"
-uuid = "{UUID_A}"
-
-[[expose]]
-name = "api"
-local_addr = "127.0.0.1:8081"
-shared_secret = "s"
-uuid = "{UUID_B}"
-"#
-        );
-        let cfg = ClientConfig::load_from_str(&cfg_str).unwrap();
-        assert_eq!(cfg.expose.len(), 2);
+uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70"
+"#;
+        let err = ClientConfig::load_from_str(cfg_str).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
+        assert!(err.to_string().contains("uuid"), "{err}");
     }
 
     // -- node groups ------------------------------------------------------
@@ -2165,7 +2028,9 @@ local_bind = "127.0.0.1:3307"
             "group_token = \"g1:{}\"\n\n[[expose]]\nname = \"ssh\"\nlocal_addr = \"127.0.0.1:22\"\nshared_secret = \"s\"\n",
             "a".repeat(64)
         );
-        let bad = format!("server_node_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n{bad}");
+        let bad = format!(
+            "server_node_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n{bad}"
+        );
         let err = ClientConfig::load_from_str(&bad).unwrap_err();
         match err {
             ConfigError::Validate(s) => assert!(s.contains("g1:"), "msg: {s}"),
@@ -2378,7 +2243,10 @@ local_addr = "127.0.0.1:8080"
             crate::defaults::DEFAULT_SERVER_URL
         ))
         .expect("valid config");
-        assert_eq!(cfg.resolved_server_target().mode, ServerTargetMode::Official);
+        assert_eq!(
+            cfg.resolved_server_target().mode,
+            ServerTargetMode::Official
+        );
     }
 
     #[test]
@@ -2481,9 +2349,15 @@ local_addr = "127.0.0.1:8080"
 
         for (server, needle) in [
             ("[server]\nurl = \"http://mesh.mycorp.com\"\n", "https"),
-            ("[server]\nurl = \"https://mesh.mycorp.com/?a=1\"\n", "query"),
+            (
+                "[server]\nurl = \"https://mesh.mycorp.com/?a=1\"\n",
+                "query",
+            ),
             ("[server]\nnode_id = \"nope\"\n", "nodeid"),
-            ("[server]\nrelay_url = \"ftp://relay.mycorp.com\"\n", "relay_url"),
+            (
+                "[server]\nrelay_url = \"ftp://relay.mycorp.com\"\n",
+                "relay_url",
+            ),
             ("[server]\nregion = \" \"\n", "region"),
             ("[server]\naddrs = [\"10.0.0.5:11204\"]\n", "without"),
             ("[server]\nnoed_id = \"x\"\n", "unknown field"),

@@ -109,10 +109,9 @@ fn shipped_examples_are_rejected_by_the_other_role() {
             "{name} must not deserialize into ServerConfig"
         );
     }
-    for rel in ["examples/server.toml"] {
-        assert!(
-            toml::from_str::<ClientConfig>(&read(rel)).is_err(),
-            "{rel} must not deserialize into ClientConfig"
-        );
-    }
+    let rel = "examples/server.toml";
+    assert!(
+        toml::from_str::<ClientConfig>(&read(rel)).is_err(),
+        "{rel} must not deserialize into ClientConfig"
+    );
 }

@@ -221,7 +221,6 @@ fn discover_config(dir: &Path, url: &str) -> ClientConfig {
             local_addr: "127.0.0.1:1".parse().unwrap(),
             shared_secret: None,
             groups: Vec::new(),
-            uuid: None,
         }],
         ..Default::default()
     }

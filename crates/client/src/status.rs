@@ -68,6 +68,9 @@ impl ControlState {
 pub enum ConsumerState {
     #[default]
     Idle,
+    /// Not started because there is no control session (a group-less config:
+    /// consumers wait for `[[join]]` or a signed-in account session).
+    Deferred,
     Dialing,
     Live,
     Failed,
@@ -580,21 +583,24 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Whether the aggregate control state counts as healthy.
+/// Whether the snapshot counts as connected.
+///
+/// Startup only requires reaching the control plane, so a group-less client
+/// that connected is healthy even though it holds no group session.
 pub fn is_healthy(snapshot: &RuntimeSnapshot) -> bool {
     snapshot.control.state == ControlState::Registered
+        || (snapshot.groups.is_empty() && snapshot.control_plane.node_id.is_some())
 }
 
-/// Exit code for a status document: 0 healthy, 1 degraded.
+/// Exit code for a status document: 0 connected, 78 not reachable.
 ///
-/// Degradation is *reported in the document*, never as an `Err` from the
-/// subcommand: a `status` run that cannot register is a valid observation,
-/// not a crash.
+/// Degradation of a feature is reported in the document, never as a failure
+/// code (and never as an `Err` from the subcommand).
 pub fn exit_code(snapshot: &RuntimeSnapshot) -> ExitCode {
     if is_healthy(snapshot) {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(1)
+        ExitCode::from(meshly_core_common::config::EXIT_NOT_READY)
     }
 }
 
@@ -656,14 +662,12 @@ fn status_document(
             "name": e.name,
             "local_addr": e.local_addr.to_string(),
             "groups": cfg.provider_groups(&e.groups),
-            "uuid": e.uuid,
         })).collect::<Vec<_>>(),
         "static": cfg.static_services.iter().map(|s| serde_json::json!({
             "name": s.name,
             "root_dir": s.root_dir.display().to_string(),
             "allow_directory_listing": s.allow_directory_listing,
             "groups": cfg.provider_groups(&s.groups),
-            "uuid": s.uuid,
         })).collect::<Vec<_>>(),
         "ssh": cfg.ssh.iter().map(|s| serde_json::json!({
             "name": s.name,

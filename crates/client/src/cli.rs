@@ -25,9 +25,6 @@ pub enum Command {
     Id(IdArgs),
     /// Run the client (default if no subcommand is given).
     Run(RunArgs),
-    /// Print a fresh v4 uuid for a public endpoint (`uuid` in
-    /// `[[expose]]` / `[[static]]`). Writes nothing to disk.
-    Uuid,
     /// Produce or read a pairing QR code for one exposed service.
     Pair(PairArgs),
     /// Print the peers and services discovered in each joined group.

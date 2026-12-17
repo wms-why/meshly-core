@@ -645,9 +645,11 @@ mod tests {
         assert!(outcome.needs_section, "no group yet");
         assert_eq!(outcome.path, dir.path().join("client.toml"));
 
+        // A group-less profile is valid and starts; it just has no group
+        // session yet.
         let written = ClientConfig::load_from_str(&std::fs::read_to_string(&outcome.path).unwrap())
-            .expect_err("a group-less profile is not runnable");
-        assert!(written.is_not_ready(), "{written}");
+            .expect("a group-less profile loads and validates");
+        assert!(written.join.is_empty());
 
         let profile = Profile::load_or_default(&outcome.path).unwrap();
         let target = profile.config().resolved_server_target();
@@ -801,7 +803,6 @@ mod tests {
                 local_addr: "127.0.0.1:8080".parse().unwrap(),
                 shared_secret: None,
                 groups: Vec::new(),
-                uuid: None,
             });
 
         let mut opts = options(service_code(SERVER, None));

@@ -19,15 +19,14 @@ use meshly_core_client::cli::{
     AuthAction, AuthArgs, ChannelChoice, Cli, Command, ConfigAction, ConfigArgs, IdArgs,
     ImportArgs, LoginArgs, LogoutArgs, PairAction, PairArgs, PairDecodeArgs, PairFormat,
     PairShowArgs, PeersArgs, RunArgs, ServerAction, ServerArgs, ServerResetArgs, ServerSetArgs,
-    ServerStatusArgs, ServerTrustArgs,
-    StatusArgs,
+    ServerStatusArgs, ServerTrustArgs, StatusArgs,
 };
 use meshly_core_client::profile::Profile;
 use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, PairingPayload, RuntimeSnapshot, control_plane, decode,
     decode_image, import,
 };
-use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_NOT_READY};
+use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_INVALID, EXIT_NOT_READY};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -112,9 +111,6 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Command::Status(args) => {
             return run_status(args).await;
-        }
-        Command::Uuid => {
-            println!("{}", meshly_core_common::new_public_uuid());
         }
         Command::Login(args) => {
             run_login(args).await?;
@@ -314,17 +310,8 @@ enum LoadError {
     Missing(anyhow::Error),
     /// The file exists but does not parse or validate.
     Config(ConfigError),
-}
-
-impl LoadError {
-    /// The config is simply not written yet, so a supervisor should retry
-    /// rather than treat it as a crash.
-    fn is_not_ready(&self) -> bool {
-        match self {
-            LoadError::Missing(_) => true,
-            LoadError::Config(e) => e.is_not_ready(),
-        }
-    }
+    /// The template could not be written (permissions, read-only path).
+    Template(anyhow::Error),
 }
 
 impl std::fmt::Display for LoadError {
@@ -332,6 +319,7 @@ impl std::fmt::Display for LoadError {
         match self {
             LoadError::Missing(e) => write!(f, "{e:#}"),
             LoadError::Config(e) => write!(f, "{e}"),
+            LoadError::Template(e) => write!(f, "write config template: {e:#}"),
         }
     }
 }
@@ -350,17 +338,60 @@ fn load_client_config_with_path(
     Ok((cfg, path))
 }
 
-/// Print the "configure me" advice and return the exit code a supervisor
-/// retries on.
-fn config_not_ready(e: &LoadError) -> ExitCode {
-    eprintln!("{}: {e}", command_name());
-    eprintln!(
-        "{}: no usable config yet (exit {EXIT_CONFIG_NOT_READY}); \
-         an autostart supervisor retries, interactive use: `{} config init`",
-        command_name(),
-        command_name()
-    );
-    ExitCode::from(EXIT_CONFIG_NOT_READY)
+/// Load the client config; with no file present (or a missing explicit path),
+/// write the shipped template there first and start with it.
+///
+/// The template is a valid empty config: startup only needs a reachable
+/// control plane, so a freshly written template runs immediately.
+fn load_or_init_client_config(
+    explicit: Option<&std::path::Path>,
+) -> Result<(ClientConfig, PathBuf), LoadError> {
+    match load_client_config_with_path(explicit) {
+        Ok(loaded) => Ok(loaded),
+        Err(LoadError::Missing(_)) => {
+            let path = match explicit {
+                Some(p) => p.to_path_buf(),
+                None => meshly_core_client::config::default_path().ok_or_else(|| {
+                    LoadError::Missing(anyhow!("could not determine the user config directory"))
+                })?,
+            };
+            write_template_and_load(&path)
+        }
+        Err(LoadError::Config(ConfigError::Io { path, source }))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            write_template_and_load(&path)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn write_template_and_load(path: &std::path::Path) -> Result<(ClientConfig, PathBuf), LoadError> {
+    meshly_core_client::config::write_template(path, false).map_err(LoadError::Template)?;
+    let cfg = ClientConfig::load(path).map_err(LoadError::Config)?;
+    Ok((cfg, path.to_path_buf()))
+}
+
+/// Print the configuration error and return the non-retryable code.
+fn config_invalid(e: &LoadError) -> ExitCode {
+    eprintln!("{}: invalid config: {e}", command_name());
+    ExitCode::from(EXIT_CONFIG_INVALID)
+}
+
+/// Map an engine startup failure: unreachable control plane is transient (78),
+/// anything else is a runtime failure (1).
+fn engine_exit_code(e: &anyhow::Error) -> ExitCode {
+    if meshly_core_client::is_server_unreachable(e) {
+        eprintln!("{}: {e:#}", command_name());
+        eprintln!(
+            "{}: server unreachable (exit {EXIT_NOT_READY}); a supervisor retries",
+            command_name()
+        );
+        ExitCode::from(EXIT_NOT_READY)
+    } else {
+        eprintln!("{}: error: {e:#}", command_name());
+        ExitCode::from(1)
+    }
 }
 
 /// Install the tracing subscriber for the config's log level.
@@ -393,18 +424,10 @@ fn resolve_auth() -> Result<meshly_core_client::AuthCredential> {
     ))
 }
 
-/// [`load_client_config`] for the commands that need a *filled in* config
-/// (`pair show`, `peers`). A config that is still the shipped template parses
-/// fine but publishes nothing, and the validator's bare "defines no …" message
-/// does not tell the reader that the fix is uncommenting a section.
+/// [`load_client_config`] for the commands that need a usable config
+/// (`pair show`, `peers`).
 fn load_client_config_hinted(explicit: Option<&std::path::Path>) -> Result<ClientConfig> {
-    load_client_config(explicit).map_err(|e| match &e {
-        LoadError::Config(err) if err.is_not_ready() => anyhow!(
-            "{e}\nthis config is still the commented-out template: uncomment the \
-             [[expose]] / [[static]] / [[ssh]] section you need, then re-run"
-        ),
-        _ => anyhow!("{e}"),
-    })
+    load_client_config(explicit).map_err(|e| anyhow!("{e}"))
 }
 
 /// `meshly-core-client config init` / `config path`.
@@ -423,7 +446,10 @@ fn run_config(args: ConfigArgs) -> Result<()> {
             };
             if meshly_core_client::config::write_template(&path, args.force)? {
                 println!("wrote {}", path.display());
-                println!("uncomment what you need, then run: {} run", command_name());
+                println!(
+                    "run: {} run (uncomment the sections you need first)",
+                    command_name()
+                );
             } else {
                 println!(
                     "{} already exists; left unchanged (--force overwrites)",
@@ -531,10 +557,9 @@ async fn run_server_trust(args: ServerTrustArgs) -> Result<()> {
 }
 
 async fn run_client(cli: RunArgs) -> Result<ExitCode> {
-    let (cfg, config_path) = match load_client_config_with_path(cli.config.as_deref()) {
+    let (cfg, config_path) = match load_or_init_client_config(cli.config.as_deref()) {
         Ok(loaded) => loaded,
-        Err(e) if e.is_not_ready() => return Ok(config_not_ready(&e)),
-        Err(e) => return Err(anyhow!("{e}")),
+        Err(e) => return Ok(config_invalid(&e)),
     };
 
     init_tracing(&cfg);
@@ -547,8 +572,7 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     let auth = resolve_auth()?;
     if auth.resolve().is_none() {
         eprintln!(
-            "not signed in: direct P2P mesh works; managed relay and public HTTP publish \
-             require '{} login'",
+            "not signed in: direct P2P mesh works; managed relay requires '{} login'",
             command_name()
         );
     }
@@ -583,6 +607,9 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
         // A startup failure explains why no status ever arrived; report it
         // rather than the vaguer "no status" error.
         if let (Err(status_err), Err(engine_err)) = (&outcome, &stopped) {
+            if meshly_core_client::is_server_unreachable(engine_err) {
+                return Ok(engine_exit_code(engine_err));
+            }
             return Err(anyhow!("{engine_err:#}").context(format!(
                 "engine stopped before a status was available ({status_err:#})"
             )));
@@ -592,8 +619,11 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
 
     tokio::select! {
         res = &mut engine => {
-            // The engine only returns early on a startup error.
-            return join_engine(res).map(|()| ExitCode::SUCCESS);
+            // The engine only returns early on a startup error or shutdown.
+            return Ok(match join_engine(res) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => engine_exit_code(&e),
+            });
         }
         _ = tokio::signal::ctrl_c() => {
             info!("ctrl-c received; shutting down");
@@ -601,7 +631,10 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
     }
 
     cancel.cancel();
-    join_engine(engine.await).map(|()| ExitCode::SUCCESS)
+    Ok(match join_engine(engine.await) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => engine_exit_code(&e),
+    })
 }
 
 async fn run_login(args: LoginArgs) -> Result<()> {
@@ -856,10 +889,9 @@ async fn collect_snapshot(
 /// Degradation is never an `Err` here: the document is a valid observation, so
 /// it is printed and the code returned directly.
 async fn run_status(args: StatusArgs) -> Result<ExitCode> {
-    let (cfg, config_path) = match load_client_config_with_path(args.config.as_deref()) {
+    let (cfg, config_path) = match load_or_init_client_config(args.config.as_deref()) {
         Ok(loaded) => loaded,
-        Err(e) if e.is_not_ready() => return Ok(config_not_ready(&e)),
-        Err(e) => return Err(anyhow!("{e}")),
+        Err(e) => return Ok(config_invalid(&e)),
     };
 
     // Default: observe the live client through its state file. Booting a
@@ -912,6 +944,9 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode> {
     let snapshot = match (snapshot, stopped) {
         (Ok(snapshot), _) => snapshot,
         (Err(err), Err(engine_err)) => {
+            if meshly_core_client::is_server_unreachable(&engine_err) {
+                return Ok(engine_exit_code(&engine_err));
+            }
             return Err(anyhow!("{engine_err:#}").context(format!(
                 "engine stopped before a status was available ({err:#})"
             )));

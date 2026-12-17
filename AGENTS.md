@@ -104,6 +104,20 @@ build time and are never committed.
 `default-features = false` and the `ring` feature, so the musl and cross
 release matrix stays free of the C/CMake TLS stack.
 
+**Startup contract.** Client startup depends on exactly one thing: reaching
+the control plane. `run` may read only identity, server target and logging; it
+must never consult a group, login or service table to decide whether to start.
+A missing config file is written from the shipped template and started; an
+empty template is valid. The gate is discovery resolution + endpoint bind +
+one control-ALPN connect/close probe (no `Hello`, so no session, quota or audit
+entry). Exit codes: `0` reachable, `78` unreachable (supervisor retries), `79`
+invalid config (never retried), `64` usage, `1` runtime failure. Feature
+unavailability is reported in status, never as a startup failure: a group-less
+provider needs an explicit `shared_secret` and is direct-only; consumers
+without a control session stay `deferred` (no local listener). Tests in
+`crates/client/tests/engine.rs` (`group_less_config_starts_and_defers_consumers`)
+and `crates/client/tests/status_cli.rs` pin this.
+
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's
 relay leg all call it), one service-name validator
@@ -155,9 +169,12 @@ invite carries a plaintext password — the server never derives one from a
   iroh's default"; there is no "disabled" spelling, because iroh 1.0 always
   stores `Some(..)` and quinn reads `Some(ZERO)` as a zero-second interval.
   `transport_config_for` filters `0` out — keep that guard.
-- **`validate_public_uuid` is the single source of truth** for client, server and
+- **`validate_public_uuid` is the single source of truth** for server and
   ingress: canonical lowercase v4, hyphenated `8-4-4-4-12`, 36 chars. No
   uppercase, braces or unhyphenated form; two entries may not share a uuid.
+  The **client** schema has no `uuid` field and no `meshly uuid` subcommand
+  until the per-service public identity is designed (docs/public-http.md,
+  "Open issue"); never reintroduce a node-level or ad-hoc label.
 - **`RuntimeSnapshot: Default` exists** so embedders can write
   `..Default::default()`. Use it instead of pinning every field — the struct
   grows, and each new field is a source-level break for exhaustive literals.

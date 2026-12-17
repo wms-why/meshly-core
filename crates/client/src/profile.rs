@@ -361,10 +361,9 @@ mod tests {
         assert_eq!(target.mode, ServerTargetMode::SelfHosted);
         assert_eq!(target.url.as_deref(), Some("http://127.0.0.1:8443"));
 
-        // `run` still refuses to start on it, with the "not ready" verdict a
-        // supervisor retries on rather than a crash.
-        let err = ClientConfig::load_from_str(&text).expect_err("run must refuse");
-        assert!(err.is_not_ready(), "{err}");
+        // `run` accepts a group-less config: startup only requires a
+        // reachable control plane.
+        ClientConfig::load_from_str(&text).expect("run must accept a group-less profile");
     }
 
     #[test]
