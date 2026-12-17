@@ -99,6 +99,9 @@
 # name       = "postgres"
 # local_bind = "127.0.0.1:5432"
 # group      = "home"        # omit for the only joined group
+# Direct node-to-node pairing (no server discovery, no relay): set the
+# provider's NodeID instead of `group`, plus an explicit `shared_secret`.
+# node_id    = "<64-hex provider NodeID>"
 
 # SSH forwarding: same machinery, plus an ephemeral-port bind (`port 0`) and a
 # keep-alive knob. The resolved port is logged and reported by `--status`.

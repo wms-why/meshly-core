@@ -156,34 +156,43 @@ fn run_pair(args: PairArgs) -> Result<()> {
 /// service, then render it.
 fn run_pair_show(args: PairShowArgs) -> Result<()> {
     let cfg = load_client_config_hinted(args.config.as_deref())?;
-    // Resolve through the same target logic the engine uses, so a
-    // `[server].node_id`, a legacy top-level `server_node_id` and the official
-    // default all work. Pairing embeds the *identity*, never a discovered one:
-    // a code that changes with DNS would be useless offline.
-    let srv = cfg.resolved_server_target().node_id.ok_or_else(|| {
-        anyhow!(
-            "config names no control-plane NodeID; pairing needs one. Set `[server].node_id` \
-             (or the legacy top-level `server_node_id`) to the value printed by \
-             `meshly-core-server id`"
-        )
-    })?;
-    // Pairing predates `[[join]]`: it embeds one legacy group token plus one
-    // explicit service secret. A derived-group service has no `group_token`
-    // to embed and may rely on the group data key, so those configs use
-    // `--status` / `peers` instead.
-    let grp = cfg.group_token.clone().ok_or_else(|| {
-        anyhow!(
-            "config uses [[join]]; pairing embeds a legacy `group_token`. \
-             Use `meshly-core-client peers` to inspect group membership instead"
-        )
-    })?;
-
     // The three provider tables carry the same three facts; pick the one the
     // requested name is declared in, and fail loudly rather than guessing.
     let (svc, sec) = find_published(&cfg, args.service.as_deref())?;
 
-    let payload = PairingPayload::new(srv, grp, svc, sec, args.bind, args.label)
-        .context("build pairing payload")?;
+    let payload = if cfg.group_credentials().is_empty() {
+        // Group-less config: a direct node-to-node pairing. `srv`/`grp` are
+        // replaced by this provider host's own NodeID; the provider's
+        // `shared_secret` is mandatory in this mode.
+        let provider = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
+        PairingPayload::new_direct(provider, svc, sec, args.bind, args.label)
+            .context("build direct pairing payload")?
+    } else {
+        // Resolve through the same target logic the engine uses, so a
+        // `[server].node_id`, a legacy top-level `server_node_id` and the
+        // official default all work. Pairing embeds the *identity*, never a
+        // discovered one: a code that changes with DNS would be useless
+        // offline.
+        let srv = cfg.resolved_server_target().node_id.ok_or_else(|| {
+            anyhow!(
+                "config names no control-plane NodeID; pairing needs one. Set `[server].node_id` \
+                 (or the legacy top-level `server_node_id`) to the value printed by \
+                 `meshly-core-server id`"
+            )
+        })?;
+        // Pairing predates `[[join]]`: it embeds one legacy group token plus
+        // one explicit service secret. A derived-group service has no
+        // `group_token` to embed and may rely on the group data key, so those
+        // configs use `--status` / `peers` instead.
+        let grp = cfg.group_token.clone().ok_or_else(|| {
+            anyhow!(
+                "config uses [[join]]; pairing embeds a legacy `group_token`. \
+                 Use `meshly-core-client peers` to inspect group membership instead"
+            )
+        })?;
+        PairingPayload::new(srv, grp, svc, sec, args.bind, args.label)
+            .context("build pairing payload")?
+    };
 
     match args.format {
         PairFormat::Svg => println!("{}", payload.to_svg().context("render pairing QR as SVG")?),

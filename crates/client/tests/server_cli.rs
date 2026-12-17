@@ -113,6 +113,7 @@ fn service_code(srv: &str, group: &str, service: &str, bind: Option<&str>) -> St
     encode(&InvitePayload::Service(ServiceInvite {
         v: INVITE_SCHEMA_VERSION,
         srv: srv.to_string(),
+        direct: false,
         url: None,
         group: Some(group.to_string()),
         password: Some(GROUP_PASSWORD.to_string()),

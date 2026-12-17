@@ -772,6 +772,9 @@ struct ConsumerEntry<'a> {
     name: &'a str,
     local_bind: SocketAddr,
     group: Option<&'a str>,
+    /// Direct provider NodeID (`[[consume]].node_id`); `None` for group
+    /// consumers and for `[[ssh_forward]]`.
+    node_id: Option<&'a str>,
     shared_secret: Option<&'a str>,
     keepalive_secs: Option<u64>,
     /// `"tcp"` / `"ssh"`, advisory metadata only.
@@ -810,6 +813,7 @@ async fn spawn_consumers(
             name: &c.name,
             local_bind: c.local_bind,
             group: c.group.as_deref(),
+            node_id: c.node_id.as_deref(),
             shared_secret: c.shared_secret.as_deref(),
             keepalive_secs: None,
             kind: "tcp",
@@ -820,6 +824,7 @@ async fn spawn_consumers(
             name: &s.name,
             local_bind: s.local_bind,
             group: s.group.as_deref(),
+            node_id: None,
             shared_secret: s.shared_secret.as_deref(),
             keepalive_secs: s.keepalive_secs,
             kind: "ssh",
@@ -827,64 +832,85 @@ async fn spawn_consumers(
         }));
 
     let mut tasks: JoinSet<()> = JoinSet::new();
-
-    // No control session exists without a joined group. Consumers are gated on
-    // a session: in a group-less config they are not started at all (no local
-    // listener), only reported as deferred.
-    if groups.controls.is_empty() {
-        for c in &config.consume {
-            groups.status.describe_consumer(&c.name, "tcp").await;
-            groups
-                .status
-                .set_consumer_state(
-                    &c.name,
-                    crate::status::ConsumerState::Deferred,
-                    None,
-                    Some("not started: no control session (add [[join]] or sign in)"),
-                )
-                .await;
-        }
-        for s in &config.ssh_forward {
-            groups.status.describe_consumer(&s.name, "ssh").await;
-            groups
-                .status
-                .set_consumer_state(
-                    &s.name,
-                    crate::status::ConsumerState::Deferred,
-                    None,
-                    Some("not started: no control session (add [[join]] or sign in)"),
-                )
-                .await;
-        }
-        return Ok(tasks);
-    }
-
     for entry in entries {
-        let group_name = config.consumer_group(entry.group).ok_or_else(|| {
-            anyhow::anyhow!("{} {:?}: no group resolved", entry.table, entry.name)
-        })?;
-        let control = groups.controls.get(&group_name).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} {:?}: unknown group {group_name:?}",
-                entry.table,
-                entry.name
-            )
-        })?;
-        let shared_secret =
-            resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
+        let direct_provider = match entry.node_id {
+            Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
+                format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
+            })?),
+            None => None,
+        };
+
         groups
             .status
             .describe_consumer(entry.name, entry.kind)
             .await;
+
+        let (control, shared_secret, group_label) = if direct_provider.is_some() {
+            // Direct node-to-node pairing needs no server session: an inert
+            // control handle is kept only because `ConsumeState` shares one
+            // type with group consumers.
+            let secret = entry.shared_secret.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} {:?}: direct node_id requires an explicit shared_secret",
+                    entry.table,
+                    entry.name
+                )
+            })?;
+            (
+                GroupControl::new("direct", ""),
+                secret.as_bytes().to_vec(),
+                "direct".to_string(),
+            )
+        } else {
+            let Some(group_name) = config.consumer_group(entry.group) else {
+                // No group yet (group-less config): consumers are gated on a
+                // control session, so none is started and no listener binds.
+                groups
+                    .status
+                    .set_consumer_state(
+                        entry.name,
+                        crate::status::ConsumerState::Deferred,
+                        None,
+                        Some("not started: no control session (add [[join]] or sign in)"),
+                    )
+                    .await;
+                continue;
+            };
+            let Some(control) = groups.controls.get(&group_name).cloned() else {
+                if groups.controls.is_empty() {
+                    groups
+                        .status
+                        .set_consumer_state(
+                            entry.name,
+                            crate::status::ConsumerState::Deferred,
+                            None,
+                            Some("not started: no control session (add [[join]] or sign in)"),
+                        )
+                        .await;
+                    continue;
+                }
+                anyhow::bail!(
+                    "{} {:?}: unknown group {group_name:?}",
+                    entry.table,
+                    entry.name
+                );
+            };
+            let secret =
+                resolve_consumer_secret(&groups.credentials, &group_name, entry.shared_secret)?;
+            (control, secret, group_name)
+        };
+
         groups
             .status
-            .set_consumer_group(entry.name, &group_name)
+            .set_consumer_group(entry.name, &group_label)
             .await;
+
         let state = Arc::new(consume::ConsumeState {
             spec: consume::ConsumeSpec {
                 name: entry.name.to_string(),
                 local_bind: entry.local_bind,
                 shared_secret,
+                provider_node_id: direct_provider,
             },
             server_addr: engine.server_addr.clone(),
             group: control,

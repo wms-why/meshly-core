@@ -49,6 +49,10 @@ pub struct ConsumeSpec {
     pub name: String,
     pub local_bind: SocketAddr,
     pub shared_secret: Vec<u8>,
+    /// Direct provider NodeID for a node-to-node pairing: when set, the
+    /// consumer skips server discovery (`Subscribe`) and relay entirely and
+    /// dials this node directly. `None` resolves through the group session.
+    pub provider_node_id: Option<EndpointId>,
 }
 
 impl std::fmt::Debug for ConsumeSpec {
@@ -221,8 +225,9 @@ pub async fn run(state: Arc<ConsumeState>) -> Result<()> {
                 .status
                 .set_consumer_state(&state.spec.name, ConsumerState::Failed, None, Some(&msg))
                 .await;
-            return Err(anyhow::Error::new(e)
-                .context(format!("bind local {}", state.spec.local_bind)));
+            return Err(
+                anyhow::Error::new(e).context(format!("bind local {}", state.spec.local_bind))
+            );
         }
     };
     let local_addr = listener.local_addr()?;
@@ -381,7 +386,7 @@ pub async fn dial_stream(
             return Err(anyhow!(context_cancelled(&state.spec.name)));
         }
         let provider_id = ensure_provider_id(state).await?;
-        if state.reconnect.prefer_direct {
+        if state.reconnect.prefer_direct || state.spec.provider_node_id.is_some() {
             match dial_direct(state, provider_id).await {
                 Ok(x) => {
                     state
@@ -398,6 +403,45 @@ pub async fn dial_stream(
                     // the next attempt.
                     if is_auth_error(&e) {
                         invalidate_provider_cache(state).await;
+                    }
+                    // A direct-only pairing has no server relay fallback.
+                    if state.spec.provider_node_id.is_some() {
+                        let msg = format!("{e:#}");
+                        last_error = Some(e);
+                        state
+                            .status
+                            .set_consumer_state(&name, ConsumerState::Failed, None, Some(&msg))
+                            .await;
+                        if attempt == MAX_DIAL_ATTEMPTS {
+                            warn!(
+                                service = %state.spec.name,
+                                attempt,
+                                max_attempts = MAX_DIAL_ATTEMPTS,
+                                err = %msg,
+                                "direct dial retry budget exhausted; giving up"
+                            );
+                            break;
+                        }
+                        let jitter_unit = rand::random::<f64>();
+                        let delay_ms = crate::jittered_delay_ms(backoff_ms, jitter_unit).max(1);
+                        warn!(
+                            service = %state.spec.name,
+                            err = %msg,
+                            attempt,
+                            max_attempts = MAX_DIAL_ATTEMPTS,
+                            backoff_ms = delay_ms,
+                            "direct dial failed; retrying with backoff"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = state.cancel.cancelled() => {
+                                return Err(anyhow!(context_cancelled(&state.spec.name)));
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        }
+                        backoff_ms =
+                            (backoff_ms.saturating_mul(2)).min(state.reconnect.max_backoff_ms);
+                        continue;
                     }
                 }
             }
@@ -643,6 +687,9 @@ fn relay_refusal(code: u8, reason: &str) -> RelayPolicyError {
 /// again, so a provider that restarted with a new identity cannot stay stale
 /// forever just because no auth error was observed.
 async fn ensure_provider_id(state: &Arc<ConsumeState>) -> Result<EndpointId> {
+    if let Some(id) = state.spec.provider_node_id {
+        return Ok(id);
+    }
     let cached = *state.cached_provider.lock().await;
     if let Some(id) = cached {
         let now = Instant::now();
@@ -719,9 +766,7 @@ mod tests {
     fn is_auth_error_rejects_io_and_unexpected_frames() {
         for e in [
             direct_handshake_error(HandshakeError::Io(anyhow!("write AuthHello"))),
-            direct_handshake_error(HandshakeError::UnexpectedFrame(
-                "expected AuthNonce".into(),
-            )),
+            direct_handshake_error(HandshakeError::UnexpectedFrame("expected AuthNonce".into())),
         ] {
             assert!(!is_auth_error(&e), "unexpected classification for: {e:#}");
         }
@@ -835,6 +880,7 @@ mod tests {
                 name: "svc".into(),
                 local_bind,
                 shared_secret: b"super-secret-consumer-key".to_vec(),
+                provider_node_id: None,
             },
             server_addr: EndpointAddr::new(node_id(3)),
             group: GroupControl::new("test", "g1:test"),
@@ -859,16 +905,23 @@ mod tests {
             name: "db".into(),
             local_bind: "127.0.0.1:3307".parse().unwrap(),
             shared_secret: b"super-secret-consumer-key".to_vec(),
+            provider_node_id: None,
         };
         let debug = format!("{spec:?}");
-        assert!(!debug.contains(&format!("{:?}", b"super-secret-consumer-key")), "{debug}");
+        assert!(
+            !debug.contains(&format!("{:?}", b"super-secret-consumer-key")),
+            "{debug}"
+        );
         assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]
     fn provider_cache_ttl_expires() {
         let start = Instant::now();
-        assert!(provider_cache_is_fresh(start, start + Duration::from_secs(1)));
+        assert!(provider_cache_is_fresh(
+            start,
+            start + Duration::from_secs(1)
+        ));
         assert!(!provider_cache_is_fresh(start, start + PROVIDER_CACHE_TTL));
     }
 
@@ -901,7 +954,13 @@ mod tests {
     async fn dial_stream_stops_after_bounded_attempts_and_reports_failed() {
         let endpoint = minimal_endpoint().await;
         let status = RuntimeStatus::new(vec!["svc".to_string()]);
-        let state = test_state(endpoint, "127.0.0.1:0".parse().unwrap(), node_id(2), status.clone(), 1);
+        let state = test_state(
+            endpoint,
+            "127.0.0.1:0".parse().unwrap(),
+            node_id(2),
+            status.clone(),
+            1,
+        );
 
         let result = tokio::time::timeout(Duration::from_secs(2), dial_stream(&state))
             .await
@@ -915,7 +974,13 @@ mod tests {
     async fn local_socket_close_aborts_dial_retries() {
         let endpoint = minimal_endpoint().await;
         let status = RuntimeStatus::new(vec!["svc".to_string()]);
-        let state = test_state(endpoint, "127.0.0.1:0".parse().unwrap(), node_id(2), status, 5000);
+        let state = test_state(
+            endpoint,
+            "127.0.0.1:0".parse().unwrap(),
+            node_id(2),
+            status,
+            5000,
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

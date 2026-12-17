@@ -66,8 +66,11 @@ pub struct ImportOutcome {
     pub path: PathBuf,
     /// Which of the three invite shapes was imported.
     pub kind: InviteKind,
-    /// The invite's server NodeID, canonical hex.
+    /// The invite's server NodeID, canonical hex. For a direct service
+    /// invite (no control plane), this is the provider's NodeID.
     pub server_node_id: String,
+    /// Whether this was a direct node-to-node service invite (no server).
+    pub direct: bool,
     /// Other servers ending up in the config.
     pub server_url: Option<String>,
     /// Redacted, human-readable change lines.
@@ -92,7 +95,11 @@ impl ImportOutcome {
                 "(dry run, nothing written)"
             }
         ));
-        out.push_str(&format!("server: {}\n", self.server_node_id));
+        out.push_str(&format!(
+            "{}: {}\n",
+            if self.direct { "provider" } else { "server" },
+            self.server_node_id
+        ));
         if let Some(url) = &self.server_url {
             out.push_str(&format!("source: {url}\n"));
         }
@@ -172,16 +179,20 @@ fn decode_file(path: &Path) -> Result<InvitePayload> {
 /// Apply `payload` to the profile, writing it unless `--dry-run`.
 pub fn run(profile: &mut Profile, options: &ImportOptions) -> Result<ImportOutcome> {
     let payload = decode_input(&options.source)?;
+    let direct = payload.direct_provider().is_some();
     let incoming = normalize_node_id(payload.server_node_id()).with_context(|| {
         format!(
-            "the invite's server NodeID {:?} is not canonical",
+            "the invite's {} NodeID {:?} is not canonical",
+            if direct { "provider" } else { "server" },
             payload.server_node_id()
         )
     })?;
 
     // Every refusal happens before the config is touched, so a failed import
-    // never leaves a half-merged profile.
-    if let Some(conflict) = conflict(profile.config(), &payload, &incoming)
+    // never leaves a half-merged profile. A direct service invite carries no
+    // control plane, so it can never conflict with (or switch) the server.
+    if !direct
+        && let Some(conflict) = conflict(profile.config(), &payload, &incoming)
         && !options.switch_server
     {
         bail!(
@@ -194,8 +205,8 @@ pub fn run(profile: &mut Profile, options: &ImportOptions) -> Result<ImportOutco
         );
     }
 
-    let same_server =
-        profile.config().resolved_server_target().node_id.as_deref() == Some(incoming.as_str());
+    let same_server = !direct
+        && profile.config().resolved_server_target().node_id.as_deref() == Some(incoming.as_str());
 
     // Merge into a copy and commit only on success: a refusal halfway through
     // (a non-loopback `--bind`, a credential the operator declined) must leave
@@ -210,9 +221,9 @@ pub fn run(profile: &mut Profile, options: &ImportOptions) -> Result<ImportOutco
         options,
         &mut changes,
     )?;
-    // Only a missing *group* makes the profile unrunnable: a client with a
-    // `[[join]]` and no service is a perfectly valid member.
-    let needs_section = !crate::profile::has_group(&merged);
+    // A direct service is usable without a group; otherwise only a missing
+    // *group* makes the profile "needs a section".
+    let needs_section = !direct && !crate::profile::has_group(&merged);
 
     // Validate the *merged* config either way, not just on the write path: a
     // preview that reports success where the real command would refuse is worse
@@ -232,6 +243,7 @@ pub fn run(profile: &mut Profile, options: &ImportOptions) -> Result<ImportOutco
         path: profile.path().to_path_buf(),
         kind: payload.kind(),
         server_node_id: incoming,
+        direct,
         server_url: payload.url().map(str::to_string),
         changes,
         wrote,
@@ -299,6 +311,27 @@ fn apply(
     options: &ImportOptions,
     changes: &mut Vec<String>,
 ) -> Result<()> {
+    // A direct service invite names the provider, not a control plane: it
+    // never touches `[server]`.
+    if let InvitePayload::Service(service) = payload
+        && service.direct
+    {
+        let bind = resolve_bind(options.bind.as_deref(), service.bind.as_deref())?;
+        upsert_consume(
+            config,
+            &service.svc,
+            bind,
+            service.sec.clone(),
+            ConsumeTarget {
+                group: None,
+                node_id: Some(incoming.to_string()),
+            },
+            options,
+            changes,
+        )?;
+        return Ok(());
+    }
+
     // --- control plane -----------------------------------------------------
     let previous = config.server.clone().unwrap_or_default();
     let ServerTargetConfig {
@@ -408,7 +441,10 @@ fn apply(
                 &service.svc,
                 bind,
                 secret,
-                group_name,
+                ConsumeTarget {
+                    group: group_name,
+                    node_id: None,
+                },
                 options,
                 changes,
             )?;
@@ -477,15 +513,23 @@ fn upsert_join(
     }
 }
 
+/// Which peer a `[[consume]]` targets: a group (server discovery) or a
+/// direct provider NodeID.
+struct ConsumeTarget {
+    group: Option<String>,
+    node_id: Option<String>,
+}
+
 fn upsert_consume(
     config: &mut ClientConfig,
     name: &str,
     bind: SocketAddr,
     secret: Option<String>,
-    group: Option<String>,
+    target: ConsumeTarget,
     options: &ImportOptions,
     changes: &mut Vec<String>,
 ) -> Result<()> {
+    let ConsumeTarget { group, node_id } = target;
     match config
         .consume
         .iter_mut()
@@ -494,17 +538,21 @@ fn upsert_consume(
         Some(existing) => {
             let changed = existing.local_bind != bind
                 || existing.shared_secret != secret
-                || existing.group != group;
+                || existing.group != group
+                || existing.node_id != node_id;
             if changed {
                 if !options.dry_run {
                     confirm(
                         options.yes,
-                        &format!("[[consume]] {name:?} would change its bind, group or secret"),
+                        &format!(
+                            "[[consume]] {name:?} would change its bind, group, node_id or secret"
+                        ),
                     )?;
                 }
                 existing.local_bind = bind;
                 existing.shared_secret = secret;
                 existing.group = group;
+                existing.node_id = node_id;
                 changes.push(format!(
                     "[[consume]] {name:?} updated on {bind} (secret hidden)"
                 ));
@@ -518,6 +566,7 @@ fn upsert_consume(
                 local_bind: bind,
                 shared_secret: secret,
                 group,
+                node_id,
             });
             changes.push(format!(
                 "[[consume]] {name:?} added on {bind} (secret hidden)"
@@ -608,9 +657,27 @@ mod tests {
         encode(&InvitePayload::Service(ServiceInvite {
             v: 2,
             srv: srv.to_string(),
+            direct: false,
             url: None,
             group: Some("home".into()),
             password: Some("group-password".into()),
+            grp: None,
+            svc: "nas-web".into(),
+            sec: Some("service-secret".into()),
+            bind: bind.map(str::to_string),
+            label: None,
+        }))
+        .unwrap()
+    }
+
+    fn direct_service_code(provider: &str, bind: Option<&str>) -> String {
+        encode(&InvitePayload::Service(ServiceInvite {
+            v: 2,
+            srv: provider.to_string(),
+            direct: true,
+            url: None,
+            group: None,
+            password: None,
             grp: None,
             svc: "nas-web".into(),
             sec: Some("service-secret".into()),
@@ -658,6 +725,40 @@ mod tests {
         assert_eq!(target.url.as_deref(), Some("https://mesh.example.com"));
         assert_eq!(target.addrs, vec!["203.0.113.7:11204".parse().unwrap()]);
         assert_eq!(profile.config().server_node_id, None, "legacy key cleared");
+    }
+
+    #[test]
+    fn direct_service_code_adds_node_id_consume_without_touching_server() {
+        let (_dir, mut profile) = temp_profile();
+        let outcome = run(
+            &mut profile,
+            &options(direct_service_code(OTHER, Some("127.0.0.1:19093"))),
+        )
+        .expect("import direct service code");
+        assert!(outcome.direct, "outcome marks direct");
+        assert!(!outcome.needs_section, "direct service needs no group");
+        assert!(
+            outcome.render().contains("provider:"),
+            "{}",
+            outcome.render()
+        );
+
+        let cfg = profile.config();
+        assert!(
+            cfg.server.is_none(),
+            "direct invite must not write [server]"
+        );
+        assert!(cfg.server_node_id.is_none());
+        assert!(cfg.join.is_empty());
+        assert_eq!(cfg.consume.len(), 1);
+        let c = &cfg.consume[0];
+        assert_eq!(c.name, "nas-web");
+        assert_eq!(c.node_id.as_deref(), Some(OTHER));
+        assert_eq!(c.group, None);
+        assert_eq!(c.shared_secret.as_deref(), Some("service-secret"));
+        // Round-trip through disk keeps the new field.
+        let reloaded = Profile::load_or_default(&outcome.path).unwrap();
+        assert_eq!(reloaded.config().consume[0].node_id.as_deref(), Some(OTHER));
     }
 
     #[test]

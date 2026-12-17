@@ -173,8 +173,13 @@ impl std::fmt::Debug for GroupInvite {
 pub struct ServiceInvite {
     /// Schema version.
     pub v: u32,
-    /// Control-plane NodeID.
+    /// Control-plane NodeID, or (when [`Self::direct`] is true) the
+    /// **provider** NodeID for a direct node-to-node pairing.
     pub srv: String,
+    /// Direct node-to-node pairing: no control plane and no group; `srv` is
+    /// the provider's NodeID and `sec` is mandatory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     /// Discovery URL, when the server has a domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -206,6 +211,7 @@ impl std::fmt::Debug for ServiceInvite {
         f.debug_struct("ServiceInvite")
             .field("v", &self.v)
             .field("srv", &self.srv)
+            .field("direct", &self.direct)
             .field("url", &self.url)
             .field("group", &self.group)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
@@ -333,6 +339,14 @@ impl InvitePayload {
         }
     }
 
+    /// Direct provider NodeID when this is a direct `service` invite.
+    pub fn direct_provider(&self) -> Option<&str> {
+        match self {
+            InvitePayload::Service(p) if p.direct => Some(&p.srv),
+            _ => None,
+        }
+    }
+
     /// Re-check every field. Called on construction and again on decode.
     pub fn validate(&self) -> Result<(), InviteError> {
         match self {
@@ -403,6 +417,29 @@ fn validate_service(payload: &ServiceInvite) -> Result<(), InviteError> {
     }
     validate_service_name(&payload.svc)
         .map_err(|_| InviteError::BadService(payload.svc.clone()))?;
+
+    if payload.direct {
+        if payload.url.is_some()
+            || payload.group.is_some()
+            || payload.password.is_some()
+            || payload.grp.is_some()
+        {
+            return Err(InviteError::DirectConflicts);
+        }
+        let has_secret = payload
+            .sec
+            .as_deref()
+            .is_some_and(|sec| !sec.trim().is_empty());
+        if !has_secret {
+            return Err(InviteError::MissingServiceSecret);
+        }
+        if let Some(bind) = &payload.bind
+            && !is_loopback_bind(bind)
+        {
+            return Err(InviteError::BadBind(bind.clone()));
+        }
+        return Ok(());
+    }
 
     match (&payload.group, &payload.grp) {
         (Some(_), Some(_)) => return Err(InviteError::ConflictingGroupCredential),
@@ -487,6 +524,8 @@ pub enum InviteError {
     MissingGroupCredential,
     #[error("a legacy `grp` invite must also carry `sec` (there is no group data_key)")]
     MissingServiceSecret,
+    #[error("a direct service invite must not carry a URL or group credential")]
+    DirectConflicts,
     #[error("invite code is {len} bytes, over the {max}-byte scannable limit")]
     TooLarge { len: usize, max: usize },
 }
@@ -594,6 +633,7 @@ impl LegacyPairingPayload {
         ServiceInvite {
             v: INVITE_SCHEMA_VERSION,
             srv: self.srv,
+            direct: false,
             url: None,
             group: None,
             password: None,
@@ -672,6 +712,7 @@ mod tests {
         InvitePayload::Service(ServiceInvite {
             v: INVITE_SCHEMA_VERSION,
             srv: server_hex(),
+            direct: false,
             url: None,
             group: Some("home".into()),
             password: Some("my-group-password".into()),
@@ -683,10 +724,27 @@ mod tests {
         })
     }
 
+    fn direct_service_payload() -> InvitePayload {
+        InvitePayload::Service(ServiceInvite {
+            v: INVITE_SCHEMA_VERSION,
+            srv: server_hex(),
+            direct: true,
+            url: None,
+            group: None,
+            password: None,
+            grp: None,
+            svc: "nas-web".into(),
+            sec: Some("per-service-secret".into()),
+            bind: Some("127.0.0.1:8080".into()),
+            label: Some("direct laptop".into()),
+        })
+    }
+
     fn legacy_service() -> InvitePayload {
         InvitePayload::Service(ServiceInvite {
             v: INVITE_SCHEMA_VERSION,
             srv: server_hex(),
+            direct: false,
             url: None,
             group: None,
             password: None,
@@ -696,6 +754,31 @@ mod tests {
             bind: Some("127.0.0.1:19093".into()),
             label: Some("macbook dsh".into()),
         })
+    }
+
+    #[test]
+    fn direct_service_requires_secret_and_forbids_group_or_url() {
+        let mut p = direct_service_payload();
+        assert_eq!(p.direct_provider(), Some(server_hex().as_str()));
+        let InvitePayload::Service(ref mut s) = p else {
+            unreachable!()
+        };
+        s.sec = None;
+        assert_eq!(p.validate().unwrap_err(), InviteError::MissingServiceSecret);
+
+        let mut p = direct_service_payload();
+        let InvitePayload::Service(ref mut s) = p else {
+            unreachable!()
+        };
+        s.grp = Some("legacy-token".into());
+        assert_eq!(p.validate().unwrap_err(), InviteError::DirectConflicts);
+
+        let mut p = direct_service_payload();
+        let InvitePayload::Service(ref mut s) = p else {
+            unreachable!()
+        };
+        s.url = Some("https://mesh.example.com".into());
+        assert_eq!(p.validate().unwrap_err(), InviteError::DirectConflicts);
     }
 
     #[test]
@@ -710,7 +793,12 @@ mod tests {
 
     #[test]
     fn every_kind_round_trips() {
-        for payload in [server_payload(), group_payload(), service_payload()] {
+        for payload in [
+            server_payload(),
+            group_payload(),
+            service_payload(),
+            direct_service_payload(),
+        ] {
             let encoded = encode(&payload).expect("encode");
             assert!(encoded.starts_with(INVITE_PREFIX_V2));
             let decoded = decode_invite(&encoded).expect("decode");
@@ -1029,7 +1117,10 @@ mod tests {
             "optional-per-service-secret",
             "legacy-group-token",
         ] {
-            assert!(!rendered.contains(secret), "Debug leaked {secret:?}: {rendered}");
+            assert!(
+                !rendered.contains(secret),
+                "Debug leaked {secret:?}: {rendered}"
+            );
         }
         assert!(rendered.contains("<redacted>"), "{rendered}");
     }

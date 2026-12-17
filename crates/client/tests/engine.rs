@@ -194,6 +194,7 @@ async fn group_less_config_starts_and_defers_consumers() {
             local_bind: "127.0.0.1:0".parse().unwrap(),
             shared_secret: Some("service-secret".into()),
             group: None,
+            node_id: None,
         }],
         common: meshly_core_common::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
@@ -231,6 +232,71 @@ async fn group_less_config_starts_and_defers_consumers() {
         consumer.local_addr.is_none(),
         "no listener binds without a session"
     );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("run returned after cancel")
+        .expect("run task did not panic")
+        .expect("run returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// A consume entry with an explicit provider `node_id` is a direct
+/// node-to-node pairing: it starts (binds its local listener) with no group
+/// and no control session.
+#[tokio::test]
+async fn direct_consumer_starts_without_a_group_or_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempfile::tempdir().expect("server tempdir");
+    let (server, router) = spawn_probe_server(&server_dir, &lookup).await;
+    let provider = iroh::SecretKey::generate().public();
+
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "probe".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("service-secret".into()),
+            group: None,
+            node_id: Some(provider.to_string()),
+        }],
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.validate().expect("direct consumer config is valid");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap))
+                    if snap
+                        .consumers
+                        .get("probe")
+                        .is_some_and(|c| c.local_addr.is_some()) =>
+                {
+                    break snap;
+                }
+                Some(_) => {}
+                None => panic!("engine closed before the direct consumer bound"),
+            }
+        }
+    })
+    .await
+    .expect("direct consumer bound without a session");
+    let consumer = &snapshot.consumers["probe"];
+    assert_ne!(consumer.state, ConsumerState::Deferred);
+    assert_eq!(consumer.group.as_deref(), Some("direct"));
+    assert!(consumer.local_addr.is_some());
+    assert!(snapshot.groups.is_empty());
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(20), engine)

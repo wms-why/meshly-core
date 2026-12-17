@@ -205,12 +205,12 @@ pub fn validate_for_write(config: &ClientConfig) -> Result<()> {
         .validate_server_target()
         .map_err(|err| anyhow::anyhow!("{err}"))
         .context("the control-plane target is not usable")?;
-    if has_group(config) {
-        config
-            .validate()
-            .map_err(|err| anyhow::anyhow!("{err}"))
-            .context("the resulting config would not load")?;
-    }
+    // Group-less configs are valid configs now, so every write goes through
+    // the same validator `run` uses.
+    config
+        .validate()
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("the resulting config would not load")?;
     Ok(())
 }
 
@@ -289,6 +289,7 @@ mod tests {
                 local_bind: "127.0.0.1:19093".parse().unwrap(),
                 shared_secret: Some("service-secret".into()),
                 group: Some("home".into()),
+                node_id: None,
             }],
             ..Default::default()
         }

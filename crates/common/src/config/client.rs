@@ -108,6 +108,11 @@ pub struct ConsumeConfig {
     /// Multi-group configs must name a group explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Direct provider NodeID for a node-to-node pairing that needs no server
+    /// and no group. Mutually exclusive with `group`; requires an explicit
+    /// `shared_secret`. The consumer dials this NodeID directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 /// Client-side: an SSH service to publish to the group (`[[ssh]]`).
@@ -258,6 +263,7 @@ impl std::fmt::Debug for ConsumeConfig {
                 &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("group", &self.group)
+            .field("node_id", &self.node_id)
             .finish()
     }
 }
@@ -818,11 +824,25 @@ impl ClientConfig {
                 .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
             self.resolve_consumer_group(c.group.as_deref())
                 .map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;
+            if let Some(node_id) = &c.node_id {
+                if normalize_node_id(node_id).is_none() {
+                    return Err(v(format!(
+                        "consume {:?}: node_id {node_id:?} is not a NodeID",
+                        c.name
+                    )));
+                }
+                if c.group.is_some() {
+                    return Err(v(format!(
+                        "consume {:?}: `group` and `node_id` are mutually exclusive",
+                        c.name
+                    )));
+                }
+            }
             validate_optional_secret(
                 "consume",
                 &c.name,
                 c.shared_secret.as_deref(),
-                secret_required,
+                secret_required || c.node_id.is_some(),
             )
             .map_err(v)?;
             alpn_for_service(&c.name).map_err(|err| v(format!("consume {:?}: {err}", c.name)))?;

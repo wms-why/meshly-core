@@ -114,7 +114,8 @@ entry). Exit codes: `0` reachable, `78` unreachable (supervisor retries), `79`
 invalid config (never retried), `64` usage, `1` runtime failure. Feature
 unavailability is reported in status, never as a startup failure: a group-less
 provider needs an explicit `shared_secret` and is direct-only; consumers
-without a control session stay `deferred` (no local listener). Tests in
+without a control session stay `deferred` (no local listener) unless they
+carry a direct `node_id` target. Tests in
 `crates/client/tests/engine.rs` (`group_less_config_starts_and_defers_consumers`)
 and `crates/client/tests/status_cli.rs` pin this.
 

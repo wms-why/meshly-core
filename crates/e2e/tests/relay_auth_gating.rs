@@ -2,7 +2,6 @@
 //! consumer must surface `RelayPolicyError` from `dial_stream` immediately, not
 //! retry.
 
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,9 +50,10 @@ fn registration(services: Vec<ServiceRegistration>) -> Registration {
 async fn unauthenticated_relay_is_refused_without_retrying() {
     let lookup = Arc::new(MemoryLookup::new());
     let dir = tempdir().unwrap();
-    let (server, _key) = meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup.clone())
-        .await
-        .unwrap();
+    let (server, _key) =
+        meshly_core_test_support::test_endpoint_in_lookup(dir.path(), lookup.clone())
+            .await
+            .unwrap();
 
     let state = ServerState::new(&[group_config()], &GroupsPolicyConfig::default(), &[]);
     let policy = PolicyEngine::default_free();
@@ -99,9 +99,10 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
         .spawn();
 
     let provider_dir = tempdir().unwrap();
-    let (provider, _) = meshly_core_test_support::test_endpoint_in_lookup(provider_dir.path(), lookup.clone())
-        .await
-        .unwrap();
+    let (provider, _) =
+        meshly_core_test_support::test_endpoint_in_lookup(provider_dir.path(), lookup.clone())
+            .await
+            .unwrap();
     let provider_session = register_with_server(
         &provider,
         server.id(),
@@ -117,9 +118,10 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
     assert_eq!(provider_session.authenticated, Some(false));
 
     let consumer_dir = tempdir().unwrap();
-    let (consumer, _) = meshly_core_test_support::test_endpoint_in_lookup(consumer_dir.path(), lookup.clone())
-        .await
-        .unwrap();
+    let (consumer, _) =
+        meshly_core_test_support::test_endpoint_in_lookup(consumer_dir.path(), lookup.clone())
+            .await
+            .unwrap();
     let consumer_session =
         register_with_server(&consumer, server.id(), &registration(Vec::new()), None)
             .await
@@ -133,6 +135,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
             name: "web".into(),
             local_bind: "127.0.0.1:0".parse().unwrap(),
             shared_secret: b"secret".to_vec(),
+            provider_node_id: None,
         },
         server_addr: iroh::EndpointAddr::new(server.id()),
         group,

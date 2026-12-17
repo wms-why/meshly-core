@@ -85,8 +85,11 @@ leaves behind — and (c) writes with the scalars before the tables, because
   `[[expose]]` / `[[static]]` / `[[ssh]]` vs `[[consume]]` / `[[ssh_forward]]`
   may coexist.
 - `meshly-core-client id` — print or generate this host's iroh NodeID.
-- `meshly-core-client pair` — emit a pairing QR (legacy group token +
-  per-service secret) for one published service, or read one back.
+- `meshly-core-client pair` — emit a pairing QR for one published service, or
+  read one back. Group configs carry the legacy group token + secret; a
+  group-less provider emits a direct invite (`direct = true`, `srv` is the
+  provider's own NodeID, no control plane or group) that imports as a
+  `[[consume]]` with `node_id`.
 - `meshly-core-client import <code|file|->` — apply an invite code to
   `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
   stdin. One code can carry the control plane, a group and a service, so this
@@ -465,6 +468,10 @@ bridge):
 - No group is not the legacy group: `join_names()` is empty for a group-less
   config and `"default"` only for a legacy `group_token`. Never collapse the
   two.
+- A direct pairing (`[[consume]].node_id`, `ServiceInvite.direct`) never
+  touches `[server]`, never registers and never falls back to relay. `group`
+  and `node_id` are mutually exclusive and a direct consumer requires an
+  explicit `shared_secret`.
 
 ## Groups
 

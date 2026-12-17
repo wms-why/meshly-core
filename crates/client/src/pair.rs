@@ -84,7 +84,12 @@ pub struct PairingPayload {
     ///
     /// Still the shape a `meshly1.` code carries. New codes issued for a
     /// `[[join]]` group use [`Self::group`] + [`Self::password`] instead.
+    /// Empty for a direct node-to-node pairing.
     pub grp: String,
+    /// Direct node-to-node pairing: `srv` is the **provider** NodeID and no
+    /// control plane or group is used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     /// Service name to consume.
     pub svc: String,
     /// Per-service shared secret; must match the provider's `[[expose]]`.
@@ -116,7 +121,9 @@ pub enum PairError {
     BadService(String),
     #[error("pairing payload declares an invalid server NodeID {0:?}")]
     BadServer(String),
-    #[error("pairing payload suggests a non-loopback bind {0:?}; the consumer's Host header must stay on loopback")]
+    #[error(
+        "pairing payload suggests a non-loopback bind {0:?}; the consumer's Host header must stay on loopback"
+    )]
     BadBind(String),
     #[error("pairing payload is {len} bytes, over the {max}-byte scannable limit")]
     TooLarge { len: usize, max: usize },
@@ -170,6 +177,30 @@ impl PairingPayload {
             v: PAYLOAD_VERSION,
             srv: srv.into(),
             grp: grp.into(),
+            direct: false,
+            svc: svc.into(),
+            sec: sec.into(),
+            bind,
+            label,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// Build a direct node-to-node pairing: `provider` is the provider
+    /// host's NodeID; no control plane or group is involved.
+    pub fn new_direct(
+        provider: impl Into<String>,
+        svc: impl Into<String>,
+        sec: impl Into<String>,
+        bind: Option<String>,
+        label: Option<String>,
+    ) -> Result<Self, PairError> {
+        let payload = Self {
+            v: PAYLOAD_VERSION,
+            srv: provider.into(),
+            grp: String::new(),
+            direct: true,
             svc: svc.into(),
             sec: sec.into(),
             bind,
@@ -184,10 +215,15 @@ impl PairingPayload {
         InvitePayload::Service(ServiceInvite {
             v: self.v,
             srv: self.srv.clone(),
+            direct: self.direct,
             url: None,
             group: None,
             password: None,
-            grp: Some(self.grp.clone()),
+            grp: if self.direct {
+                None
+            } else {
+                Some(self.grp.clone())
+            },
             svc: self.svc.clone(),
             sec: Some(self.sec.clone()),
             bind: self.bind.clone(),
@@ -201,9 +237,7 @@ impl PairingPayload {
     /// bind, service-name syntax, the version gate) are the invite format's,
     /// not this module's.
     pub fn validate(&self) -> Result<(), PairError> {
-        self.as_invite()
-            .validate()
-            .map_err(from_invite_error)
+        self.as_invite().validate().map_err(from_invite_error)
     }
 
     /// Serialise to the single-line string a QR code carries.
@@ -231,6 +265,21 @@ impl PairingPayload {
 
     /// Convert the shared service payload back to this module's shape.
     fn from_service(service: ServiceInvite) -> Result<Self, PairError> {
+        let Some(sec) = service.sec else {
+            return Err(PairError::EmptyField("sec"));
+        };
+        if service.direct {
+            return Ok(Self {
+                v: PAYLOAD_VERSION,
+                srv: service.srv,
+                grp: String::new(),
+                direct: true,
+                svc: service.svc,
+                sec,
+                bind: service.bind,
+                label: service.label,
+            });
+        }
         // A `group` + `password` code describes a derived credential, which
         // this legacy-shaped type cannot represent; only `grp` fits.
         let Some(grp) = service.grp else {
@@ -240,13 +289,11 @@ impl PairingPayload {
                     .into(),
             ));
         };
-        let Some(sec) = service.sec else {
-            return Err(PairError::EmptyField("sec"));
-        };
         Ok(Self {
             v: PAYLOAD_VERSION,
             srv: service.srv,
             grp,
+            direct: false,
             svc: service.svc,
             sec,
             bind: service.bind,
@@ -346,6 +393,24 @@ mod tests {
             Some("macbook dsh".into()),
         )
         .expect("valid sample")
+    }
+
+    #[test]
+    fn direct_round_trips_without_group() {
+        let payload = PairingPayload::new_direct(
+            SERVER,
+            "dsh",
+            "per-service-secret",
+            Some("127.0.0.1:19093".into()),
+            Some("direct laptop".into()),
+        )
+        .expect("valid direct payload");
+        assert!(payload.direct);
+        assert!(payload.grp.is_empty());
+        let text = payload.encode().unwrap();
+        let decoded = PairingPayload::decode(&text).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(decoded.direct);
     }
 
     #[test]
@@ -462,9 +527,7 @@ mod tests {
 
     #[test]
     fn rejects_an_invalid_service_name() {
-        assert!(
-            PairingPayload::new(SERVER, "g", "Not Valid", "s", None, None).is_err()
-        );
+        assert!(PairingPayload::new(SERVER, "g", "Not Valid", "s", None, None).is_err());
         assert!(PairingPayload::new(SERVER, "g", "control", "s", None, None).is_err());
     }
 
@@ -572,6 +635,9 @@ mod tests {
         image::DynamicImage::ImageLuma8(buffer)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        assert!(decode_image(&png).is_err(), "an unrelated QR is not a pairing");
+        assert!(
+            decode_image(&png).is_err(),
+            "an unrelated QR is not a pairing"
+        );
     }
 }

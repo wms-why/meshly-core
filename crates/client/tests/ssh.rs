@@ -15,9 +15,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointAddr};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -127,6 +127,7 @@ fn ssh_forward_state(
             name: TEST_SERVICE.to_string(),
             local_bind: "127.0.0.1:0".parse().unwrap(),
             shared_secret: TEST_SECRET.to_vec(),
+            provider_node_id: None,
         },
         server_addr: EndpointAddr::new(provider_id),
         group: GroupControl::new(TEST_GROUP, TEST_GROUP),
