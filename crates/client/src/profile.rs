@@ -86,7 +86,7 @@ impl Profile {
                 return Err(err).with_context(|| format!("read config {}", path.display()));
             }
         };
-        let config: ClientConfig = toml::from_str(&text).with_context(|| {
+        let config = ClientConfig::parse_unvalidated(&text).with_context(|| {
             format!(
                 "parse config {} (it is not rewritten on a parse error)",
                 path.display()

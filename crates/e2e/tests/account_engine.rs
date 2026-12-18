@@ -52,6 +52,15 @@ fn account_token(node_id: &str, sub: &str) -> String {
 const AKID_B64: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
 
 fn account_token_with_akid(node_id: &str, sub: &str, akid: Option<&str>) -> String {
+    account_token_with_akid_and_jti(node_id, sub, akid, "jti-account-engine")
+}
+
+fn account_token_with_akid_and_jti(
+    node_id: &str,
+    sub: &str,
+    akid: Option<&str>,
+    jti: &str,
+) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -59,7 +68,7 @@ fn account_token_with_akid(node_id: &str, sub: &str, akid: Option<&str>) -> Stri
     let claims = EntitlementClaims {
         iss: ISSUER.into(),
         sub: sub.into(),
-        jti: "jti-account-engine".into(),
+        jti: jti.into(),
         node: node_id.into(),
         scopes: vec!["meshly.core.relay".into()],
         plan: "pro".into(),
@@ -439,6 +448,266 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     assert_eq!(
         re_signed_in.consumers["db"].group.as_deref(),
         Some("account")
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// A same-account token refresh (same `sub`, new `jti`/expiry/akid) must not
+/// tear the account session down: the control loop, command controls and
+/// consumers stay alive and the consumer keeps its bound local address.
+#[tokio::test]
+async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, _state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+
+    let cfg_dir = tempdir().unwrap();
+    let auth_path = cfg_dir.path().join("auth.json");
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("test-secret".into()),
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_and_address_lookup(
+        cfg,
+        AuthCredential::File(auth_path.clone()),
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
+        snap.groups.is_empty()
+            && snap
+                .consumers
+                .get("db")
+                .is_some_and(|c| c.state == ConsumerState::Deferred)
+    })
+    .await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let first_token = account_token_with_akid_and_jti(&node_id, "alice", None, "jti-1");
+    meshly_core_client::auth::login_with_token(&first_token, ISSUER, &node_id, &auth_path, now)
+        .expect("write first auth.json");
+
+    let signed_in = wait_for_status(&mut rx, "initial login binds consumer", |snap| {
+        snap.groups.get("account").is_some_and(|group| {
+            group.kind == "account" && group.control.state == ControlState::Registered
+        }) && snap
+            .consumers
+            .get("db")
+            .is_some_and(|consumer| consumer.local_addr.is_some())
+    })
+    .await;
+    let initial_addr = signed_in.consumers["db"]
+        .local_addr
+        .clone()
+        .expect("consumer bound");
+    let initial_scope_prefix = signed_in.groups["account"].scope_key_prefix.clone();
+
+    // Same `sub`, new token with an `akid` so the refreshed data key changes
+    // presence and therefore produces an observable status update. Every
+    // snapshot between the login and that update must keep the same account
+    // session and the same consumer binding.
+    let refreshed_token =
+        account_token_with_akid_and_jti(&node_id, "alice", Some(AKID_B64), "jti-2");
+    meshly_core_client::auth::login_with_token(&refreshed_token, ISSUER, &node_id, &auth_path, now)
+        .expect("write refreshed auth.json");
+
+    let mut last_snapshot: Option<RuntimeSnapshot> = None;
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match rx.recv().await {
+                Some(ClientEvent::Status(snap)) => {
+                    last_snapshot = Some(snap.clone());
+                    let account = snap.groups.get("account").unwrap_or_else(|| {
+                        panic!("account session disappeared across same-subject refresh: {snap:?}")
+                    });
+                    assert_eq!(account.kind, "account", "{snap:?}");
+                    assert_eq!(
+                        account.scope_key_prefix, initial_scope_prefix,
+                        "same subject keeps the same account scope: {snap:?}"
+                    );
+                    if let Some(consumer) = snap.consumers.get("db") {
+                        assert_ne!(
+                            consumer.state,
+                            ConsumerState::Failed,
+                            "consumer failed across same-subject refresh: {snap:?}"
+                        );
+                        if let Some(addr) = consumer.local_addr.as_deref() {
+                            assert_eq!(
+                                addr, initial_addr,
+                                "consumer was re-bound across same-subject refresh: {snap:?}"
+                            );
+                        }
+                    }
+                    if account.has_data_key
+                        && account.control.state == ControlState::Registered
+                        && snap.consumers.get("db").is_some_and(|consumer| {
+                            consumer.local_addr.as_deref() == Some(initial_addr.as_str())
+                        })
+                    {
+                        return snap;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("engine closed the event channel during token refresh"),
+            }
+        }
+    })
+    .await;
+    let refreshed = result.unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for the same-subject token refresh; last snapshot: {last_snapshot:?}"
+        )
+    });
+    assert_eq!(
+        refreshed.consumers["db"].local_addr.as_deref(),
+        Some(initial_addr.as_str())
+    );
+    assert_ne!(refreshed.consumers["db"].state, ConsumerState::Failed);
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(20), engine)
+        .await
+        .expect("engine returned after cancel")
+        .expect("engine task did not panic")
+        .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// Switching to a token for a different `sub` replaces the account session:
+/// the old scope/consumers are torn down and the new account registers and
+/// re-binds its consumer.
+#[tokio::test]
+async fn different_subject_token_replaces_the_account_session() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+
+    let cfg_dir = tempdir().unwrap();
+    let auth_path = cfg_dir.path().join("auth.json");
+    let cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+            shared_secret: Some("test-secret".into()),
+            groups: Vec::new(),
+        }],
+        consume: vec![ConsumeConfig {
+            name: "db".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: Some("test-secret".into()),
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(cfg_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let node_id = meshly_core_client::node_id(Some(&cfg_dir.path().join("identity.key")))
+        .expect("generate identity");
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let cancel = CancellationToken::new();
+    let engine = tokio::spawn(run_with_auth_and_address_lookup(
+        cfg,
+        AuthCredential::File(auth_path.clone()),
+        cancel.clone(),
+        tx,
+        lookup,
+    ));
+
+    wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
+        snap.groups.is_empty()
+            && snap
+                .consumers
+                .get("db")
+                .is_some_and(|c| c.state == ConsumerState::Deferred)
+    })
+    .await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let alice_token = account_token_with_akid_and_jti(&node_id, "alice", None, "jti-alice");
+    meshly_core_client::auth::login_with_token(&alice_token, ISSUER, &node_id, &auth_path, now)
+        .expect("write alice auth.json");
+
+    let alice = wait_for_status(&mut rx, "alice account session bound", |snap| {
+        snap.groups.get("account").is_some_and(|group| {
+            group.kind == "account" && group.control.state == ControlState::Registered
+        }) && snap
+            .consumers
+            .get("db")
+            .is_some_and(|consumer| consumer.local_addr.is_some())
+    })
+    .await;
+    let alice_scope_prefix = alice.groups["account"].scope_key_prefix.clone();
+
+    let bob_token = account_token_with_akid_and_jti(&node_id, "bob", None, "jti-bob");
+    meshly_core_client::auth::login_with_token(&bob_token, ISSUER, &node_id, &auth_path, now)
+        .expect("write bob auth.json");
+
+    let bob = wait_for_status(&mut rx, "bob account session replaces alice", |snap| {
+        let account = snap.groups.get("account");
+        let replaced = account.is_some_and(|group| {
+            group.kind == "account"
+                && group.scope_key_prefix != alice_scope_prefix
+                && group.control.state == ControlState::Registered
+        });
+        let bound = snap.consumers.get("db").is_some_and(|consumer| {
+            consumer.group.as_deref() == Some("account")
+                && consumer.local_addr.is_some()
+                && consumer.state != ConsumerState::Failed
+        });
+        replaced && bound
+    })
+    .await;
+    assert_ne!(bob.groups["account"].scope_key_prefix, alice_scope_prefix);
+    assert_eq!(bob.consumers["db"].group.as_deref(), Some("account"));
+    assert!(bob.consumers["db"].local_addr.is_some());
+    assert_ne!(bob.consumers["db"].state, ConsumerState::Failed);
+    let bob_scope = account_group_scope("bob");
+    assert_eq!(
+        state
+            .resolve_service("web", &bob_scope)
+            .map(|id| id.to_string()),
+        Some(node_id.clone()),
+        "provider re-registered under the new account scope"
     );
 
     cancel.cancel();

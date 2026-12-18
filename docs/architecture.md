@@ -30,12 +30,14 @@ One TOML file per process, one type per file: `server.toml` parses into
 declares only its own role's sections and sets `#[serde(deny_unknown_fields)]`,
 so `[policy]` in a client file or `[[expose]]` in a server file is a TOML parse
 error — a config cannot be "half server", and no call site has to sniff the role
-back out. `ClientConfig::load_from_str` deserialises the raw table set first
-and then normalises it, so an unknown `kind`, a field that does not match the
-`kind`, or the same service declared in both a legacy table and the canonical
-table is a `ConfigError::Validate` (`79`); callers that deserialise
-`ClientConfig` directly through `toml::from_str` (the lenient profile loader)
-see those normalisation failures as TOML parse errors. The pieces both share (`CommonConfig`, `LoggingConfig`,
+back out. `ClientConfig::parse_unvalidated` deserialises the raw table set first and then
+normalises it without running field-level validation, so an unknown `kind`, a
+field that does not match the `kind`, or the same service declared in both a
+legacy table and the canonical table is a `ConfigError::Validate` (`79`) on both
+paths; `ClientConfig::load_from_str` is `parse_unvalidated` followed by
+`validate()`, and the lenient profile loader (`profile::load_or_default`) uses
+`parse_unvalidated` so it keeps the same normalisation errors as
+`ConfigError::Validate` while leaving field-level checks to a later `save()`. The pieces both share (`CommonConfig`, `LoggingConfig`,
 `ConfigError`, `EXIT_NOT_READY`, `EXIT_CONFIG_INVALID`, `GroupCredential`) live in
 `common::config`, which also re-exports every public section type so
 `meshly_core_common::config::<Type>` stays the one import path.
@@ -332,6 +334,38 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   both call sites pass one in; `--offline` fills `pid: null`, `uptime_secs: 0`
   and `source: "offline"`. This is a source-level break for a library caller —
   a minor bump — while the document change stays additive.
+
+### Compatibility since release 0.1.8 (unreleased)
+
+Breaking changes for embedders (`meshly-desktop` and other library callers)
+accumulated since the last published client release (`0.1.8`). None of these
+is released yet.
+
+- **Client publish API removed.** `PublishRequest` / `PublishOutcome` are no
+  longer exported from `meshly_core_client`; `RuntimeSnapshot.publishers`,
+  `PublisherStatus`, `PublisherState`, `describe_publisher`,
+  `set_publisher_url` and `set_publisher_error` are gone.
+- **Status structs changed.** `RuntimeStatus::describe_group` takes an extra
+  `has_data_key: bool`; `GroupStatus` gained `has_data_key`; `RuntimeSnapshot`
+  gained `control_plane_required` (old state files without that key read it as
+  `true`).
+- **Handshake/provider types changed.**
+  `meshly_core_common::handshake::ServeContext.server_node_id` is now
+  `Option<EndpointId>` and `relay_allowed` takes the matching optional server
+  id; `ExposeSpec` / `StaticSpec` / `SshSpec`'s `accepted_secrets` is now the
+  shared `crate::provider::AcceptedSecrets` handle rather than a plain vector.
+- **Entitlement tokens.** `EntitlementClaims` gained `akid: Option<String>`;
+  `decode_akid` and `derive_account_data_key` are new helpers.
+- **Client config.** `ClientConfig`'s `Serialize` now writes only
+  `[[provide]]` / `[[consume]]` (legacy tables still read); `try_consumer_group`
+  and `parse_unvalidated` are new; `[[consume]]` / `[[ssh_forward]]` gained
+  `addrs` and `relay_url`.
+- **Client library exports/specs.** `is_config_invalid`, `is_startup_not_ready`
+  and `ServerAddrCell` are new exports; `ConsumeSpec` gained `provider_addrs` /
+  `provider_relay`; `ServerAddrCell::set` now takes the control-plane metadata
+  argument.
+- **Invites.** `ServiceInvite` gained `kind` (serialised on the wire as
+  `service_kind`), `addrs` and `relay`.
 
 ### Cargo features
 

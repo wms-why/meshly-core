@@ -1203,10 +1203,22 @@ impl ClientConfig {
 
     /// Parse and validate a `ClientConfig` from a TOML string.
     pub fn load_from_str(text: &str) -> Result<Self, ConfigError> {
-        let raw: RawClientConfig = toml::from_str(text)?;
-        let cfg = raw.into_config().map_err(ConfigError::Validate)?;
+        let cfg = Self::parse_unvalidated(text)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Parse a `ClientConfig` from a TOML string and normalise the raw tables
+    /// without running the field-level `validate()` pass.
+    ///
+    /// This is the lenient profile path: an unknown `kind`, a field that does
+    /// not match the `kind`, or the same service declared in both a legacy and
+    /// the canonical table is still a [`ConfigError::Validate`] error, while
+    /// field-level problems (an invalid service name, a bad logging level, a
+    /// missing group reference) are left for [`ClientConfig::validate`].
+    pub fn parse_unvalidated(text: &str) -> Result<Self, ConfigError> {
+        let raw: RawClientConfig = toml::from_str(text)?;
+        raw.into_config().map_err(ConfigError::Validate)
     }
 
     /// Validate a client config.
@@ -3627,5 +3639,57 @@ keepalive_secs = 15
         assert_eq!(back.ssh_forward[0].name, "office");
         assert_eq!(back.ssh_forward[0].user.as_deref(), Some("root"));
         assert_eq!(back.ssh_forward[0].keepalive_secs, Some(15));
+    }
+
+    #[test]
+    fn parse_unvalidated_reports_normalization_failures_as_validate() {
+        let cases = [
+            (
+                "[[provide]]\nkind = \"udp\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:80\"\nshared_secret = \"s\"\n",
+                "unknown kind",
+            ),
+            (
+                "[[provide]]\nkind = \"tcp\"\nname = \"x\"\nlocal_addr = \"127.0.0.1:80\"\nroot_dir = \"/tmp\"\nshared_secret = \"s\"\n",
+                "does not accept",
+            ),
+            (
+                "[[expose]]\nname = \"web\"\nlocal_addr = \"127.0.0.1:80\"\nshared_secret = \"s\"\n\n[[provide]]\nkind = \"tcp\"\nname = \"web\"\nlocal_addr = \"127.0.0.1:81\"\nshared_secret = \"s\"\n",
+                "both legacy",
+            ),
+        ];
+        for (body, expected) in cases {
+            let text = format!("server_node_id = \"{PROVIDER}\"\n{body}");
+            let err = ClientConfig::parse_unvalidated(&text).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validate(_)),
+                "expected a validate error for {body:?}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in error for {body:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_unvalidated_skips_field_level_validation() {
+        let text = format!(
+            r#"
+server_node_id = "{PROVIDER}"
+group_token = "tok"
+
+[[expose]]
+name = "Bad Name!"
+local_addr = "127.0.0.1:22"
+shared_secret = "s"
+"#
+        );
+        assert!(
+            ClientConfig::load_from_str(&text).is_err(),
+            "the full loader still validates service names"
+        );
+        let cfg = ClientConfig::parse_unvalidated(&text).expect("normalization alone accepts it");
+        assert_eq!(cfg.expose.len(), 1);
+        assert_eq!(cfg.expose[0].name, "Bad Name!");
     }
 }

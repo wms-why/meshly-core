@@ -249,6 +249,10 @@ pub struct RuntimeStatus {
     /// exactly one permit, so a burst of transitions collapses into one wake-up
     /// and the reader re-reads the whole snapshot anyway.
     changed: Notify,
+    /// Broadcast generation counter for internal watchers (the event stream
+    /// and the state-file writer). Both must observe every change; a single
+    /// `Notify` permit would wake only one of them.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl RuntimeStatus {
@@ -267,6 +271,7 @@ impl RuntimeStatus {
             control_plane: RwLock::new(ControlPlaneStatus::default()),
             control_plane_required: RwLock::new(false),
             changed: Notify::new(),
+            changes: tokio::sync::watch::channel(0u64).0,
         })
     }
 
@@ -276,7 +281,14 @@ impl RuntimeStatus {
         self.changed.notified().await;
     }
 
+    /// A broadcast receiver that observes every state change, for internal
+    /// watchers that run alongside another waiter.
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
     fn touch(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
         self.changed.notify_one();
     }
 
@@ -1370,6 +1382,7 @@ pub(crate) async fn watch_state_file(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // `interval`'s first tick is immediate; the loop writes before waiting.
     ticker.tick().await;
+    let mut changes = status.subscribe();
     loop {
         let state = ClientState {
             schema: STATE_SCHEMA,
@@ -1388,7 +1401,7 @@ pub(crate) async fn watch_state_file(
             biased;
             _ = cancel.cancelled() => break,
             _ = ticker.tick() => {}
-            _ = status.changed() => {}
+            _ = changes.changed() => {}
         }
     }
 }

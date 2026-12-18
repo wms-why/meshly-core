@@ -263,6 +263,34 @@ invite for a group-less config and a `group` + `password` service invite for a
   server's is `meshly-core-server id` (`--quiet` for the bare value). Never
   point an operator at the client binary for a `server_node_id`.
 
+## Compatibility since release 0.1.8 (unreleased)
+
+Breaking changes embedders (`meshly-desktop`, other library callers) must
+account for when upgrading from client `0.1.8` (none of these is released yet);
+the full list with context lives in `docs/architecture.md`, "Compatibility
+since release 0.1.8 (unreleased)".
+
+- Client publish API removed: `PublishRequest` / `PublishOutcome` are no longer
+  exported from `meshly_core_client`; `RuntimeSnapshot.publishers`,
+  `PublisherStatus`, `PublisherState`, `describe_publisher`,
+  `set_publisher_url` and `set_publisher_error` are gone.
+- `RuntimeStatus::describe_group` takes `has_data_key: bool`;
+  `GroupStatus` gained `has_data_key`; `RuntimeSnapshot` gained
+  `control_plane_required` (old state files without it read as `true`).
+- `meshly_core_common::handshake::ServeContext.server_node_id` is now
+  `Option<EndpointId>` and `relay_allowed` changed accordingly; `ExposeSpec` /
+  `StaticSpec` / `SshSpec`'s `accepted_secrets` is now
+  `crate::provider::AcceptedSecrets` (a shared handle).
+- `EntitlementClaims` gained `akid: Option<String>`; new `decode_akid`,
+  `derive_account_data_key`.
+- `ClientConfig`'s `Serialize` writes only `[[provide]]` / `[[consume]]`
+  (legacy tables still read); new `try_consumer_group` / `parse_unvalidated`;
+  `[[consume]]` / `[[ssh_forward]]` gained `addrs` / `relay_url`.
+- New `meshly_core_client::{is_config_invalid, is_startup_not_ready,
+  ServerAddrCell}`; `ConsumeSpec` gained `provider_addrs` / `provider_relay`;
+  `ServerAddrCell::set` now takes control-plane metadata.
+- `ServiceInvite` gained `kind` (wire name `service_kind`), `addrs`, `relay`.
+
 ## Reference index
 
 | Document | Read it for |

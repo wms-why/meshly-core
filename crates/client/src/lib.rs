@@ -601,6 +601,10 @@ struct Session {
     /// `Hello.group_token`; empty for account (the server derives `u1:`)
     /// and direct sessions.
     scope_key: String,
+    /// The account subject (`claims.sub`) for an implicit account session;
+    /// `None` for every other session kind. Used to tell a token refresh for
+    /// the same account from a switch to a different account.
+    subject: Option<String>,
     /// The group data-plane key, when the session derives one.
     data_key: Option<[u8; 32]>,
     control: Arc<GroupControl>,
@@ -746,6 +750,7 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
             name,
             kind,
             scope_key,
+            subject: None,
             data_key,
             control,
         });
@@ -775,6 +780,7 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
             name: ACCOUNT_GROUP_NAME.to_string(),
             kind: SessionKind::Account,
             scope_key: String::new(),
+            subject: Some(claims.sub),
             data_key,
             control,
         });
@@ -1215,6 +1221,7 @@ async fn spawn_consumer_entry(
             name: "direct".to_string(),
             kind: SessionKind::Direct,
             scope_key: String::new(),
+            subject: None,
             data_key: None,
             control: GroupControl::new("direct", ""),
         };
@@ -1756,14 +1763,16 @@ async fn run_inner(
     // URL target) keeps refreshing discovery on the document TTL in the
     // background instead of pinning the startup snapshot forever. A config
     // that requires no control session never resolves discovery.
+    let mut refresh_discovery_started = false;
     if target.url.is_some() && needs_control_session {
         tasks.spawn(refresh_discovery_loop(
             target.clone(),
-            refresh_options,
+            refresh_options.clone(),
             groups.status.clone(),
             server_addr_cell.clone(),
             cancel.clone(),
         ));
+        refresh_discovery_started = true;
     }
 
     // The state file is how `status`/`peers` observe this process without
@@ -1805,72 +1814,127 @@ async fn run_inner(
                     let claims = token.as_deref().and_then(|token| {
                         meshly_core_common::auth::decode_unverified_claims(token).ok()
                     });
-                    if groups.has_account() {
-                        teardown_account_session(
-                            &secret_refresher,
-                            &mut groups,
-                            &mut account_control,
-                            &mut account_handles,
-                            &mut deferred_consumers,
-                            &mut command_controls,
-                            &auth,
-                        )
-                        .await;
-                    }
-                    if let Some(claims) = claims {
-                        let scope_key =
-                            meshly_core_common::group::account_group_scope(&claims.sub);
-                        let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
-                        let data_key = account_data_key(&claims);
-                        groups
-                            .status
-                            .describe_group(
-                                ACCOUNT_GROUP_NAME,
-                                "account",
-                                &meshly_core_common::group::redact_scope_key(&scope_key),
-                                data_key.is_some(),
+                    let same_account = claims.as_ref().is_some_and(|claims| {
+                        groups.account().is_some_and(|session| {
+                            session.subject.as_deref() == Some(claims.sub.as_str())
+                        })
+                    });
+                    if same_account {
+                        let claims = claims.expect("same_account implies parseable claims");
+                        let new_data_key = account_data_key(&claims);
+                        let key_presence_changed = groups
+                            .sessions
+                            .iter_mut()
+                            .find(|session| session.kind == SessionKind::Account)
+                            .map(|account| {
+                                let changed =
+                                    account.data_key.is_some() != new_data_key.is_some();
+                                account.data_key = new_data_key;
+                                changed
+                            })
+                            .unwrap_or(false);
+                        if key_presence_changed {
+                            let scope_key =
+                                meshly_core_common::group::account_group_scope(&claims.sub);
+                            groups
+                                .status
+                                .describe_group(
+                                    ACCOUNT_GROUP_NAME,
+                                    "account",
+                                    &meshly_core_common::group::redact_scope_key(&scope_key),
+                                    new_data_key.is_some(),
+                                )
+                                .await;
+                        }
+                        // A provider with no explicit secret picks up a
+                        // rotated account `data_key` for the next handshake.
+                        secret_refresher.refresh(&groups).await;
+                        debug!(
+                            sub = %claims.sub,
+                            "token refreshed, keeping account session"
+                        );
+                    } else {
+                        if groups.has_account() {
+                            teardown_account_session(
+                                &secret_refresher,
+                                &mut groups,
+                                &mut account_control,
+                                &mut account_handles,
+                                &mut deferred_consumers,
+                                &mut command_controls,
+                                &auth,
                             )
                             .await;
-                        groups.sessions.push(Session {
-                            name: ACCOUNT_GROUP_NAME.to_string(),
-                            kind: SessionKind::Account,
-                            scope_key: String::new(),
-                            data_key,
-                            control: control.clone(),
-                        });
-                        // A provider with no explicit secret picks up the
-                        // account `data_key` for the next handshake.
-                        secret_refresher.refresh(&groups).await;
-                        groups.status.set_control_plane_required(true).await;
-                        command_controls.push(control);
-                        let mut registrations =
-                            provider_registrations(&config, |_: &[String]| {
-                                vec![ACCOUNT_GROUP_NAME.to_string()]
+                        }
+                        if let Some(claims) = claims {
+                            let scope_key =
+                                meshly_core_common::group::account_group_scope(&claims.sub);
+                            let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
+                            let data_key = account_data_key(&claims);
+                            groups
+                                .status
+                                .describe_group(
+                                    ACCOUNT_GROUP_NAME,
+                                    "account",
+                                    &meshly_core_common::group::redact_scope_key(&scope_key),
+                                    data_key.is_some(),
+                                )
+                                .await;
+                            groups.sessions.push(Session {
+                                name: ACCOUNT_GROUP_NAME.to_string(),
+                                kind: SessionKind::Account,
+                                scope_key: String::new(),
+                                subject: Some(claims.sub),
+                                data_key,
+                                control: control.clone(),
                             });
-                        let services = registrations
-                            .remove(ACCOUNT_GROUP_NAME)
-                            .unwrap_or_default();
-                        let account = groups
-                            .account()
-                            .expect("account session was just added");
-                        account_control = Some(spawn_account_control_loop(
-                            &mut control_tasks,
-                            &engine,
-                            &groups,
-                            account,
-                            services,
-                        ));
-                        if let Err(e) = spawn_deferred_consumers(
-                            &config,
-                            &engine,
-                            &groups,
-                            &mut deferred_consumers,
-                            &mut tasks,
-                            &mut account_handles,
-                        )
-                        .await
-                        {
-                            warn!(err = %e, "failed to start account consumers after login");
+                            // A provider with no explicit secret picks up the
+                            // account `data_key` for the next handshake.
+                            secret_refresher.refresh(&groups).await;
+                            groups.status.set_control_plane_required(true).await;
+                            command_controls.push(control);
+                            let mut registrations =
+                                provider_registrations(&config, |_: &[String]| {
+                                    vec![ACCOUNT_GROUP_NAME.to_string()]
+                                });
+                            let services = registrations
+                                .remove(ACCOUNT_GROUP_NAME)
+                                .unwrap_or_default();
+                            let account = groups
+                                .account()
+                                .expect("account session was just added");
+                            account_control = Some(spawn_account_control_loop(
+                                &mut control_tasks,
+                                &engine,
+                                &groups,
+                                account,
+                                services,
+                            ));
+                            if let Err(e) = spawn_deferred_consumers(
+                                &config,
+                                &engine,
+                                &groups,
+                                &mut deferred_consumers,
+                                &mut tasks,
+                                &mut account_handles,
+                            )
+                            .await
+                            {
+                                warn!(err = %e, "failed to start account consumers after login");
+                            }
+                            // A run that started signed out skipped the startup
+                            // refresh loop; once a URL target has a control
+                            // session, keep discovery fresh from here on.
+                            if target.url.is_some() && !refresh_discovery_started {
+                                tasks.spawn(refresh_discovery_loop(
+                                    target.clone(),
+                                    refresh_options.clone(),
+                                    groups.status.clone(),
+                                    server_addr_cell.clone(),
+                                    cancel.clone(),
+                                ));
+                                refresh_discovery_started = true;
+                            }
                         }
                     }
                 }
@@ -2197,13 +2261,14 @@ async fn watch_status(
     events: mpsc::Sender<ClientEvent>,
     cancel: CancellationToken,
 ) {
+    let mut changes = status.subscribe();
     let mut last = status.snapshot().await;
     emit(&events, ClientEvent::Status(last.clone()));
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = status.changed() => {
+            _ = changes.changed() => {
                 let snap = status.snapshot().await;
                 if snap != last {
                     last = snap.clone();
