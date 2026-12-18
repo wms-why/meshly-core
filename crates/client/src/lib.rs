@@ -102,7 +102,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::config::ClientConfig;
+use meshly_core_common::config::{ClientConfig, ResolvedServerTarget, ServerTargetMode};
 
 use control_client::{ControlContext, control_loop};
 
@@ -568,6 +568,12 @@ const NO_ACCOUNT_DATA_KEY_REASON: &str = "not started: no shared_secret and no a
 /// A missing or malformed `akid` leaves the account group discovery-only
 /// (`None`). Never derive this from `sub`: `sub` is public, so anyone who
 /// knows it could bypass the control plane and pass a provider's HMAC check.
+///
+/// The `akid` must stay stable for an account. A token refresh whose `akid`
+/// value changes (including gaining or losing it) derives a different key,
+/// and because spawned consumers captured the old key at spawn time the
+/// refresh restarts the implicit account session so consumers re-spawn with
+/// the new key.
 fn account_data_key(claims: &meshly_core_common::auth::EntitlementClaims) -> Option<[u8; 32]> {
     let raw = claims.akid.as_deref()?;
     match meshly_core_common::auth::decode_akid(raw) {
@@ -1566,6 +1572,43 @@ impl EndpointNetworkMode {
     }
 }
 
+/// A self-hosted URL target has no relay in the config and discovery did not
+/// supply one. Falling back to the public n0 network would break the
+/// zero-outbound-traffic invariant for self-hosted deployments.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "self-hosted [server] target has no relay: a self-hosted target learns its relay from \
+     discovery; make discovery reachable or set `[server].relay_url` explicitly (refusing to \
+     fall back to the public n0 network)"
+)]
+struct MissingSelfHostedRelay;
+
+/// Decide which network mode the endpoint installs from the config target and
+/// an optional discovery result.
+///
+/// An operator-configured relay or a discovery-provided relay switches the
+/// endpoint to an isolated custom relay; only the official target (or an
+/// identity-only self-hosted target) may fall back to the public n0 preset.
+/// A self-hosted target with no relay and no discovery result is an error
+/// rather than a silent fallback to n0 (the startup path turns a failed
+/// self-hosted discovery into `StartupNotReady` before this point).
+fn startup_network_mode(
+    target: &ResolvedServerTarget,
+    resolved: Option<&ResolvedControlPlane>,
+) -> Result<EndpointNetworkMode> {
+    let relay_url = resolved
+        .and_then(|resolved| resolved.relay_url.as_deref())
+        .or(target.relay_url.as_deref());
+    if target.mode == ServerTargetMode::SelfHosted
+        && target.uses_discovery()
+        && resolved.is_none()
+        && relay_url.is_none()
+    {
+        return Err(MissingSelfHostedRelay.into());
+    }
+    EndpointNetworkMode::for_relay(relay_url)
+}
+
 #[allow(clippy::too_many_arguments)] // internal seam; public run_* variants stay small
 async fn run_inner(
     config: ClientConfig,
@@ -1599,23 +1642,47 @@ async fn run_inner(
 
     let target = config.resolved_server_target();
     let refresh_options = discovery_options.clone().unwrap_or_default();
-    // One startup predicate decides whether the control plane is touched at
-    // all: a joined/legacy group or a usable login needs a control session;
-    // everything else (pure direct, group-less signed out, deferred consumers)
-    // skips discovery and the probe entirely.
+    // One startup predicate decides whether a control session is required: a
+    // joined/legacy group or a usable login needs one; everything else (pure
+    // direct, group-less signed out, deferred consumers) skips the probe.
     let auth_token_at_startup = auth.resolve();
     let needs_control_session =
         !config.join.is_empty() || config.group_token.is_some() || auth_token_at_startup.is_some();
 
-    // Resolve only when the config needs a control session. A self-hosted
-    // `[server].node_id` resolves without touching the network at all.
-    let control_plane = if needs_control_session {
+    // Discovery is resolved when a control session needs the server identity,
+    // or when a URL target has no configured relay: a self-hosted target's
+    // relay can only be learned from the discovery document, and falling back
+    // to presets::N0 would leak traffic to the official network. Identity-only
+    // targets (`[server].node_id` with no URL) resolve without touching the
+    // network at all.
+    let must_resolve_discovery =
+        needs_control_session || (target.uses_discovery() && target.relay_url.is_none());
+    let control_plane = if must_resolve_discovery {
         let resolved = match &discovery_options {
             Some(options) => crate::discovery::resolve_with(&target, options).await,
             None => crate::discovery::resolve(&target).await,
+        };
+        match resolved {
+            Ok(resolved) => Some(resolved),
+            Err(e) if needs_control_session => {
+                return Err(server_unreachable(e.context("resolve the control plane")));
+            }
+            Err(e) if target.mode == ServerTargetMode::SelfHosted => {
+                return Err(startup_not_ready(e.context(
+                    "resolve the control plane for the self-hosted relay: a self-hosted target \
+                     learns its relay from discovery; make discovery reachable or set \
+                     `[server].relay_url` explicitly",
+                )));
+            }
+            Err(e) => {
+                warn!(
+                    err = %format!("{e:#}"),
+                    "control-plane discovery unreachable; continuing with the configured relay \
+                     (public n0 when none is set)"
+                );
+                None
+            }
         }
-        .map_err(|e| server_unreachable(e.context("resolve the control plane")))?;
-        Some(resolved)
     } else {
         None
     };
@@ -1638,7 +1705,7 @@ async fn run_inner(
             source = resolved.source.as_str(),
             trust = resolved.trust.as_str(),
             discovery_url = resolved.url.as_deref().unwrap_or("-"),
-            server = %server_node_id.expect("resolved control plane has a node id").fmt_short(),
+            server = %resolved.endpoint_id()?.fmt_short(),
             dial_hints = server_addr.as_ref().map(|a| a.addrs.len()).unwrap_or(0),
             "control plane resolved"
         );
@@ -1656,11 +1723,13 @@ async fn run_inner(
             .await;
     }
 
-    let relay_url = match &control_plane {
-        Some(resolved) => resolved.relay_url.clone(),
-        None => target.relay_url.clone(),
-    };
-    let network_mode = EndpointNetworkMode::for_relay(relay_url.as_deref())?;
+    let network_mode = startup_network_mode(&target, control_plane.as_ref()).map_err(|e| {
+        if e.downcast_ref::<MissingSelfHostedRelay>().is_some() {
+            startup_not_ready(e)
+        } else {
+            e
+        }
+    })?;
     info!(
         isolated_relay = !network_mode.uses_n0_preset(),
         "endpoint discovery mode configured"
@@ -1687,8 +1756,9 @@ async fn run_inner(
 
     // The startup gate applies only when a control session is required: can
     // this host reach its control plane? No group, login, expose or consume
-    // section is consulted here.
-    if let Some(server_addr) = &server_addr {
+    // section is consulted here. A discovery resolution done only to learn a
+    // self-hosted relay does not probe.
+    if needs_control_session && let Some(server_addr) = &server_addr {
         probe_control_plane(&endpoint, server_addr)
             .await
             .map_err(|e| server_unreachable(e.context("probe the control plane")))?;
@@ -1814,45 +1884,29 @@ async fn run_inner(
                     let claims = token.as_deref().and_then(|token| {
                         meshly_core_common::auth::decode_unverified_claims(token).ok()
                     });
-                    let same_account = claims.as_ref().is_some_and(|claims| {
+                    let new_data_key = claims.as_ref().and_then(account_data_key);
+                    let same_account_and_key = claims.as_ref().is_some_and(|claims| {
                         groups.account().is_some_and(|session| {
                             session.subject.as_deref() == Some(claims.sub.as_str())
+                                && session.data_key == new_data_key
                         })
                     });
-                    if same_account {
-                        let claims = claims.expect("same_account implies parseable claims");
-                        let new_data_key = account_data_key(&claims);
-                        let key_presence_changed = groups
-                            .sessions
-                            .iter_mut()
-                            .find(|session| session.kind == SessionKind::Account)
-                            .map(|account| {
-                                let changed =
-                                    account.data_key.is_some() != new_data_key.is_some();
-                                account.data_key = new_data_key;
-                                changed
-                            })
-                            .unwrap_or(false);
-                        if key_presence_changed {
-                            let scope_key =
-                                meshly_core_common::group::account_group_scope(&claims.sub);
-                            groups
-                                .status
-                                .describe_group(
-                                    ACCOUNT_GROUP_NAME,
-                                    "account",
-                                    &meshly_core_common::group::redact_scope_key(&scope_key),
-                                    new_data_key.is_some(),
-                                )
-                                .await;
+                    if same_account_and_key {
+                        if let Some(claims) = claims.as_ref() {
+                            // A provider with no explicit secret picks up a
+                            // rotated account `data_key` for the next handshake.
+                            secret_refresher.refresh(&groups).await;
+                            crate::control_client::publish_auth_status(
+                                &groups.status,
+                                &auth,
+                                token.as_deref(),
+                            )
+                            .await;
+                            debug!(
+                                sub = %claims.sub,
+                                "token refreshed, keeping account session"
+                            );
                         }
-                        // A provider with no explicit secret picks up a
-                        // rotated account `data_key` for the next handshake.
-                        secret_refresher.refresh(&groups).await;
-                        debug!(
-                            sub = %claims.sub,
-                            "token refreshed, keeping account session"
-                        );
                     } else {
                         if groups.has_account() {
                             teardown_account_session(
@@ -1870,7 +1924,7 @@ async fn run_inner(
                             let scope_key =
                                 meshly_core_common::group::account_group_scope(&claims.sub);
                             let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
-                            let data_key = account_data_key(&claims);
+                            let data_key = new_data_key;
                             groups
                                 .status
                                 .describe_group(
@@ -1935,6 +1989,19 @@ async fn run_inner(
                                 ));
                                 refresh_discovery_started = true;
                             }
+                            crate::control_client::publish_auth_status(
+                                &groups.status,
+                                &auth,
+                                token.as_deref(),
+                            )
+                            .await;
+                        } else {
+                            crate::control_client::publish_auth_status(
+                                &groups.status,
+                                &auth,
+                                None,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2425,7 +2492,6 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "discovery")]
     async fn background_discovery_refresh_updates_the_shared_address_and_status() {
-        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
         use meshly_core_common::discovery::{
             CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryServerEntry,
             ServerCache, ServerCacheEntry,
@@ -2525,5 +2591,103 @@ mod tests {
         assert!(mode.uses_n0_preset(), "default path keeps presets::N0");
         assert!(matches!(mode, EndpointNetworkMode::PublicN0));
         assert!(mode.relay_mode().is_none());
+    }
+
+    fn target(
+        mode: ServerTargetMode,
+        url: Option<&str>,
+        relay_url: Option<&str>,
+    ) -> ResolvedServerTarget {
+        ResolvedServerTarget {
+            mode,
+            url: url.map(str::to_string),
+            node_id: None,
+            region: None,
+            addrs: Vec::new(),
+            relay_url: relay_url.map(str::to_string),
+        }
+    }
+
+    fn resolved(mode: ServerTargetMode, relay_url: Option<&str>) -> ResolvedControlPlane {
+        ResolvedControlPlane {
+            mode,
+            source: ResolutionSource::Live,
+            url: Some("https://mesh.example.com".into()),
+            node_id: "ab".repeat(32),
+            trust: meshly_core_common::discovery::TrustStatus::TofuFirstUse,
+            addrs: Vec::new(),
+            relay_url: relay_url.map(str::to_string),
+            region: None,
+        }
+    }
+
+    #[test]
+    fn self_hosted_endpoint_uses_the_relay_learned_from_discovery() {
+        let target = target(
+            ServerTargetMode::SelfHosted,
+            Some("https://mesh.example.com"),
+            None,
+        );
+        let resolved = resolved(
+            ServerTargetMode::SelfHosted,
+            Some("https://relay.example.com"),
+        );
+        let mode = startup_network_mode(&target, Some(&resolved)).expect("relay from discovery");
+        assert!(!mode.uses_n0_preset());
+        assert!(matches!(mode, EndpointNetworkMode::CustomRelay(_)));
+    }
+
+    #[test]
+    fn self_hosted_endpoint_uses_the_configured_relay_without_discovery() {
+        let target = target(
+            ServerTargetMode::SelfHosted,
+            Some("https://mesh.example.com"),
+            Some("https://configured-relay.example.com"),
+        );
+        let mode = startup_network_mode(&target, None).expect("configured relay");
+        assert!(!mode.uses_n0_preset());
+        assert!(matches!(mode, EndpointNetworkMode::CustomRelay(_)));
+    }
+
+    #[test]
+    fn self_hosted_endpoint_without_any_relay_is_rejected() {
+        let target = target(
+            ServerTargetMode::SelfHosted,
+            Some("https://mesh.example.com"),
+            None,
+        );
+        let err = startup_network_mode(&target, None)
+            .expect_err("self-hosted without a resolved relay must not fall back to n0");
+        assert!(
+            err.downcast_ref::<MissingSelfHostedRelay>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn official_endpoint_without_a_relay_keeps_the_n0_preset() {
+        let target = target(
+            ServerTargetMode::Official,
+            Some("https://mesh.example.com"),
+            None,
+        );
+        let mode = startup_network_mode(&target, None).expect("official default");
+        assert!(mode.uses_n0_preset());
+        assert!(matches!(mode, EndpointNetworkMode::PublicN0));
+    }
+
+    #[test]
+    fn identity_only_self_hosted_endpoint_keeps_the_n0_preset() {
+        let target = ResolvedServerTarget {
+            mode: ServerTargetMode::SelfHosted,
+            url: None,
+            node_id: Some("ab".repeat(32)),
+            region: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        let mode = startup_network_mode(&target, None).expect("identity-only self-hosted");
+        assert!(mode.uses_n0_preset());
+        assert!(matches!(mode, EndpointNetworkMode::PublicN0));
     }
 }

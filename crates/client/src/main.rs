@@ -165,7 +165,13 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
         args.addr,
         args.relay_url,
     )?;
-    let text = meshly_core_common::invite::encode(&payload).context("encode pairing payload")?;
+    let text = meshly_core_common::invite::encode(&payload).map_err(|err| match err {
+        meshly_core_common::invite::InviteError::TooLarge { len, max } => anyhow!(
+            "pairing payload is {len} bytes, over the {max}-byte JSON budget for a scannable QR \
+             code; shorten `shared_secret`, the `label`, the group password, or pass fewer `addrs`"
+        ),
+        other => anyhow::Error::new(other).context("encode pairing payload"),
+    })?;
 
     match args.format {
         PairFormat::Svg => println!(

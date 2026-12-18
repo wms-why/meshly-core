@@ -619,6 +619,13 @@ fn reject_kind_fields(entry: &str, fields: &[(&str, bool)]) -> Result<(), String
 }
 
 impl RawClientConfig {
+    /// Normalise legacy and canonical service tables into one `ClientConfig`.
+    ///
+    /// When a config mixes both spellings, all legacy table entries come
+    /// first and the canonical `[[provide]]` / `[[consume]]` entries are
+    /// appended after them, regardless of their order in the file. This fixes
+    /// the registration order and the order reported by the status
+    /// `features` array; prefer not to mix the two spellings in one file.
     fn into_config(self) -> Result<ClientConfig, String> {
         let RawClientConfig {
             common,
@@ -1716,6 +1723,40 @@ shared_secret = "s"
         let cfg = ClientConfig::load_from_str(GOOD_CLIENT).unwrap();
         assert_eq!(cfg.expose.len(), 1);
         assert_eq!(cfg.consume.len(), 1);
+    }
+
+    #[test]
+    fn mixed_legacy_and_canonical_tables_place_canonical_entries_last() {
+        let mixed = r#"
+group_token = "secret"
+
+[[provide]]
+kind = "tcp"
+name = "canonical-web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "s"
+
+[[expose]]
+name = "legacy-web"
+local_addr = "127.0.0.1:8081"
+shared_secret = "s"
+
+[[consume]]
+kind = "ssh"
+name = "canonical-ssh"
+local_bind = "127.0.0.1:2200"
+shared_secret = "s"
+
+[[ssh_forward]]
+name = "legacy-ssh"
+local_bind = "127.0.0.1:2201"
+shared_secret = "s"
+"#;
+        let cfg = ClientConfig::load_from_str(mixed).expect("mixed config is valid");
+        let exposes: Vec<&str> = cfg.expose.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(exposes, ["legacy-web", "canonical-web"]);
+        let forwards: Vec<&str> = cfg.ssh_forward.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(forwards, ["legacy-ssh", "canonical-ssh"]);
     }
 
     #[test]

@@ -103,7 +103,11 @@ tables, because `toml` cannot emit a bare key after a table header.
   (`tcp` / `ssh` / `static`, absent = `tcp`; the Rust field is
   `ServiceInvite.kind`, renamed because `InvitePayload` already uses `kind`
   as its payload tag); `import` writes `[[consume]] kind = "ssh"` for `ssh`
-  and `tcp` otherwise.
+  and `tcp` otherwise. The invite JSON budget is `MAX_PAYLOAD_BYTES = 1024`
+  bytes before base64; a `[[join]]` invite carries the group password and a
+  service invite carries `shared_secret`, `label` and any `addrs`, so an
+  oversized code is refused with an error that names the 1024-byte budget and
+  the fields to shorten rather than a bare `TooLarge`.
 - `meshly-core-client import <code|file|->` — apply an invite code to
   `client.toml`: a `meshly2.` code inline, a file holding one, a QR image, or
   stdin. One code can carry the control plane, a group and a service, so this
@@ -141,7 +145,11 @@ tables, because `toml` cannot emit a bare key after a table header.
   the first summary line only.
   `features` is a list of `{kind, name, available, reason?}` entries — one per
   configured group (`group`, including the implicit `account` group) and per
-  service in `expose` / `static` / `ssh` / `consume` / `ssh_forward`. `reason`
+  service in `expose` / `static` / `ssh` / `consume` / `ssh_forward`. The
+  status JSON keys (`expose` / `static` / `ssh` / `consume` / `ssh_forward`)
+  and `features[].kind` values keep the old table names for compatibility;
+  the config side uses the canonical `[[provide]]` / `[[consume]]` tables plus
+  `kind`. `reason`
   is present only when `available` is false. Provider handlers are mounted at
   startup, so providers are available; group entries require their control
   session `registered`; consumers require a bound local listener and report
@@ -208,20 +216,39 @@ auth.resolve().is_some()`.
 
 In every other case — no groups and not signed in, including a config with only
 direct consumers, only group-less providers, or only consumers that will be
-deferred — no control session is required: startup does no discovery and no
-probe, only binds the endpoint and exits `0`, and those consumers stay
-`deferred` until a runtime `login` appears (the account control loop then
-resolves the control-plane address lazily).
+deferred — no control session is required: those consumers stay `deferred`
+until a runtime `login` appears (the account control loop then resolves the
+control-plane address lazily).
+
+Discovery resolution at startup is decided by a second predicate:
+`must_resolve_discovery = needs_control_session || (target.uses_discovery() &&
+target.relay_url.is_none())`. A URL target without a configured relay still
+resolves discovery even when no control session is required, because a
+self-hosted target's relay can only be learned from the discovery document;
+falling back to `presets::N0` would send traffic to the official network.
+Identity-only targets (`[server].node_id` with no URL) never resolve
+(`target.uses_discovery()` is false), and a configured `[server].relay_url`
+also skips discovery when no control session is required.
 
 - When a control session is required, the startup gate is discovery resolution
   + endpoint bind + one control-ALPN probe (connect, then close without sending
   `Hello`: no session, no quota, no audit entry). Discovery/probe failure is
   `ServerUnreachable`; endpoint bind failure is `StartupNotReady`; both map to
   exit `78`.
-- When no control session is required (a pure direct config, or every feature
-  deferred with no session to attach to), startup does neither discovery nor
-  the probe: it binds the endpoint and starts normally with exit `0` (an
-  endpoint bind failure is still a transient `StartupNotReady` → `78`).
+- The probe runs only when a control session is required. When no control
+  session is required (a pure direct config, or every feature deferred with no
+  session to attach to), startup skips the probe: it binds the endpoint and
+  starts normally with exit `0` (an endpoint bind failure is still a transient
+  `StartupNotReady` → `78`).
+- Discovery resolution done only to learn a relay still follows the failure
+  rules: when no control session is required and the target is `self_hosted`,
+  a resolution failure is `StartupNotReady` → exit `78` (never a silent fallback
+  to n0); the error says the relay can only come from discovery and suggests
+  making discovery reachable or setting `[server].relay_url`. For the `official`
+  target it logs a `warn!` and continues with the configured relay (usually n0).
+  On success the endpoint installs the resolved relay, `ServerAddrCell` starts
+  with the resolved address, and status fills `control_plane` while
+  `control_plane_required` stays `false` (so `healthy` semantics are unchanged).
 - With no config file at all, `run` writes the shipped template and starts with
   it. The template is an empty, valid config.
 - Resolving the control-plane address is lazy and retried with backoff inside
@@ -366,6 +393,13 @@ is released yet.
   argument.
 - **Invites.** `ServiceInvite` gained `kind` (serialised on the wire as
   `service_kind`), `addrs` and `relay`.
+- **Status vocabulary.** The status JSON keys `expose` / `static` / `ssh` /
+  `consume` / `ssh_forward` and `features[].kind` keep the old table names for
+  compatibility even though the config uses `[[provide]]` / `[[consume]]` plus
+  `kind`.
+- **Status subscription.** `RuntimeStatus::subscribe()` is now public and
+  returns `tokio::sync::watch::Receiver<u64>`; `changed()` remains a
+  single-permit `Notify` for one waiter.
 
 ### Cargo features
 
@@ -633,7 +667,11 @@ that does not accept them is a configuration error, as is an unknown `kind`.
 "ssh"`). The old table names (`[[expose]]`, `[[static]]`, `[[ssh]]`,
 `[[ssh_forward]]`) remain readable as deprecated aliases and normalize to the
 same canonical entries on load; writers emit only the new tables. Mixing a
-legacy entry and a new entry for the same name and role is rejected. Removal
+legacy entry and a new entry for the same name and role is rejected. When a
+config mixes the two spellings for different services, legacy table entries
+are ordered before the canonical `[[provide]]` / `[[consume]]` entries
+(regardless of their order in the file), which also fixes the registration and
+status `features` order; prefer not to mix the spellings in one file. Removal
 of the old names is deferred to the next major version.
 
 ## Groups
@@ -705,6 +743,12 @@ data-plane `data_key` when the entitlement token carries an `akid` claim:
 - **Never derive the key from `sub`**: anyone who knows `sub` could bypass the
   control plane and pass a provider's HMAC check. `akid` is random key material
   inside the bearer token, so leaking the token already leaks account access.
+- **`akid` must stay stable for an account.** A token refresh for the same
+  `sub` with the same `akid` keeps the account session and its consumer
+  listeners. If the `akid` value changes (including gaining or losing the
+  claim), the derived `data_key` changes; already-spawned consumers captured
+  the old key at spawn time, so the refresh tears down and rebuilds the
+  implicit account session and consumers re-spawn with the new key.
 
 ### Runtime
 

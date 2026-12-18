@@ -277,13 +277,17 @@ impl RuntimeStatus {
 
     /// Resolves after the next state change (or immediately, if one happened
     /// since the last call and nobody awaited it yet).
+    ///
+    /// This uses a single-permit `Notify`: it is meant for a single waiter.
+    /// Multiple independent waiters must use [`Self::subscribe`] instead, or
+    /// they will compete for the same permit.
     pub async fn changed(&self) {
         self.changed.notified().await;
     }
 
-    /// A broadcast receiver that observes every state change, for internal
-    /// watchers that run alongside another waiter.
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+    /// A broadcast receiver that observes every state change, safe to use
+    /// from multiple independent waiters.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
@@ -2335,5 +2339,22 @@ shared_secret = "s"
         assert_eq!(legacy_doc["ssh"], canonical_doc["ssh"]);
         assert_eq!(legacy_doc["consume"], canonical_doc["consume"]);
         assert_eq!(legacy_doc["ssh_forward"], canonical_doc["ssh_forward"]);
+    }
+
+    #[tokio::test]
+    async fn subscribe_broadcasts_every_change_to_multiple_waiters() {
+        let status = RuntimeStatus::new(Vec::new());
+        let mut first = status.subscribe();
+        let mut second = status.subscribe();
+        status.set_auth_warning(Some("warning".into())).await;
+        first
+            .changed()
+            .await
+            .expect("first receiver sees the change");
+        second
+            .changed()
+            .await
+            .expect("second receiver sees the change");
+        assert_eq!(*first.borrow(), *second.borrow());
     }
 }

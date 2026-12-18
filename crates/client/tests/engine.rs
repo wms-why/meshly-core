@@ -15,11 +15,13 @@ use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
     AuthCredential, CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState,
-    RuntimeSnapshot, is_config_invalid, is_server_unreachable, run_with_address_lookup,
-    run_with_auth_and_address_lookup,
+    RuntimeSnapshot, is_config_invalid, is_server_unreachable, is_startup_not_ready,
+    run_with_address_lookup, run_with_auth_and_address_lookup,
 };
 use meshly_core_common::alpn::{alpn_control, alpn_for_service};
-use meshly_core_common::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, StaticConfig};
+use meshly_core_common::config::{
+    ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, StaticConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -276,6 +278,35 @@ async fn group_less_signed_out_config_starts_without_a_reachable_control_plane()
         .expect("run returned after cancel")
         .expect("run task did not panic")
         .expect("run returned Ok");
+}
+
+#[tokio::test]
+async fn self_hosted_url_without_relay_fails_startup_when_discovery_is_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ClientConfig {
+        server: Some(ServerTargetConfig {
+            url: Some("http://127.0.0.1:1".into()),
+            ..Default::default()
+        }),
+        common: meshly_core_common::config::CommonConfig {
+            identity_path: Some(dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (tx, _rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let err = tokio::time::timeout(
+        Duration::from_secs(25),
+        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+    )
+    .await
+    .expect("unreachable discovery fails startup promptly")
+    .expect_err("a self-hosted URL target without a relay must not fall back to n0");
+    assert!(is_startup_not_ready(&err), "{err:#}");
+    assert!(!is_server_unreachable(&err), "{err:#}");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("relay_url"), "{rendered}");
 }
 
 #[tokio::test]

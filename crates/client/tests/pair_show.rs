@@ -160,3 +160,31 @@ shared_secret = "svc-secret"
     assert!(payload.direct_provider().is_some());
     assert_eq!(payload.url(), None);
 }
+
+#[test]
+fn pair_show_reports_an_oversized_payload_actionably() {
+    let cfg = ClientConfig::load_from_str(&format!(
+        r#"
+[server]
+node_id = "{SERVER}"
+
+[[join]]
+name = "home"
+password = "home-password"
+
+[[expose]]
+name = "nas-web"
+local_addr = "127.0.0.1:8080"
+shared_secret = "{}"
+"#,
+        "x".repeat(2048)
+    ))
+    .expect("valid join config with a long secret");
+
+    let err = invite_for_published_service(&cfg, None, None, None, None, Vec::new(), None)
+        .expect_err("oversized invite must be rejected");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("1024"), "{rendered}");
+    assert!(rendered.contains("shared_secret"), "{rendered}");
+    assert!(rendered.contains("addrs"), "{rendered}");
+}

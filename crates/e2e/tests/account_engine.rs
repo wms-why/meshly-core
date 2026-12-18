@@ -51,6 +51,9 @@ fn account_token(node_id: &str, sub: &str) -> String {
 /// `akid` for 32 bytes of `0x5A`, unpadded base64url (43 chars).
 const AKID_B64: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
 
+/// A distinct `akid` for rotation tests: 32 bytes of `0x5B`, unpadded base64url.
+const AKID2_B64: &str = "W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1s";
+
 fn account_token_with_akid(node_id: &str, sub: &str, akid: Option<&str>) -> String {
     account_token_with_akid_and_jti(node_id, sub, akid, "jti-account-engine")
 }
@@ -513,7 +516,7 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let first_token = account_token_with_akid_and_jti(&node_id, "alice", None, "jti-1");
+    let first_token = account_token_with_akid_and_jti(&node_id, "alice", Some(AKID_B64), "jti-1");
     meshly_core_client::auth::login_with_token(&first_token, ISSUER, &node_id, &auth_path, now)
         .expect("write first auth.json");
 
@@ -532,12 +535,21 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
         .expect("consumer bound");
     let initial_scope_prefix = signed_in.groups["account"].scope_key_prefix.clone();
 
-    // Same `sub`, new token with an `akid` so the refreshed data key changes
-    // presence and therefore produces an observable status update. Every
-    // snapshot between the login and that update must keep the same account
-    // session and the same consumer binding.
-    let refreshed_token =
-        account_token_with_akid_and_jti(&node_id, "alice", Some(AKID_B64), "jti-2");
+    // Same `sub` and same `akid`: the refreshed data key is unchanged, so the
+    // account session and the already-bound consumer must be kept. A different
+    // scope list makes the auth-status refresh observable as a status event.
+    let refreshed_claims = EntitlementClaims {
+        iss: ISSUER.into(),
+        sub: "alice".into(),
+        jti: "jti-2".into(),
+        node: node_id.clone(),
+        scopes: vec!["meshly.core.relay".into(), "meshly.core.extra".into()],
+        plan: "pro".into(),
+        iat: now,
+        exp: now + 3600,
+        akid: Some(AKID_B64.into()),
+    };
+    let refreshed_token = sign_entitlement_token(&signing_key(), &refreshed_claims);
     meshly_core_client::auth::login_with_token(&refreshed_token, ISSUER, &node_id, &auth_path, now)
         .expect("write refreshed auth.json");
 
@@ -600,6 +612,255 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
         .expect("engine returned Ok");
+    router.shutdown().await.ok();
+}
+
+/// Rotating `akid` under the same `sub` changes the account data key, so the
+/// account session is rebuilt and the consumer re-spawns with the new key.
+/// The provider accepts only the rotated key afterwards, so a successful echo
+/// through the consumer proves the restarted consumer uses the new key.
+#[tokio::test]
+async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
+    let lookup = Arc::new(MemoryLookup::new());
+    let server_dir = tempdir().unwrap();
+    let (server, router, _state) = spawn_required_auth_server(&server_dir, lookup.clone()).await;
+    let backend = spawn_echo_backend().await;
+
+    let provider_dir = tempdir().unwrap();
+    let provider_auth = provider_dir.path().join("auth.json");
+    let provider_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        expose: vec![ExposeConfig {
+            name: "web".into(),
+            local_addr: backend,
+            shared_secret: None,
+            groups: Vec::new(),
+        }],
+        common: CommonConfig {
+            identity_path: Some(provider_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider_cfg
+        .validate()
+        .expect("group-less provider without shared_secret is valid");
+    let provider_id = meshly_core_client::node_id(Some(&provider_dir.path().join("identity.key")))
+        .expect("generate provider identity");
+    let provider_endpoint_id: iroh::EndpointId = provider_id.parse().unwrap();
+
+    let consumer_dir = tempdir().unwrap();
+    let consumer_auth = consumer_dir.path().join("auth.json");
+    let consumer_cfg = ClientConfig {
+        server_node_id: Some(server.id().to_string()),
+        consume: vec![ConsumeConfig {
+            name: "web".into(),
+            local_bind: "127.0.0.1:0".parse().unwrap(),
+            shared_secret: None,
+            group: None,
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
+        }],
+        common: CommonConfig {
+            identity_path: Some(consumer_dir.path().join("identity.key")),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    consumer_cfg
+        .validate()
+        .expect("group-less consumer without shared_secret is valid");
+    let consumer_id = meshly_core_client::node_id(Some(&consumer_dir.path().join("identity.key")))
+        .expect("generate consumer identity");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let sub = "akid-rotation-user";
+    let provider_token =
+        account_token_with_akid_and_jti(&provider_id, sub, Some(AKID_B64), "jti-p1");
+    meshly_core_client::auth::login_with_token(
+        &provider_token,
+        ISSUER,
+        &provider_id,
+        &provider_auth,
+        now,
+    )
+    .expect("write provider auth.json");
+
+    let (ptx, mut prx) = mpsc::channel(128);
+    let pcancel = CancellationToken::new();
+    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        provider_cfg,
+        AuthCredential::File(provider_auth.clone()),
+        pcancel.clone(),
+        ptx,
+        lookup.clone(),
+    ));
+    wait_for_status(&mut prx, "provider account registered", |snap| {
+        snap.groups.get("account").is_some_and(|group| {
+            group.control.state == ControlState::Registered && group.has_data_key
+        })
+    })
+    .await;
+
+    let consumer_token =
+        account_token_with_akid_and_jti(&consumer_id, sub, Some(AKID_B64), "jti-c1");
+    meshly_core_client::auth::login_with_token(
+        &consumer_token,
+        ISSUER,
+        &consumer_id,
+        &consumer_auth,
+        now,
+    )
+    .expect("write consumer auth.json");
+    let (ctx, mut crx) = mpsc::channel(128);
+    let ccancel = CancellationToken::new();
+    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
+        consumer_cfg,
+        AuthCredential::File(consumer_auth.clone()),
+        ccancel.clone(),
+        ctx,
+        lookup.clone(),
+    ));
+    let initial = wait_for_status(
+        &mut crx,
+        "consumer bound with the initial akid key",
+        |snap| {
+            let registered = snap.groups.get("account").is_some_and(|group| {
+                group.control.state == ControlState::Registered
+                    && group.has_data_key
+                    && group.peers.iter().any(|peer| {
+                        peer.node_id == provider_id
+                            && peer.services.iter().any(|service| service.name == "web")
+                    })
+            });
+            registered
+                && snap
+                    .consumers
+                    .get("web")
+                    .is_some_and(|consumer| consumer.local_addr.is_some())
+        },
+    )
+    .await;
+    let initial_addr: SocketAddr = initial.consumers["web"]
+        .local_addr
+        .as_deref()
+        .expect("consumer bound")
+        .parse()
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(initial_addr)
+        .await
+        .expect("connect initial consumer");
+    tcp.write_all(b"hello-akid-one").await.unwrap();
+    let mut got = [0u8; 14];
+    tokio::time::timeout(Duration::from_secs(15), tcp.read_exact(&mut got))
+        .await
+        .expect("echo read timed out")
+        .expect("echo read failed");
+    assert_eq!(&got, b"hello-akid-one");
+
+    // Rotate both tokens under the same `sub` to a different `akid`.
+    let rotated_provider =
+        account_token_with_akid_and_jti(&provider_id, sub, Some(AKID2_B64), "jti-p2");
+    let rotated_consumer =
+        account_token_with_akid_and_jti(&consumer_id, sub, Some(AKID2_B64), "jti-c2");
+    meshly_core_client::auth::login_with_token(
+        &rotated_provider,
+        ISSUER,
+        &provider_id,
+        &provider_auth,
+        now,
+    )
+    .expect("write rotated provider auth.json");
+    meshly_core_client::auth::login_with_token(
+        &rotated_consumer,
+        ISSUER,
+        &consumer_id,
+        &consumer_auth,
+        now,
+    )
+    .expect("write rotated consumer auth.json");
+
+    let old_key = derive_account_data_key(&[0x5Au8; 32]);
+    let new_key = derive_account_data_key(&[0x5Bu8; 32]);
+    let probe_dir = tempdir().unwrap();
+    let (probe_ep, _probe_key) =
+        meshly_core_test_support::test_endpoint_in_lookup(probe_dir.path(), lookup.clone())
+            .await
+            .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if probe_handshake(&probe_ep, provider_endpoint_id, "web", &new_key)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("provider accepts the rotated akid key");
+    match probe_handshake(&probe_ep, provider_endpoint_id, "web", &old_key).await {
+        Err(HandshakeError::AuthErr { code, .. }) => assert_eq!(code, AUTH_ERR_BAD_PROOF),
+        other => panic!("expected the pre-rotation key to be rejected, got {other:?}"),
+    }
+
+    let rotated = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match crx.recv().await {
+                Some(ClientEvent::Status(snap)) => {
+                    let Some(addr) = snap
+                        .consumers
+                        .get("web")
+                        .and_then(|consumer| consumer.local_addr.clone())
+                    else {
+                        continue;
+                    };
+                    let account_ready = snap.groups.get("account").is_some_and(|group| {
+                        group.control.state == ControlState::Registered && group.has_data_key
+                    });
+                    if !account_ready {
+                        continue;
+                    }
+                    let Ok(mut tcp) = tokio::net::TcpStream::connect(&addr).await else {
+                        continue;
+                    };
+                    if tcp.write_all(b"hello-akid-two").await.is_err() {
+                        continue;
+                    }
+                    let mut got = [0u8; 14];
+                    let echoed =
+                        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut got))
+                            .await
+                            .ok()
+                            .and_then(|result| result.ok())
+                            .is_some();
+                    if echoed && &got == b"hello-akid-two" {
+                        return snap;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("engine closed the event channel during akid rotation"),
+            }
+        }
+    })
+    .await
+    .expect("consumer restarts and forwards with the rotated key");
+    assert!(rotated.consumers["web"].local_addr.is_some());
+
+    pcancel.cancel();
+    ccancel.cancel();
+    for engine in [provider_engine, consumer_engine] {
+        tokio::time::timeout(Duration::from_secs(20), engine)
+            .await
+            .expect("engine returned after cancel")
+            .expect("engine task did not panic")
+            .expect("engine returned Ok");
+    }
     router.shutdown().await.ok();
 }
 
@@ -731,6 +992,10 @@ async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() 
     let cfg = ClientConfig {
         server: Some(ServerTargetConfig {
             url: Some("http://127.0.0.1:1".into()),
+            // An explicit relay keeps the signed-out startup from resolving
+            // discovery; the hot-login control loop still hits the
+            // unreachable URL and reports the reconnect error.
+            relay_url: Some("https://relay.example.com".into()),
             ..Default::default()
         }),
         consume: vec![ConsumeConfig {

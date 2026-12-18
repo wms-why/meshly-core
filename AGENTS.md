@@ -113,19 +113,34 @@ auth.resolve().is_some()`. In every other case (no groups and not signed in,
 including only direct consumers, only group-less providers, or only consumers
 that will be deferred) no control session is required: consumers stay
 `deferred` until a runtime `login` appears, whose account control loop resolves
-the control-plane address lazily. When required, the gate is discovery resolution +
-endpoint bind + one control-ALPN connect/close probe (no `Hello`, so no
-session, quota or audit entry). When not required (a pure direct config, or
-everything deferred), startup does neither discovery nor the probe: endpoint
-bind only, exit `0`. A missing config file is written from the shipped
-template and started; an empty template is valid. Control-plane address
-resolution inside the control loop is lazy and retried with backoff; a
-resolution failure is that group's `Reconnecting` + `last_error`, never a
-process exit. Exit codes: `0` started/healthy, `78` transient not-ready when a
-control session is required and the control plane is unreachable, or when the
-endpoint cannot be bound (`StartupNotReady`; a pure direct config never returns
-`78` for an unreachable server), `79` invalid config (never retried), `64`
-usage, `1` runtime failure. Feature unavailability is reported
+the control-plane address lazily. Discovery resolution at startup is decided
+by `must_resolve_discovery = needs_control_session || (target.uses_discovery()
+&& target.relay_url.is_none())`: a self-hosted URL target without a configured
+`relay_url` still resolves discovery even when no control session is required,
+because its relay can only be learned from the document and falling back to n0
+would leak traffic to the official network; identity-only targets
+(`[server].node_id` with no URL) never resolve. When a control session is
+required, the gate is discovery resolution + endpoint bind + one control-ALPN
+connect/close probe (no `Hello`, so no session, quota or audit entry). The
+probe runs only when a control session is required: when not required (a pure
+direct config, or everything deferred), startup skips the probe and binds the
+endpoint only, exit `0` (discovery is still resolved under the predicate
+above). A discovery failure while no control session is required is
+`StartupNotReady` → `78` for a `self_hosted` target (the message says to make
+discovery reachable or set `[server].relay_url` explicitly; never a silent n0
+fallback), while an `official` target logs a `warn!` and continues with its
+configured relay (usually n0). On such a resolution success the resolved relay
+installs the endpoint, `ServerAddrCell` starts with the resolved address, and
+status fills `control_plane` while `control_plane_required` stays `false`. A
+missing config file is written from the shipped template and started; an empty
+template is valid. Control-plane address resolution inside the control loop is
+lazy and retried with backoff; a resolution failure is that group's
+`Reconnecting` + `last_error`, never a process exit. Exit codes: `0`
+started/healthy, `78` transient not-ready when a control session is required
+and the control plane is unreachable, when a self-hosted relay-only discovery
+fails, or when the endpoint cannot be bound (`StartupNotReady`; a pure direct
+config never returns `78` for an unreachable server), `79` invalid config
+(never retried), `64` usage, `1` runtime failure. Feature unavailability is reported
 in status and never affects the exit code: a group-less provider with no
 explicit `shared_secret` is direct-only (and unavailable) signed out, while a
 signed-in group-less client opens the automatic account group
@@ -139,7 +154,10 @@ unless they carry a direct `node_id` target (`[[consume]]`); a signed-in
 account session counts as a control session.
 Status reports every group and configured service table entry in a `features`
 array as `{kind, name, available, reason?}`; a feature gap stays on that
-entry. `healthy` is `true` when no control session is required (endpoint
+entry. The status JSON keys `expose` / `static` / `ssh` / `consume` /
+`ssh_forward` and `features[].kind` keep the old table names for compatibility
+while the config uses the canonical `[[provide]]` / `[[consume]]` tables plus
+`kind`. `healthy` is `true` when no control session is required (endpoint
 bound), otherwise it requires the aggregate control session to be `registered`
 once a group session exists; the top-level `control_plane_required` boolean
 tells the two cases apart. A missing or non-directory
@@ -173,16 +191,23 @@ consumers use it with no explicit `shared_secret`; without `akid` they fall
 back to an explicit `shared_secret`, and with neither a provider reports
 `available: false` and a consumer stays `Deferred` (both with a reason; the
 engine still starts). Never derive the key from `sub` — knowing `sub` must not
-grant data-plane access. The token issuer (`meshly-web` / server auth) must
-carry `akid` when minting tokens. See `docs/architecture.md`.
+grant data-plane access. `akid` must stay stable for an account: a same-`sub`
+token refresh with the same `akid` keeps the account session, but a changed
+`akid` value (including gaining or losing it) derives a different `data_key`
+and restarts the implicit account session so consumers re-spawn with the new
+key. The token issuer (`meshly-web` / server auth) must carry `akid` when
+minting tokens. See `docs/architecture.md`.
 
 **Table convergence is implemented.** The five service tables converge to
 `[[provide]]` (`kind = tcp|static|ssh`) and `[[consume]]` (`kind = tcp|ssh`).
 The old names (`[[expose]]`, `[[static]]`, `[[ssh]]`, `[[ssh_forward]]`) are
 deprecated read-compatibility aliases that normalize to the same canonical
 entries on load; writers emit only the new tables, and mixing a legacy and a
-new entry for the same name and role is a config error. Removal of the old
-names is deferred to the next major version.
+new entry for the same name and role is a config error. When both spellings are
+mixed for different services, legacy table entries come before the canonical
+`[[provide]]` / `[[consume]]` entries in the normalized config and status
+`features` order (regardless of file order); prefer not to mix them. Removal of
+the old names is deferred to the next major version.
 
 **One implementation per invariant.** One frame codec (`common::protocol`), one
 data-plane handshake (`common::handshake` — provider, consumer and the server's
@@ -290,6 +315,11 @@ since release 0.1.8 (unreleased)".
   ServerAddrCell}`; `ConsumeSpec` gained `provider_addrs` / `provider_relay`;
   `ServerAddrCell::set` now takes control-plane metadata.
 - `ServiceInvite` gained `kind` (wire name `service_kind`), `addrs`, `relay`.
+- Status JSON keys `expose` / `static` / `ssh` / `consume` / `ssh_forward` and
+  `features[].kind` keep the old table names for compatibility; config uses
+  `[[provide]]` / `[[consume]]` plus `kind`. `RuntimeStatus::subscribe()` is
+  now public (returns `tokio::sync::watch::Receiver<u64>`); `changed()` remains
+  a single-waiter `Notify`.
 
 ## Reference index
 

@@ -449,6 +449,24 @@ pub fn decode_image_text(bytes: &[u8]) -> Result<String, PairError> {
     Err(PairError::NoQr)
 }
 
+/// Turn the invite codec's size failure into an actionable message.
+fn too_large_invite_error(len: usize, max: usize) -> anyhow::Error {
+    anyhow!(
+        "pairing payload is {len} bytes, over the {max}-byte JSON budget for a scannable QR \
+         code; shorten `shared_secret`, the `label`, the group password, or pass fewer `addrs`"
+    )
+}
+
+/// Reject an oversized invite now, with field-level advice, instead of letting
+/// a bare `TooLarge` surface when the caller encodes it.
+fn ensure_payload_fits(payload: &InvitePayload) -> anyhow::Result<()> {
+    meshly_core_common::invite::encode(payload).map_err(|err| match err {
+        InviteError::TooLarge { len, max } => too_large_invite_error(len, max),
+        other => anyhow::Error::new(other).context("build pairing payload"),
+    })?;
+    Ok(())
+}
+
 /// Build the service invite `meshly-core-client pair show` emits for one
 /// published service.
 ///
@@ -485,7 +503,9 @@ pub fn invite_for_published_service(
             relay,
         )
         .context("build direct pairing payload")?;
-        return Ok(payload.as_invite());
+        let invite = payload.as_invite();
+        ensure_payload_fits(&invite)?;
+        return Ok(invite);
     }
 
     let srv = resolved_control_server_node_id(cfg)?;
@@ -506,6 +526,7 @@ pub fn invite_for_published_service(
             .validate()
             .map_err(from_invite_error)
             .context("build pairing payload")?;
+        ensure_payload_fits(&invite)?;
         return Ok(invite);
     }
 
@@ -532,6 +553,7 @@ pub fn invite_for_published_service(
         .validate()
         .map_err(from_invite_error)
         .context("build pairing payload")?;
+    ensure_payload_fits(&payload)?;
     Ok(payload)
 }
 

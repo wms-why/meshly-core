@@ -1268,38 +1268,47 @@ pub(crate) async fn control_loop(ctx: ControlContext) {
 }
 
 /// Publish a sign-in snapshot without ever exposing the token.
-async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
-    let mut auth = AuthStatus {
+pub(crate) async fn publish_auth_status(
+    status: &RuntimeStatus,
+    auth: &crate::auth::AuthCredential,
+    token: Option<&str>,
+) {
+    let mut snapshot = AuthStatus {
         signed_in: false,
-        source: ctx.auth.source().map(str::to_string),
+        source: auth.source().map(str::to_string),
         ..AuthStatus::default()
     };
     if let Some(token) = token {
         match decode_unverified_claims(token) {
             Ok(claims) => {
-                auth.signed_in = true;
-                auth.plan = Some(claims.plan.clone());
-                auth.scopes = claims.scopes.clone();
-                auth.expires_at = Some(claims.exp);
-                auth.user_id = Some(claims.sub.clone());
+                snapshot.signed_in = true;
+                snapshot.plan = Some(claims.plan.clone());
+                snapshot.scopes = claims.scopes.clone();
+                snapshot.expires_at = Some(claims.exp);
+                snapshot.user_id = Some(claims.sub.clone());
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
                 if claims.exp <= now {
-                    auth.warning =
+                    snapshot.warning =
                         Some("entitlement token expired; run 'meshly-core-client login'".into());
                 }
             }
             Err(e) => {
-                auth.warning = Some(format!("stored token is not verifiable here: {e}"));
+                snapshot.warning = Some(format!("stored token is not verifiable here: {e}"));
             }
         }
-    } else if !matches!(ctx.auth, crate::auth::AuthCredential::None) {
-        auth.warning =
+    } else if !matches!(auth, crate::auth::AuthCredential::None) {
+        snapshot.warning =
             Some("not signed in; managed relay is unavailable".into());
     }
-    ctx.status.set_auth(auth).await;
+    status.set_auth(snapshot).await;
+}
+
+/// Publish the sign-in snapshot for a control loop's current token.
+async fn update_auth_status(ctx: &ControlContext, token: Option<&str>) {
+    publish_auth_status(&ctx.status, &ctx.auth, token).await;
 }
 
 /// Hold one registered control session open until it dies or we are cancelled.
