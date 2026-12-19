@@ -8,10 +8,10 @@ The admin HTTPS wire contract is [`control-protocol.md`](control-protocol.md).
 
 ## Capability catalog and gating points
 
-`common::policy` is the single vocabulary for feature gating; `server::policy`
+`proto::policy` is the single vocabulary for feature gating; `server::policy_model`
 evaluates it. Three kinds of thing, never conflated:
 
-- **Capability** — may this happen at all? `common::policy::Capability`.
+- **Capability** — may this happen at all? `proto::policy::Capability`.
 - **Quota** — how much? `QuotaTable`, `None` = ∞. Free/Pro standalone are
   unlimited; only managed installs set numbers.
 - **Policy data** — which data is allowed? `PublishAdmission` + the
@@ -51,7 +51,7 @@ place, and none of them may drop the control session:
    stream only), then `effective_relay_bps` clamps the reply rate — including a
    local `0`/unlimited override and even when `[relay].enabled` is false.
 
-> **Rule:** every new capability must be added to `common::policy::Capability`
+> **Rule:** every new capability must be added to `proto::policy::Capability`
 > *and* enforced at one of the documented gating points.
 
 Denials map to stable wire codes (`server::policy`): `NotAuthenticated` → 6/7,
@@ -84,7 +84,7 @@ is deliberately no `max_groups` and no Free quota ceiling.
 
 ## Offline licence
 
-`common::license` owns the format; `server::license` is the server's plumbing.
+`server::license_file` owns the format; `server::license` is the server's plumbing.
 A licence is a **detached minisign pair**:
 
 ```text
@@ -177,7 +177,7 @@ exit-code table in [`architecture.md`](architecture.md#exit-codes).
 
 ## Admin control plane
 
-`common::admin` owns the wire contract; `server::admin` serves it;
+`server::admin_contract` owns the wire contract; `server::admin` serves it;
 `server::ctl` is the reference client; [`control-protocol.md`](control-protocol.md)
 is normative.
 
@@ -208,7 +208,7 @@ configured by `[admin].public_key` (legacy key for requests without
 optional `status = "active" | "retiring"`). A present key id validates and
 selects exactly that key; unknown/malformed ids fail closed, and a key-set-only
 config rejects a request with no key id header. The server stores no shared
-secret. `common::admin::tests::pinned_cross_language_vector` pins a signature
+secret. `server::admin_contract::tests::pinned_cross_language_vector` pins a signature
 that `meshly-web` (`@noble/ed25519`) must reproduce.
 
 ### v1 endpoints and gating
@@ -314,7 +314,7 @@ tracing init, like `license`.
 
 ## Managed auth (entitlement tokens)
 
-`common::auth` verifies the web control plane's **entitlement token**;
+`proto::auth` verifies the web control plane's **entitlement token**;
 `client::auth` obtains and stores it. There is no server-to-web call and no
 shared session database: the server holds only the Ed25519 public key.
 
@@ -324,7 +324,7 @@ shared session database: the server holds only the Ed25519 public key.
   tokens (legacy tokens omit `kid`). Claims are `iss`, `sub`, `jti`, `node`
   (canonical 64-hex NodeID), `scopes` (`meshly.core.*`; unknown scopes are
   ignored), `plan`, `iat`, `exp`. The signature covers `header.payload`
-  byte-for-byte. `common::auth` has a pinned cross-language vector that
+  byte-for-byte. `proto::auth` has a pinned cross-language vector that
   `meshly-web`'s vitest pins too — changing either side breaks both tests on
   purpose.
 - **Verification is offline and order-stable.** header → `kid` selection →

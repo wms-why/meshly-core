@@ -260,7 +260,7 @@ Before installing, both ask what they resolved and then verify:
 1. `checksums.txt` from the release and the sha256 of the archive (integrity);
 2. the minisign signature over `checksums.txt` (authenticity) against the
    trusted release public-key set embedded in the binary — the keys ship in
-   `crates/common/src/update.rs` as `MINISIGN_PUBLIC_KEYS` (with
+   `crates/update/src/lib.rs` as `MINISIGN_PUBLIC_KEYS` (with
    `MINISIGN_PUBLIC_KEY` as the legacy/default entry), and verification selects
    the trusted key by the signature's minisign key id, so an unsigned, tampered
    or unknown-key release is refused rather than "installed with a warning";
@@ -385,7 +385,7 @@ Read that warning: it is the difference between "this file arrived intact" and
 cargo test  --workspace
 ```
 
-Unit tests cover the common crate (ALPN derivation, frame encoding,
+Unit tests cover the proto crate (ALPN derivation, frame encoding,
 HMAC proofs, tunnel bridging, config validation, and the self-update engine's
 checksum/tag/semver/archive-path parsing).
 

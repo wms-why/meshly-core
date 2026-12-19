@@ -1,6 +1,6 @@
 # Self-update
 
-`crates/common/src/update.rs` is the whole engine; the CLIs are thin wrappers
+`crates/update/src/lib.rs` is the whole engine; the CLIs are thin wrappers
 (`meshly-core-client update` / `upgrade`, `meshly-core-server --update`,
 `--check-update`). What follows is the contract, in the order things break if
 you get it wrong.
@@ -17,7 +17,7 @@ with one of them.
   `Cargo.toml`, so `env!("CARGO_PKG_VERSION")` inside them *is* the release
   line.
 - The **library line** is `[workspace.package].version` — the version of the
-  crates an embedder links against (`meshly-core-common` and the internal test
+  crates an embedder links against (`meshly-core-proto`, `meshly-core-config`, `meshly-core-update` and the internal test
   crates inherit it).
 
 The two lines move independently: a library change does not force a release,

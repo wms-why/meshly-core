@@ -6,7 +6,7 @@ public HTTP ingress. A git submodule of the meshly umbrella; history lives in
 `wms-why/meshly-core`. **This file holds only rules and traps** — architecture,
 protocol and feature reference live in `docs/` (index at the bottom).
 
-Two default origins live in `crates/common/src/defaults.rs` only:
+Two default origins live in `crates/proto/src/defaults.rs` only:
 `DEFAULT_SERVER_URL` (the **control plane**, `https://meshly-server.invalid`)
 and `DEFAULT_WEB_URL` (the **web app**, `https://meshly.invalid`). They are
 deliberately different hosts — the mesh must keep working when the web app is
@@ -38,9 +38,9 @@ path is invisible on Linux.
 `meshly-core` versions two different things, and they move independently.
 
 - The **library line** is `[workspace.package].version` (`0.1.x`, currently
-  `0.1.0`). The crates an embedder links against — `meshly-core-common` and
-  the internal test crates — inherit it. It moves when the embeddable API
-  moves.
+  `0.1.0`). The crates an embedder links against — `meshly-core-proto`,
+  `meshly-core-config`, `meshly-core-update` and the internal test crates —
+  inherit it. It moves when the embeddable API moves.
 - The **release line** is the version of the two published binaries,
   `meshly-core-client` and `meshly-core-server` (also `0.1.x`, currently
   `0.1.6`). They declare it explicitly in their own `Cargo.toml`, because it
@@ -90,7 +90,7 @@ the domain term — "node groups", "local policy", "offline licence", "admin
 control plane", "managed auth". `check-arch.sh` fails on any occurrence in
 `crates/`, `AGENTS.md`, `docs/`, `examples/` or `scripts/`.
 
-**R3 — ALPN bytes have one source of truth.** `crates/common/src/alpn.rs` is the
+**R3 — ALPN bytes have one source of truth.** `crates/proto/src/alpn.rs` is the
 only place a `meshly-core/` ALPN is constructed. Everywhere else calls
 `alpn_control()`, `alpn_data()` or `alpn_for_service(<svc>)` — including tests.
 A hardcoded literal is a CI error. Do not change the bytes themselves.
@@ -99,13 +99,15 @@ A hardcoded literal is a CI error. Do not change the bytes themselves.
 --all-targets -- -D warnings` is a CI gate: tests and binaries included.
 
 **R5 — the Cargo feature matrix stays green.** CI runs `cargo check` with
-`--no-default-features` on `meshly-core-common`, each `common` feature alone,
-and `meshly-core-client` with `pair-image`/`cli` — plus clippy on that set;
-embedders take `default-features = false`, new deps go behind their feature.
+`--no-default-features --all-targets` on every library crate — `proto`,
+`config`, `update`, `server` — and on `meshly-core-client` with `pair-image` /
+`cli`; plus clippy on the reduced set. An embedder takes
+`default-features = false`; a new dependency that is not always wanted goes
+behind a feature or its own crate, never into a shared crate's base.
 
 **R6 — default origins have one source.** The placeholder origins
 `meshly.invalid` and `meshly-server.invalid` may only be spelled in
-`crates/common/src/defaults.rs` (and integration tests under
+`crates/proto/src/defaults.rs` (and integration tests under
 `crates/*/tests/`). Everywhere else — including `examples/` and `scripts/` —
 uses `DEFAULT_SERVER_URL` / `DEFAULT_WEB_URL`, an env override, or a generic
 placeholder such as `mesh.example.com`. Production origins are injected at
@@ -255,11 +257,11 @@ mixed for different services, legacy table entries come before the canonical
 `features` order (regardless of file order); prefer not to mix them. Removal of
 the old names is deferred to the next major version.
 
-**One implementation per invariant.** One frame codec (`common::protocol`), one
-data-plane handshake (`common::handshake` — provider, consumer and the server's
+**One implementation per invariant.** One frame codec (`proto::protocol`), one
+data-plane handshake (`proto::handshake` — provider, consumer and the server's
 relay leg all call it), one service-name validator
-(`common::alpn::validate_service_name`), one uuid validator
-(`common::uuid::validate_public_uuid`). Never fork a copy per call site.
+(`proto::alpn::validate_service_name`), one uuid validator
+(`proto::uuid::validate_public_uuid`). Never fork a copy per call site.
 
 **Thin CLI over library.** Engine behaviour belongs in `meshly_core_client` or
 `meshly_core_server`, not `main.rs`, which parses arguments, sets up tracing,
@@ -267,7 +269,7 @@ loads TOML and picks an exit code; GUI clients embed the same path through
 `meshly_core_client::run`. A suite that needs two crates lives in `crates/e2e`,
 never in one crate's `tests/` reaching into another crate's sources.
 
-**Capability gating.** A new capability goes into `common::policy::Capability`
+**Capability gating.** A new capability goes into `proto::policy::Capability`
 *and* is enforced at exactly one of the three documented mesh gating points
 (control session, publish, relay); no gate may drop the control session. The
 admin plane's `audit-export` check is the one decision outside those three, and
@@ -282,14 +284,14 @@ installable, and never let a missing key mean "allow".
 **Discovery belongs to the server, and trust fails closed.** Only
 `meshly-core-server` serves `GET /.well-known/meshly-control.json` — never the
 web app, which clients already trust to deliver code. A client resolves its one
-control plane through `common::discovery`'s state machine: a `[server].node_id`
+control plane through `proto::discovery`'s state machine: a `[server].node_id`
 pin outranks a verified signature, which outranks the TOFU pin in
 `server-cache.json`. A *changed* identity is `TofuMismatch` — an error, never a
 warning — and only `meshly server trust` (or the desktop's
 `Command::TrustServer`) may move a pin, after showing both fingerprints. No
 official NodeID is ever compiled into a binary.
 
-**One invite codec.** `common::invite` (`meshly2.`, still decoding `meshly1.`)
+**One invite codec.** `proto::invite` (`meshly2.`)
 is the only place an invite is encoded or decoded: `meshly-core-server invite`,
 `meshly import`, `meshly pair show` and the desktop app all call it. A `group`
 invite carries a plaintext password — the server never derives one from a
@@ -351,7 +353,14 @@ since release 0.1.8 (unreleased)".
 - `RuntimeStatus::describe_group` takes `has_data_key: bool`;
   `GroupStatus` gained `has_data_key`; `RuntimeSnapshot` gained
   `control_plane_required` (old state files without it read as `true`).
-- `meshly_core_common::handshake::ServeContext.server_node_id` is now
+- **The workspace split.** `meshly-core-common` is gone: wire vocabulary and
+  crypto helpers are `meshly-core-proto`, the shared config base and client
+  schema `meshly-core-config`, the self-update engine `meshly-core-update`. The
+  server-only modules (admin contract, offline licence, `net`, `server.toml`,
+  the policy document) live in `meshly-core-server`. An embedder that used
+  `meshly_core_common` now depends on `proto` and `config` (and `update` only
+  if it wants the updater).
+- `meshly_core_proto::handshake::ServeContext.server_node_id` is now
   `Option<EndpointId>` and `relay_allowed` changed accordingly; `ExposeSpec` /
   `StaticSpec` / `SshSpec`'s `accepted_secrets` is now
   `crate::provider::AcceptedSecrets` (a shared handle).

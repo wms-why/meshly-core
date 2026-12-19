@@ -8,7 +8,7 @@ This file covers the two control planes meshly-core speaks:
   data-plane authentication used by every meshly client and server. Read this
   part when you add a frame, an ALPN, or debug a tunnel that never opens.
 
-Status of Part A: implemented in `crates/common/src/admin.rs`,
+Status of Part A: implemented in `crates/server/src/admin_contract.rs`,
 `crates/server/src/admin.rs`, `crates/server/src/ctl.rs`. It is the normative
 wire contract for the web control plane (`meshly-web`, TypeScript) and any
 custom client.
@@ -118,7 +118,7 @@ signature    d2e567c78af7ffb207f089a91ebd57eda41e79780335204fb2d5f778bfc6524e
              a2ec8438431e9f6649f1c8974c088b42314ef76bb2087d811cc81b599047f401
 ```
 
-The Rust test `common::admin::tests::pinned_cross_language_vector` asserts the
+The Rust test `server::admin_contract::tests::pinned_cross_language_vector` asserts the
 body hash format and this exact signature.
 
 ## 3. Endpoints
@@ -367,7 +367,7 @@ stdout), exits `0` on `2xx` and `1` otherwise, and never requires a
 Every meshly client connects to the server on a QUIC connection whose ALPN is
 `meshly-core/control`; the data plane rides separate connections (see
 "ALPN scheme" below). Frames are identical on both planes and are defined in
-`common::protocol`.
+`proto::protocol`.
 
 ### Framing
 
@@ -481,8 +481,8 @@ status     = "active"                   # active (default) | retiring
 
 `<svc>` must match `[a-z0-9-]{1,32}` and must not be reserved (`control`,
 `data`, `status`, `reload`, `admin`, `metrics`, `ping`). Validation lives in
-`common::alpn::validate_service_name`; the only place the `meshly-core/` bytes
-are constructed is `crates/common/src/alpn.rs`. Everything else calls
+`proto::alpn::validate_service_name`; the only place the `meshly-core/` bytes
+are constructed is `crates/proto/src/alpn.rs`. Everything else calls
 `alpn_control()`, `alpn_data()` or `alpn_for_service(<svc>)` — a hardcoded
 literal is a CI error (`scripts/check-arch.sh`, rule R3).
 
@@ -506,10 +506,10 @@ HMAC_SHA256(key = shared_secret, msg = service_name ‖ nonce)
 
 It is always **service-bound**, so a proof for service A cannot be replayed
 against service B. Comparison is constant-time (`subtle::ConstantTimeEq`).
-`common::handshake::server_handshake` implements both paths and all three
+`proto::handshake::server_handshake` implements both paths and all three
 provider handlers (`expose`, `static_http`, `ssh`) call it; the consumer half is
-`common::handshake::client_hmac_handshake` and the server's own relay leg is
-`common::handshake::relay_open_handshake`. One module owns the frame order, so
+`proto::handshake::client_hmac_handshake` and the server's own relay leg is
+`proto::handshake::relay_open_handshake`. One module owns the frame order, so
 `AuthHello`/`AuthRelay` can never drift between the two ends.
 
 Every bi-stream is authenticated on its own, including streams on a pooled
@@ -580,7 +580,7 @@ compatibility but no longer gate access on the server.
 Control-plane errors use `CONTROL_ERROR` with a `u16` code (`6` auth required,
 `7` capability denied, `8` quota exceeded, `9` credentials revoked (node/token),
 `10` ad-hoc/group rejected; `1` unknown group or reserved account scope); see
-`crates/common/src/protocol.rs` for the full list and
+`crates/proto/src/protocol.rs` for the full list and
 [`policy-and-licensing.md`](policy-and-licensing.md) for which gate produces
 which.
 
@@ -676,7 +676,7 @@ with `disabled` if a request still arrives.
 
 The new frames occupy the next control-plane block `0x20..=0x24` (the control
 range is extended to `0x20..=0x2F`; `0x25..=0x2F` remain reserved). The exact
-constants implementation MUST add to `common::protocol` are:
+constants implementation MUST add to `proto::protocol` are:
 
 | Tag | Constant | Direction | Bi-stream |
 | --- | --- | --- | --- |
@@ -782,7 +782,7 @@ The edit payload is a closed JSON object:
 Field rules (authoritative copy in the contract fixture):
 
 - `name`: 1..=32 chars, `[a-z0-9-]`, no leading/trailing dash, no `--`, not
-  reserved — exactly `common::alpn::validate_service_name` and
+  reserved — exactly `proto::alpn::validate_service_name` and
   `tests/contracts/service-names.json`. Names are unique across all three
   tables; a cross-table collision from an upsert is `invalid_config`.
 - `local_addr`: string that parses as an IP `SocketAddr` with port `1..=65535`.

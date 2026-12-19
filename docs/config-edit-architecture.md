@@ -10,7 +10,7 @@ records the target-side design constraints those workers must follow.
 
 | Crate | Owns | Does not |
 | --- | --- | --- |
-| `meshly-core-common` | frame tags, structs, payload schema constants, validation helpers (`validate_service_name`, `validate_public_uuid`) | disk, keychain, desktop types |
+| `meshly-core-proto` | frame tags, structs, payload schema constants, validation helpers (`validate_service_name`, `validate_public_uuid`) | disk, keychain, desktop types |
 | `meshly-core-client` | control session, `HelloOk` capability, `Discover` peer fields, incoming server-opened bi-stream dispatch, outbound `ConfigEdit`/`ConfigEditState`, handler callback | config files, store keys, UI |
 | `meshly-desktop/engine` | the only desktop crate that names `meshly-core`; translates the core callback into engine events, tracks pending request responders, exposes validate-only and apply hooks | never touches `crates/store`, never reads `settings.json` or keychain |
 | `meshly-desktop/store` | the only crate that touches disk or keychain: settings document, `config-edit` settings, revision, audit ring, atomic save, CSPRNG secrets | never names `meshly-core` or protocol frames |

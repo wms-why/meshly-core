@@ -9,8 +9,10 @@ wire contract lives in [`control-protocol.md`](control-protocol.md).
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `meshly-core-common` | `crates/common` | Wire protocol, config schema, groups, policy vocabulary, licence format, admin contract, entitlement verification, the data-plane handshake (`common::handshake`), iroh tunnel helpers, self-update engine. No sockets, no tokio runtime of its own. |
-| `meshly-core-server` | `crates/server` | Library `meshly_core_server` **and** binary `meshly-core-server`: control-plane registry, data-plane relay fallback, public HTTP ingress, admin plane, audit log. |
+| `meshly-core-proto` | `crates/proto` | Wire vocabulary and crypto helpers shared by both sides: ALPNs, control/data frames, the data-plane handshake, groups and credentials, entitlement verification, discovery documents, identity, key sets, invite codec, config-edit frames, and the policy vocabulary (`Capability`, `CapabilitySet`). No sockets, no tokio runtime of its own. |
+| `meshly-core-config` | `crates/config` | The shared config base (`CommonConfig`, `LoggingConfig`, `GroupCredential`, `ConfigError`) and the client schema (`ClientConfig`). |
+| `meshly-core-update` | `crates/update` | The self-update engine (release lookup, minisign verification, archive extraction). Its own crate so an embedder that does not want it never links `reqwest`, `tar` or `zip`. |
+| `meshly-core-server` | `crates/server` | Library `meshly_core_server` **and** binary `meshly-core-server`: control-plane registry, data-plane relay fallback, public HTTP ingress, admin plane, audit log. Also owns the server-only modules: admin request signing (`admin_contract`), offline licence (`license_file`), `net`, the `server.toml` schema (`server_config`) and the policy document with its quotas and decisions (`policy_model`). |
 | `meshly-core-client` | `crates/client` | Library `meshly_core_client` **and** binary `meshly-core-client`: provider + consumer engine, pairing, self-update CLI. |
 | `meshly-core-test-support` | `crates/test-support` | `publish = false`; the shared test endpoints (`test_endpoint`, `test_provider`, `test_provider_in_lookup`, …). Depends only on `iroh` and `anyhow`. |
 | `meshly-core-e2e` | `crates/e2e` | `publish = false`; integration suites that need both the server and the client (`tests/auth.rs`, `tests/groups_engine.rs`, `tests/relay_auth_gating.rs`). Its library is empty on purpose. |
@@ -39,13 +41,15 @@ paths; `ClientConfig::load_from_str` is `parse_unvalidated` followed by
 `parse_unvalidated` so it keeps the same normalisation errors as
 `ConfigError::Validate` while leaving field-level checks to a later `save()`. The pieces both share (`CommonConfig`, `LoggingConfig`,
 `ConfigError`, `EXIT_NOT_READY`, `EXIT_CONFIG_INVALID`, `GroupCredential`) live in
-`common::config`, which also re-exports every public section type so
-`meshly_core_common::config::<Type>` stays the one import path.
+the `meshly-core-config` crate (`meshly_core_config::config`), which also
+re-exports every public section type so `meshly_core_config::config::<Type>`
+stays the one import path. The `server.toml` schema (`ServerConfig`) lives in
+`meshly-core-server` (`server_config`); only the server parses it.
 
 ## Control plane
 
 A client resolves exactly one control plane, from `[server]` in `client.toml`
-(`common::config::ClientConfig::resolved_server_target`, which also accepts the
+(`meshly_core_config::config::ClientConfig::resolved_server_target`, which also accepts the
 legacy top-level `server_node_id`). Three shapes and nothing else:
 
 | `[server]` | mode | identity |
@@ -377,7 +381,7 @@ is released yet.
   gained `control_plane_required` (old state files without that key read it as
   `true`).
 - **Handshake/provider types changed.**
-  `meshly_core_common::handshake::ServeContext.server_node_id` is now
+  `meshly_core_proto::handshake::ServeContext.server_node_id` is now
   `Option<EndpointId>` and `relay_allowed` takes the matching optional server
   id; `ExposeSpec` / `StaticSpec` / `SshSpec`'s `accepted_secrets` is now the
   shared `crate::provider::AcceptedSecrets` handle rather than a plain vector.
@@ -400,6 +404,13 @@ is released yet.
 - **Status subscription.** `RuntimeStatus::subscribe()` is now public and
   returns `tokio::sync::watch::Receiver<u64>`; `changed()` remains a
   single-permit `Notify` for one waiter.
+- **Workspace split.** `meshly-core-common` is gone. Wire vocabulary and crypto
+  helpers are `meshly-core-proto`; the shared config base and client schema are
+  `meshly-core-config`; the self-update engine is `meshly-core-update`. The
+  server-only modules (admin contract, offline licence, `net`, `server.toml`,
+  the policy document) moved into `meshly-core-server` under non-colliding
+  names. An embedder that used `meshly_core_common` depends on `proto` and
+  `config` instead — and on `update` only if it wants the updater.
 
 ### Cargo features
 
@@ -407,27 +418,24 @@ Both library crates default to everything on, so `cargo build --workspace` and
 `cargo test --workspace` keep building the CLIs, the server and the tools. An
 embedder turns the defaults off and names only what it needs.
 
+Only `meshly-core-client` still has features. `meshly-core-proto`,
+`meshly-core-config`, `meshly-core-update` and `meshly-core-server` have none:
+what used to be a `common` feature is now a crate boundary.
+
 | Crate | Feature | What it adds |
 | --- | --- | --- |
-| `meshly-core-common` | `update` | self-update engine: `reqwest`, `rustls`, `semver`, `minisign-verify`, `flate2`, `tar`, `tempfile`, Windows `zip` |
-| | `license` | offline licence file parsing/verification (`minisign-verify`, `tempfile`) |
-| | `server-config` | `config::server` (`ServerConfig`, `GroupConfig`); validates admin keys through the unconditional `auth` helpers |
-| | `admin` | admin request signing and verification — implies `server-config`, because the policy bundle carries `PublishPolicyConfig` |
-| `meshly-core-client` | `cli` | the binary surface: `clap`, `tracing-subscriber`, browser sign-in (`reqwest`, `rustls`), `meshly-core-common/update`, and `pair-image`; implies `discovery` |
+| `meshly-core-client` | `cli` | the binary surface: `clap`, `tracing-subscriber`, browser sign-in (`reqwest`, `rustls`), the `meshly-core-update` dependency, and `pair-image`; implies `discovery` |
 | | `pair-image` | QR rendering/scanning: `qrcode`, `rqrr`, `image` |
 | | `discovery` | control-plane discovery over HTTPS (`reqwest`, `rustls`) and `server-cache.json` |
 
-Features form one acyclic graph: `admin` → `server-config` → base. Nothing
-below `admin` may call into it, which is why the hex Ed25519 key parsers
-(`parse_verifying_key_hex`, `parse_signing_key_hex`, and `Ed25519KeyError`) live
-in the unconditional `auth` module and are merely re-exported from `admin` —
-`ServerConfig::validate` validates `[admin]`'s `public_key`/`verifying_keys` fields
-without the admin contract.
-Every one of the four `common` features also compiles on its own, with no
-sibling feature forced on (CI checks each of them individually).
+Not linking the self-update engine is now a matter of not depending on
+`meshly-core-update` at all; the client keeps it optional behind `cli`. The
+hex Ed25519 key parsers (`parse_verifying_key_hex`, `parse_signing_key_hex`,
+`Ed25519KeyError`) live in `meshly-core-proto`'s unconditional `auth` module, so
+`server_config` validates `[admin]`'s `public_key`/`verifying_keys` fields
+without depending on the admin contract.
 
-Defaults: `meshly-core-common` = `["update", "license", "admin",
-"server-config"]`, `meshly-core-client` = `["cli", "pair-image", "discovery"]`. The
+Defaults: `meshly-core-client` = `["cli", "pair-image", "discovery"]`. The
 `meshly-core-client` binary declares `required-features = ["cli"]`, and the
 CLI-only integration suites do the same, so `--no-default-features --all-targets`
 is a real gate rather than a target list that silently skips compilation.
@@ -447,13 +455,15 @@ So an embedder depends on the crates like this:
 ```toml
 # GUI embedder that renders or scans pairing QR images (the desktop app).
 meshly-core-client = { version = "0.1", default-features = false, features = ["pair-image"] }
-meshly-core-common = { version = "0.1", default-features = false }
+meshly-core-proto = { version = "0.1", default-features = false }
+meshly-core-config = { version = "0.1", default-features = false }
 
 # Headless embedder: text pairing only.
 meshly-core-client = { version = "0.1", default-features = false }
 ```
 
-`meshly-core-client` carries the **release line** and `meshly-core-common` the
+`meshly-core-client` and `meshly-core-server` carry the **release line**;
+`meshly-core-proto`, `meshly-core-config` and `meshly-core-update` carry the
 **library line**. Both sit under `0.1`, so a requirement written as `0.1`
 currently admits either — read which line a crate carries rather than the
 number — see [`self-update.md`](self-update.md#two-version-lines). The desktop
@@ -462,8 +472,7 @@ number.
 
 `cargo tree -p meshly-core-client --no-default-features` therefore shows no
 `clap`, `tracing-subscriber`, `semver`, `tar`, `minisign-verify`, `qrcode`,
-`rqrr` or `image`; `crates/server` keeps the `meshly-core-common` defaults, so
-it is unaffected.
+`rqrr` or `image`.
 
 ## Architecture in 60 seconds
 
@@ -475,7 +484,7 @@ it is unaffected.
   `DataOpen { target_service, target_provider }`; the server opens a bi-stream
 to the provider on `meshly-core/<service>` — reusing a pooled connection when
 the provider advertised `"multi-stream"`, dialing fresh otherwise — and hands
-  both split pairs to `common::tunnel::bridge_split`, which copies the request
+  both split pairs to `proto::tunnel::bridge_split`, which copies the request
   direction unthrottled and the reply direction through the token bucket.
 - **Public HTTP path (v1)**: a visitor requests `https://{uuid}.{base_domain}/…`;
   `server/src/http.rs` resolves the uuid, opens a provider bi-stream through the
@@ -502,7 +511,7 @@ consumer side dials **per forwarded stream**, not per consumer entry: every acce
   a non-retryable relay refusal instead of looping.
 - `consume::dial_direct(state, provider_id)` — dials the provider on
   `alpn_for_service(<service>)` and runs
-  `common::handshake::client_hmac_handshake`.
+  `proto::handshake::client_hmac_handshake`.
 - `consume::dial_relay(state, provider_id)` — dials the server on
   `alpn_data()` and sends `DataOpen`.
 
@@ -540,7 +549,7 @@ All three provider handlers (`expose::ExposeHandler`,
 `client::provider::accept_streams`, which accepts every bi-stream of a
 connection concurrently (bounded by `MAX_STREAMS_PER_CONN`, with the permit
 acquired before `accept_bi()` for backpressure) and runs
-`common::handshake::server_handshake` on each one independently. A rejected or
+`proto::handshake::server_handshake` on each one independently. A rejected or
 failed stream logs and drops **only that stream**: tearing down the connection
 would poison every other consumer sharing it.
 
@@ -622,7 +631,7 @@ that does not accept them is a configuration error, as is an unknown `kind`.
   and the provider-cache invalidation.
 - `[[consume]]` kind `"ssh"` `local_bind` may use port `0` (ephemeral); the
   resolved address is written to `runtime.consumers.<name>.local_addr`.
-- The provider handshake lives in `common::handshake::server_handshake`, and
+- The provider handshake lives in `proto::handshake::server_handshake`, and
   all three handlers (`expose`, `static_http`, `ssh`) use it. Don't inline
   another copy: the frame order is shared with the consumer half
   (`client_hmac_handshake`) and the server's relay leg
@@ -677,7 +686,7 @@ of the old names is deferred to the next major version.
 ## Groups
 
 A **node group** is defined by `name` + `password`. From that pair the
-`common::group` module derives two domain-separated keys:
+`proto::group` module derives two domain-separated keys:
 
 | Key | HMAC key | Seen by | Used for |
 | --- | --- | --- | --- |
@@ -730,7 +739,7 @@ data-plane `data_key` when the entitlement token carries an `akid` claim:
 - `akid` is unpadded base64url of exactly 32 bytes of random per-account key
   material. The client derives the account `data_key` with
   `HMAC-SHA256(key = b"meshly/account-data-v1", msg = akid)`
-  (`common::group::derive_account_data_key`). A missing, wrong-length or
+  (`proto::group::derive_account_data_key`). A missing, wrong-length or
   malformed `akid` is treated as absent (a warning may be logged) and never
   fails session setup.
 - Two machines with the same account (same `akid` in their tokens) then
@@ -772,9 +781,9 @@ data-plane `data_key` when the entitlement token carries an `akid` claim:
 
 ### Canonical NodeID encoding
 
-`common::identity::canonical_node_id` (64-char lowercase hex) is the only form
+`proto::identity::canonical_node_id` (64-char lowercase hex) is the only form
 emitted: `--status`, `DiscoverOk`, `SubscribeOk`, pairing. Base32 remains
-input-compatible through `common::parse_endpoint_id`.
+input-compatible through `proto::parse_endpoint_id`.
 
 ## Iroh 1.0 API notes
 
@@ -786,7 +795,7 @@ input-compatible through `common::parse_endpoint_id`.
   `Connection::open_bi()` / `accept_bi() -> (SendStream, RecvStream)`.
 - `SendStream` / `RecvStream` (at `iroh::endpoint::*`) implement `AsyncWrite` /
   `AsyncRead` respectively but **not** both — use the `BiStream` wrapper in
-  `common::tunnel` when a value must satisfy `AsyncRead + AsyncWrite` (e.g. for
+  `proto::tunnel` when a value must satisfy `AsyncRead + AsyncWrite` (e.g. for
   `bridge()`), or hand the halves to `bridge_split` (which takes
   `(reader, writer)` pairs and can cap the reply direction).
 - `ProtocolHandler::accept` returns `Result<(), AcceptError>`, and
