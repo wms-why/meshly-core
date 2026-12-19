@@ -42,7 +42,7 @@ use crate::profile::{Profile, confirm};
 /// What the operator asked for on the command line.
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
-    /// A `meshly2.`/`meshly1.` code, a file (text or QR image), or `-` for stdin.
+    /// A `meshly2.` code, a file (text or QR image), or `-` for stdin.
     pub source: String,
     /// `--bind`: the consumer address for a `service` import.
     pub bind: Option<String>,
@@ -1245,8 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_meshly1_service_code_imports_as_a_consume_entry() {
-        // What `pair show` emitted before the unified format.
+    fn a_v1_service_code_is_rejected() {
         let json = serde_json::json!({
             "v": 1,
             "srv": SERVER,
@@ -1257,23 +1256,17 @@ mod tests {
         });
         use base64::Engine as _;
         let legacy = format!(
-            "meshly1.{}",
+            "meshly{}.{}",
+            1,
             base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(serde_json::to_vec(&json).unwrap())
         );
 
         let (_dir, mut profile) = temp_profile();
-        let outcome = run(&mut profile, &options(legacy)).expect("legacy import");
-        assert_eq!(outcome.kind, InviteKind::Service);
-        let config = profile.config();
-        assert_eq!(config.group_token.as_deref(), Some("legacy-group-token"));
-        assert!(config.join.is_empty());
-        assert_eq!(config.consume.len(), 1);
-        assert_eq!(config.consume[0].name, "dsh");
-        assert_eq!(config.consume[0].group, None, "legacy has one group");
-        assert_eq!(
-            config.consume[0].local_bind,
-            "127.0.0.1:19093".parse::<SocketAddr>().unwrap()
+        let err = run(&mut profile, &options(legacy)).expect_err("v1 import must be rejected");
+        assert!(
+            format!("{err:#}").contains("not a meshly invite code"),
+            "{err:#}"
         );
     }
 

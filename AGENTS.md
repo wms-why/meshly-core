@@ -401,8 +401,8 @@ says whether it is already true or still to be done.
 - **Persistence moves to one snapshot, migrated automatically.** `policy.json`
   and `revocations.json` become a single versioned state file; the old files are
   renamed aside on first start, and an unreadable one still fails closed.
-- **`meshly1.` invite decoding goes away.** Not removed yet; do not re-add a
-  compatibility path for it.
+- **`meshly1.` invite decoding is gone.** Only `meshly2.` decodes; do not
+  re-add a compatibility path for the old format.
 
 ## Reference index
 

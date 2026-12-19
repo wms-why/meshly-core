@@ -13,13 +13,11 @@
 //! typed payload. Writing `client.toml` (and refusing to silently replace a
 //! different control plane) belongs to the CLI, which has to prompt a human.
 //!
-//! # Why this lives in `common`
+//! # Why this lives in `meshly-core-proto`
 //!
 //! `meshly-core-server`, `meshly-core-client` and the Desktop app all have to
-//! *produce* or *read* these codes. The `meshly1.` format used to live only in
-//! `client::pair`, so the server could not issue one and the Desktop app grew a
-//! second reader. There is now exactly one codec here, and `client::pair` is a
-//! thin legacy-shaped wrapper over it.
+//! *produce* or *read* these codes. There is one codec here, and `client::pair`
+//! is a thin wrapper over it.
 //!
 //! # Size
 //!
@@ -46,8 +44,6 @@ use crate::discovery::{normalize_node_id, normalize_server_url, validate_relay_u
 
 /// Prefix of the current invite format.
 pub const INVITE_PREFIX_V2: &str = "meshly2.";
-/// Prefix of the legacy single-purpose pairing format (still decodable).
-pub const INVITE_PREFIX_V1: &str = "meshly1.";
 /// The only invite schema version this build emits.
 pub const INVITE_SCHEMA_VERSION: u32 = 2;
 /// Upper bound on the encoded payload, in bytes of JSON.
@@ -603,9 +599,7 @@ impl From<serde_json::Error> for InviteError {
 /// string with its own scheme.
 pub fn looks_like_invite(text: &str) -> bool {
     let text = text.trim();
-    text.starts_with(INVITE_PREFIX_V2)
-        || text.starts_with(INVITE_PREFIX_V1)
-        || text.starts_with(SCANNER_SCHEME)
+    text.starts_with(INVITE_PREFIX_V2) || text.starts_with(SCANNER_SCHEME)
 }
 
 /// Encode a payload as the single-line string a QR code carries.
@@ -624,12 +618,7 @@ pub fn encode(payload: &InvitePayload) -> Result<String, InviteError> {
     ))
 }
 
-/// Decode an invite code, accepting both `meshly2.` and the legacy `meshly1.`.
-///
-/// A `meshly1.` code describes exactly one thing — a service to consume with a
-/// legacy group token — so it normalises to [`InvitePayload::Service`] with
-/// `grp` set and the current schema version. Callers therefore never need a
-/// second code path for old codes.
+/// Decode a `meshly2.` invite code.
 pub fn decode_invite(raw: &str) -> Result<InvitePayload, InviteError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -640,16 +629,6 @@ pub fn decode_invite(raw: &str) -> Result<InvitePayload, InviteError> {
     if let Some(encoded) = body.strip_prefix(INVITE_PREFIX_V2) {
         let json = decode_body(encoded)?;
         let payload: InvitePayload = serde_json::from_slice(&json)?;
-        payload.validate()?;
-        return Ok(payload);
-    }
-    if let Some(encoded) = body.strip_prefix(INVITE_PREFIX_V1) {
-        let json = decode_body(encoded)?;
-        let legacy: LegacyPairingPayload = serde_json::from_slice(&json)?;
-        if legacy.v != 1 {
-            return Err(InviteError::UnsupportedVersion(legacy.v));
-        }
-        let payload = InvitePayload::Service(legacy.into_service());
         payload.validate()?;
         return Ok(payload);
     }
@@ -668,45 +647,6 @@ fn decode_body(encoded: &str) -> Result<Vec<u8>, InviteError> {
         });
     }
     Ok(json)
-}
-
-/// The `meshly1.` payload, kept only so the legacy format has one reader.
-///
-/// Unknown fields are tolerated here (unlike the v2 structs): the format is
-/// frozen, and a client that reads an old code must not fail on a field some
-/// 0.1.x build happened to add.
-#[derive(Clone, Deserialize)]
-struct LegacyPairingPayload {
-    v: u32,
-    srv: String,
-    grp: String,
-    svc: String,
-    sec: String,
-    #[serde(default)]
-    bind: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-}
-
-impl LegacyPairingPayload {
-    fn into_service(self) -> ServiceInvite {
-        ServiceInvite {
-            v: INVITE_SCHEMA_VERSION,
-            srv: self.srv,
-            direct: false,
-            url: None,
-            group: None,
-            password: None,
-            grp: Some(self.grp),
-            svc: self.svc,
-            sec: Some(self.sec),
-            bind: self.bind,
-            label: self.label,
-            kind: None,
-            addrs: Vec::new(),
-            relay: None,
-        }
-    }
 }
 
 /// Whether a consumer bind address keeps the Host header on loopback.
@@ -854,9 +794,9 @@ mod tests {
     }
 
     #[test]
-    fn code_detection_covers_both_prefixes_and_scanner_noise() {
+    fn code_detection_covers_v2_and_scanner_noise() {
         assert!(looks_like_invite("meshly2.abc"));
-        assert!(looks_like_invite("  meshly1.abc\n"));
+        assert!(!looks_like_invite(&format!("  meshly{}.abc\n", 1)));
         assert!(looks_like_invite("meshly-pair:meshly2.abc"));
         assert!(!looks_like_invite("meshly3.abc"));
         assert!(!looks_like_invite("/tmp/invite.txt"));
@@ -923,8 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_meshly1_code_decodes_as_a_service() {
-        // Byte-for-byte what `client::pair` emitted before the unified format.
+    fn a_v1_code_is_rejected() {
         let json = serde_json::json!({
             "v": 1,
             "srv": server_hex(),
@@ -935,32 +874,11 @@ mod tests {
             "label": "macbook dsh",
         });
         let encoded = format!(
-            "{INVITE_PREFIX_V1}{}",
+            "meshly{}.{}",
+            1,
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
         );
-        let decoded = decode_invite(&encoded).expect("legacy code decodes");
-        assert_eq!(decoded, legacy_service());
-        assert_eq!(decoded.kind(), InviteKind::Service);
-        assert_eq!(decoded.version(), INVITE_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_legacy_code_with_a_foreign_version_is_rejected() {
-        let json = serde_json::json!({
-            "v": 7,
-            "srv": server_hex(),
-            "grp": "t",
-            "svc": "dsh",
-            "sec": "s",
-        });
-        let encoded = format!(
-            "{INVITE_PREFIX_V1}{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
-        );
-        assert_eq!(
-            decode_invite(&encoded),
-            Err(InviteError::UnsupportedVersion(7))
-        );
+        assert_eq!(decode_invite(&encoded), Err(InviteError::WrongPrefix));
     }
 
     #[test]

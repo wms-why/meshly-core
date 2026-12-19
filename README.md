@@ -165,7 +165,7 @@ A code that names a **different self-hosted** control plane is refused, and
 both sides are printed; `--switch-server` applies it anyway and keeps the
 services already configured. Replacing an existing group password or service
 secret asks first (`--yes` to skip), because that silently breaks every peer
-using it. `meshly1.` codes from `pair show` still import.
+using it.
 
 ## SSH forwarding
 

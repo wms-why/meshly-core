@@ -50,7 +50,7 @@ pub enum Command {
     Auth(AuthArgs),
     /// Config file helper: write or locate this host's `client.toml`.
     Config(ConfigArgs),
-    /// Apply an invite code (`meshly2.` / `meshly1.`) to `client.toml`.
+    /// Apply an invite code (`meshly2.`) to `client.toml`.
     ///
     /// The code may be inline, a text file, a QR image, or `-` for stdin. One
     /// code can carry the server, the group and the service, so this is the

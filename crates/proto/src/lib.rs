@@ -56,7 +56,7 @@ pub use identity::{
     default_key_file_path, key_file_candidates, load_or_generate, load_or_generate_at,
 };
 pub use invite::{
-    GroupInvite, INVITE_PREFIX_V1, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError,
+    GroupInvite, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError,
     InviteKind, InvitePayload, MAX_PAYLOAD_BYTES, ServerInvite, ServiceInvite, decode_invite,
     encode as encode_invite, is_loopback_bind, looks_like_invite,
 };

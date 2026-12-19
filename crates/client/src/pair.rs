@@ -15,9 +15,9 @@
 //! server issues invite codes too and the Desktop app has to read them. This
 //! module keeps [`PairingPayload`] as the *service-shaped* face of that codec:
 //! the same six fields the engine and its embedders have always used, encoding
-//! to `kind = "service"` and decoding both `meshly2.` and legacy `meshly1.`
-//! strings. Validation is delegated, so the loopback-bind rule and the
-//! service-name rule cannot drift from the server's.
+//! to `kind = "service"` and decoding `meshly2.` strings. Validation is
+//! delegated, so the loopback-bind rule and the service-name rule cannot drift
+//! from the server's.
 //!
 //! ## What a payload carries
 //!
@@ -86,9 +86,8 @@ pub struct PairingPayload {
     pub srv: String,
     /// Legacy group token shared by every client in the group.
     ///
-    /// Still the shape a `meshly1.` code carries. New codes issued for a
-    /// `[[join]]` group use [`Self::group`] + [`Self::password`] instead.
-    /// Empty for a direct node-to-node pairing.
+    /// New codes issued for a `[[join]]` group use [`Self::group`] +
+    /// [`Self::password`] instead. Empty for a direct node-to-node pairing.
     pub grp: String,
     /// Direct node-to-node pairing: `srv` is the **provider** NodeID and no
     /// control plane or group is used.
@@ -298,10 +297,9 @@ impl PairingPayload {
 
     /// Parse a scanned or pasted payload string.
     ///
-    /// Accepts both `meshly2.` and the legacy `meshly1.`, and tolerates
-    /// surrounding whitespace and the `meshly-pair:` scheme some scanners
-    /// prepend, because those are conveniences the camera adds rather than
-    /// anything the codec emitted.
+    /// Accepts `meshly2.` and tolerates surrounding whitespace and the
+    /// `meshly-pair:` scheme some scanners prepend, because those are
+    /// conveniences the camera adds rather than anything the codec emitted.
     pub fn decode(text: &str) -> Result<Self, PairError> {
         match invite::decode_invite(text).map_err(from_invite_error)? {
             InvitePayload::Service(service) => Self::from_service(service),
@@ -758,8 +756,8 @@ mod tests {
             Err(PairError::WrongPrefix)
         ));
         assert!(matches!(
-            PairingPayload::decode("meshly1.!!!!"),
-            Err(PairError::BadBase64)
+            PairingPayload::decode(&format!("meshly{}.!!!!", 1)),
+            Err(PairError::WrongPrefix)
         ));
     }
 
@@ -787,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_a_legacy_meshly1_code() {
+    fn rejects_a_v1_code() {
         use base64::Engine as _;
         let json = serde_json::json!({
             "v": 1,
@@ -797,19 +795,16 @@ mod tests {
             "sec": "secret",
             "bind": "127.0.0.1:19093",
         });
-        let legacy = format!(
-            "meshly1.{}",
+        let payload = format!(
+            "meshly{}.{}",
+            1,
             base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(serde_json::to_vec(&json).unwrap())
         );
-        let decoded = PairingPayload::decode(&legacy).expect("legacy code decodes");
-        assert_eq!(decoded.srv, SERVER);
-        assert_eq!(decoded.grp, "legacy-token");
-        assert_eq!(decoded.svc, "dsh");
-        assert_eq!(decoded.sec, "secret");
-        assert_eq!(decoded.v, PAYLOAD_VERSION);
-        // Re-encoding emits the current prefix, not the legacy one.
-        assert!(decoded.encode().unwrap().starts_with("meshly2."));
+        assert!(matches!(
+            PairingPayload::decode(&payload),
+            Err(PairError::WrongPrefix)
+        ));
     }
 
     #[test]
