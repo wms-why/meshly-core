@@ -1,58 +1,118 @@
-//! Persistence for the managed policy bundle (`<state_dir>/policy.json`).
+//! Durable server state: one atomic snapshot at `<state_dir>/state.json`.
 //!
-//! Decision 6: the last applied bundle survives any disconnect and any
-//! restart — no TTL, no fail-open/closed, no expiry. The only thing consulted
-//! against the local clock is the revocation table (token/node `expires_at`).
+//! Decision 6: the last applied policy bundle and the add-only revocation table
+//! survive any disconnect and any restart — no TTL, no fail-open/closed, no
+//! expiry beyond the clock-checked `expires_at` on each revocation entry.
 //!
-//! The write is atomic (`NamedTempFile` + `fsync` + `persist`) with `0600`
-//! permissions, because the bundle contains revocation data.
+//! Layout (`schema_version` 1):
+//!
+//! ```json
+//! { "schema_version": 1, "bundle": { ... }, "revocations": [ ... ] }
+//! ```
+//!
+//! Legacy `<state_dir>/policy.json` and `<state_dir>/revocations.json` are
+//! read once during migration, unioned exactly like the old boot path, then
+//! renamed to `*.bak` only after the first snapshot write succeeds. Once a
+//! snapshot exists it is authoritative and old files are ignored. A corrupt
+//! or invalid snapshot, or a corrupt legacy file during migration, fails
+//! closed with recovery guidance instead of booting open.
+//!
+//! The snapshot write is atomic (`NamedTempFile` + `fsync` + `persist`) with
+//! `0600` permissions, because it contains policy and revocation data.
 
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
 use crate::admin_contract::{
-    AdminPolicyBundle, MAX_REVOKED_JTI_HORIZON_SECS, MAX_REVOKED_JTI_LEN, MAX_REVOKED_JTIS,
+    AdminPolicyBundle, MAX_REVOKED_JTI_HORIZON_SECS, MAX_REVOKED_JTIS, MAX_REVOKED_JTI_LEN,
+    RevocationKind, now_secs,
 };
+use crate::policy::PolicyEngine;
 use crate::policy_model::PolicySource;
+use crate::registry::ServerState;
+use crate::revocations::{
+    self, MAX_REVOCATION_ENTRIES, StoredRevocation,
+};
 use meshly_core_proto::uuid::validate_public_uuid;
 
-use crate::policy::PolicyEngine;
-use crate::registry::ServerState;
-use crate::revocations::{self, RevocationStore};
+/// Current snapshot schema version.
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+/// Authoritative snapshot file inside the state directory.
+pub const STATE_FILE: &str = "state.json";
+/// Legacy policy bundle file, read only during migration.
+pub const LEGACY_POLICY_FILE: &str = "policy.json";
+/// Legacy revocation table file, read only during migration.
+pub const LEGACY_REVOCATIONS_FILE: &str = "revocations.json";
 
-/// File name inside the state directory.
-pub const POLICY_FILE: &str = "policy.json";
+/// One complete durable state snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateSnapshot {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub bundle: Option<AdminPolicyBundle>,
+    #[serde(default)]
+    pub revocations: Vec<StoredRevocation>,
+}
 
-/// The on-disk bundle store.
+impl StateSnapshot {
+    /// Empty snapshot used when an admin mutation creates the first durable
+    /// state.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            bundle: None,
+            revocations: Vec::new(),
+        }
+    }
+}
+
+/// The one durable snapshot store at `<state_dir>/state.json`.
 #[derive(Debug, Clone)]
-pub struct PolicyStore {
+pub struct StateStore {
+    state_dir: PathBuf,
     path: PathBuf,
 }
 
-impl PolicyStore {
-    /// Store at `<state_dir>/policy.json`.
+impl StateStore {
+    /// Store at `<state_dir>/state.json`.
     pub fn new(state_dir: &Path) -> Self {
         Self {
-            path: state_dir.join(POLICY_FILE),
+            state_dir: state_dir.to_path_buf(),
+            path: state_dir.join(STATE_FILE),
         }
     }
 
-    /// The exact file path (used by tests and logs).
+    /// The exact snapshot file path (used by tests and logs).
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The state directory that also holds the durable revocation store.
+    /// The state directory that also holds the legacy migration inputs.
     pub fn state_dir(&self) -> &Path {
-        self.path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
+        &self.state_dir
     }
 
-    /// Load the bundle if the file exists.
-    pub fn load(&self) -> Result<Option<AdminPolicyBundle>> {
+    pub fn legacy_policy_path(&self) -> PathBuf {
+        self.state_dir.join(LEGACY_POLICY_FILE)
+    }
+
+    pub fn legacy_revocations_path(&self) -> PathBuf {
+        self.state_dir.join(LEGACY_REVOCATIONS_FILE)
+    }
+
+    /// Load the authoritative snapshot without migration or sweeping.
+    /// A missing file is `Ok(None)`; unreadable/corrupt/unsupported files are
+    /// errors (fail closed).
+    pub fn load(&self) -> Result<Option<StateSnapshot>> {
+        self.read_snapshot()
+    }
+
+    fn read_snapshot(&self) -> Result<Option<StateSnapshot>> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -60,17 +120,185 @@ impl PolicyStore {
                 return Err(e).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        let bundle: AdminPolicyBundle = serde_json::from_slice(&bytes)
+        let snapshot: StateSnapshot = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse {}", self.path.display()))?;
-        Ok(Some(bundle))
+        if snapshot.schema_version != STATE_SCHEMA_VERSION {
+            bail!(
+                "state snapshot {} has unsupported schema_version {} (this build speaks {})",
+                self.path.display(),
+                snapshot.schema_version,
+                STATE_SCHEMA_VERSION
+            );
+        }
+        Ok(Some(snapshot))
     }
 
-    /// Atomically write the bundle, creating the state directory if needed.
-    pub fn save(&self, bundle: &AdminPolicyBundle) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(bundle).context("serialize policy bundle")?;
-        write_private_atomic(&self.path, &bytes)
-            .with_context(|| format!("save policy bundle {}", self.path.display()))
+    /// Load the snapshot for startup/offline status, migrating legacy files
+    /// when the snapshot does not exist yet. Expired revocations are swept and
+    /// active count is capped; a changed snapshot is written back atomically.
+    pub fn load_or_migrate(&self, state: &ServerState, now: i64) -> Result<Option<StateSnapshot>> {
+        if let Some(mut snapshot) = self.read_snapshot()? {
+            for entry in &snapshot.revocations {
+                if entry.kind == RevocationKind::Node
+                    && meshly_core_proto::parse_endpoint_id(&entry.target).is_none()
+                {
+                    bail!(
+                        "state snapshot {} has invalid node target {:?}",
+                        self.path.display(),
+                        entry.target
+                    );
+                }
+            }
+            if let Some(bundle) = &snapshot.bundle {
+                validate_bundle(state, bundle)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| {
+                        format!(
+                            "validate persisted policy bundle from {}; repair or remove the file before restarting",
+                            self.path.display()
+                        )
+                    })?;
+            }
+            let total = snapshot.revocations.len();
+            let active: Vec<StoredRevocation> = snapshot
+                .revocations
+                .into_iter()
+                .filter(|entry| entry.active(now))
+                .collect();
+            if active.len() > MAX_REVOCATION_ENTRIES {
+                bail!(
+                    "state snapshot {} has {} active revocations (maximum {MAX_REVOCATION_ENTRIES})",
+                    self.path.display(),
+                    active.len()
+                );
+            }
+            let swept = active.len() < total;
+            snapshot.revocations = active;
+            if swept {
+                self.save(&snapshot).with_context(|| {
+                    format!("sweep expired revocations in {}", self.path.display())
+                })?;
+            }
+            return Ok(Some(snapshot));
+        }
+
+        let policy_path = self.legacy_policy_path();
+        let revocations_path = self.legacy_revocations_path();
+        let policy_exists = policy_path.exists();
+        let revocations_exist = revocations_path.exists();
+        if !policy_exists && !revocations_exist {
+            return Ok(None);
+        }
+
+        let bundle = if policy_exists {
+            let bytes = std::fs::read(&policy_path).with_context(|| {
+                format!(
+                    "read {}; repair or remove the file before restarting",
+                    policy_path.display()
+                )
+            })?;
+            let bundle: AdminPolicyBundle = serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "parse {}; repair or remove the file before restarting",
+                    policy_path.display()
+                )
+            })?;
+            validate_bundle(state, &bundle)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!(
+                        "validate persisted policy bundle from {}; repair or remove the file before restarting",
+                        policy_path.display()
+                    )
+                })?;
+            Some(bundle)
+        } else {
+            None
+        };
+
+        let mut revocations = if revocations_exist {
+            revocations::load_legacy_revocations(&revocations_path, now).with_context(|| {
+                format!(
+                    "migrate legacy revocations from {}; repair or remove the file before restarting",
+                    revocations_path.display()
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+
+        if let Some(bundle) = &bundle {
+            let additions = revocations::entries_from_bundle(bundle, now).with_context(|| {
+                format!(
+                    "read bundle revocations for migration from {}",
+                    policy_path.display()
+                )
+            })?;
+            revocations = revocations::merge_additions(
+                revocations,
+                &additions,
+                now,
+                MAX_REVOCATION_ENTRIES,
+            )
+            .map_err(anyhow::Error::msg)
+            .with_context(|| {
+                format!(
+                    "merge legacy revocations from {} into snapshot",
+                    revocations_path.display()
+                )
+            })?;
+        }
+
+        let snapshot = StateSnapshot {
+            schema_version: STATE_SCHEMA_VERSION,
+            bundle,
+            revocations,
+        };
+        self.save(&snapshot).with_context(|| {
+            format!(
+                "write migrated state snapshot {}",
+                self.path.display()
+            )
+        })?;
+
+        // Rename only after the snapshot write succeeded, so a failed
+        // migration never loses the only copy of the old state.
+        if policy_exists {
+            rename_aside(&policy_path)?;
+        }
+        if revocations_exist {
+            rename_aside(&revocations_path)?;
+        }
+        Ok(Some(snapshot))
     }
+
+    /// Atomically write the complete snapshot, creating the state directory
+    /// if needed.
+    pub fn save(&self, snapshot: &StateSnapshot) -> Result<()> {
+        if snapshot.schema_version != STATE_SCHEMA_VERSION {
+            bail!(
+                "refusing to persist unsupported state snapshot schema_version {}",
+                snapshot.schema_version
+            );
+        }
+        let bytes = serde_json::to_vec_pretty(snapshot).context("serialize state snapshot")?;
+        write_private_atomic(&self.path, &bytes)
+            .with_context(|| format!("save state snapshot {}", self.path.display()))
+    }
+}
+
+fn rename_aside(path: &Path) -> Result<()> {
+    let mut bak_name = OsString::from(path.as_os_str());
+    bak_name.push(".bak");
+    let backup = PathBuf::from(bak_name);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(path, &backup).with_context(|| {
+        format!(
+            "rename legacy state {} aside to {}",
+            path.display(),
+            backup.display()
+        )
+    })
 }
 
 /// Atomically write `bytes` to `path` with `0600` permissions: named temp
@@ -129,33 +357,57 @@ fn dir_sync_unsupported(e: &std::io::Error) -> bool {
     ) || matches!(e.raw_os_error(), Some(22) | Some(45) | Some(95))
 }
 
-/// Restore the last persisted managed bundle at startup.
+/// Restore the last persisted snapshot at startup, migrating legacy files if
+/// needed.
 ///
-/// A missing file is a normal cold start (`Ok(None)`). A file that exists but
-/// cannot be read, parsed or validated is an error: the server must fail
-/// closed instead of silently booting with the default/open policy when its
-/// authoritative managed bundle is corrupt.
+/// A missing snapshot and missing legacy files is a normal cold start
+/// (`Ok(None)`). A file that exists but cannot be read, parsed or validated
+/// is an error: the server must fail closed instead of silently booting with
+/// the default/open policy when its authoritative state is corrupt.
 pub fn restore_persisted_bundle(
-    store: &PolicyStore,
+    store: &StateStore,
     state: &ServerState,
     policy: &PolicyEngine,
 ) -> Result<Option<u64>> {
-    let rev_store = RevocationStore::new(store.state_dir());
-    // Restore the durable, add-only revocations first and fail closed on a
-    // corrupt file even when policy.json is absent: an unreadable revocation
-    // table must never boot as an empty one.
-    revocations::restore(&rev_store, state).with_context(|| {
+    let now = now_secs();
+    let Some(snapshot) = store.load_or_migrate(state, now).with_context(|| {
         format!(
-            "restore revocations from {}; repair or remove the corrupt file before restarting",
-            rev_store.path().display()
+            "restore persisted state from {}; repair or remove the corrupt file before restarting",
+            store.path().display()
         )
-    })?;
+    })?
+    else {
+        return Ok(None);
+    };
 
-    let Some(bundle) = store.load()? else {
+    for entry in &snapshot.revocations {
+        let reason = if entry.reason.is_empty() {
+            "revoked (restored)"
+        } else {
+            entry.reason.as_str()
+        };
+        match entry.kind {
+            RevocationKind::Credential | RevocationKind::Jti => {
+                state.revoke_token(&entry.target, reason, entry.expires_at);
+            }
+            RevocationKind::Node => {
+                let node = meshly_core_proto::parse_endpoint_id(&entry.target).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "state snapshot {} has invalid node target {:?}",
+                        store.path().display(),
+                        entry.target
+                    )
+                })?;
+                state.revoke_node(node, reason, entry.expires_at);
+            }
+        }
+    }
+
+    let Some(bundle) = &snapshot.bundle else {
         return Ok(None);
     };
     let rev = bundle.policy.rev;
-    validate_bundle(state, &bundle)
+    validate_bundle(state, bundle)
         .map_err(anyhow::Error::msg)
         .with_context(|| {
             format!(
@@ -163,16 +415,7 @@ pub fn restore_persisted_bundle(
                 store.path().display()
             )
         })?;
-    // Union the bundle's revocations into the durable store before applying,
-    // so an earlier imperative revocation that this bundle omits is never
-    // lost.
-    revocations::persist_bundle(&rev_store, &bundle).with_context(|| {
-        format!(
-            "persist bundle revocations to {}; repair or remove the corrupt file before restarting",
-            rev_store.path().display()
-        )
-    })?;
-    apply_bundle(state, policy, &bundle)
+    apply_bundle(state, policy, bundle)
         .map_err(anyhow::Error::msg)
         .with_context(|| {
             format!(
@@ -333,15 +576,46 @@ mod tests {
         }
     }
 
+    fn test_state() -> std::sync::Arc<ServerState> {
+        ServerState::new(
+            &[],
+            &crate::server_config::GroupsPolicyConfig::default(),
+            &[],
+        )
+    }
+
+    fn revocation(kind: RevocationKind, target: &str, expires_at: i64) -> StoredRevocation {
+        StoredRevocation {
+            kind,
+            target: target.into(),
+            reason: "test".into(),
+            expires_at,
+            revoked_at: 1000,
+        }
+    }
+
     #[test]
     fn round_trip_is_atomic_and_private() {
         let dir = tempfile::tempdir().unwrap();
-        let store = PolicyStore::new(&dir.path().join("state"));
+        let store = StateStore::new(&dir.path().join("state"));
         assert!(store.load().unwrap().is_none());
 
-        let b = bundle(7);
-        store.save(&b).unwrap();
-        assert_eq!(store.load().unwrap().unwrap(), b);
+        let snapshot = StateSnapshot {
+            schema_version: STATE_SCHEMA_VERSION,
+            bundle: Some(bundle(7)),
+            revocations: vec![
+                revocation(RevocationKind::Jti, "jti-1", 5000),
+                revocation(RevocationKind::Credential, "cred-1", 5000),
+            ],
+        };
+        store.save(&snapshot).unwrap();
+        assert_eq!(store.load().unwrap().unwrap(), snapshot);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["bundle"]["policy"]["rev"], 7);
+        assert_eq!(parsed["revocations"].as_array().unwrap().len(), 2);
 
         #[cfg(unix)]
         {
@@ -357,32 +631,28 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(store.path().parent().unwrap())
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != POLICY_FILE)
+            .filter(|e| e.file_name() != STATE_FILE)
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
-    fn corrupted_policy_file_fails_closed_instead_of_booting_open() {
+    fn corrupted_snapshot_fails_closed_instead_of_booting_open() {
         let dir = tempfile::tempdir().unwrap();
-        let store = PolicyStore::new(dir.path());
+        let store = StateStore::new(dir.path());
         std::fs::write(store.path(), b"{ this is not json").unwrap();
 
-        let state = ServerState::new(
-            &[],
-            &crate::server_config::GroupsPolicyConfig::default(),
-            &[],
-        );
+        let state = test_state();
         let policy = PolicyEngine::default_free();
         let err = restore_persisted_bundle(&store, &state, &policy)
-            .expect_err("a corrupt policy.json must abort startup");
+            .expect_err("a corrupt state.json must abort startup");
         let text = format!("{err:#}");
         assert!(
             text.contains("parse") || text.contains("repair or remove"),
             "recovery guidance missing: {text}"
         );
 
-        // A missing file is still the cold-start path.
+        // A missing snapshot is still the cold-start path.
         std::fs::remove_file(store.path()).unwrap();
         assert_eq!(
             restore_persisted_bundle(&store, &state, &policy).unwrap(),
@@ -391,12 +661,267 @@ mod tests {
     }
 
     #[test]
-    fn bundle_validation_rejects_bad_revoked_jtis() {
-        let state = ServerState::new(
-            &[],
-            &crate::server_config::GroupsPolicyConfig::default(),
-            &[],
+    fn migration_writes_snapshot_unions_revocations_and_renames_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let now = now_secs();
+        let node_id = iroh::SecretKey::generate().public();
+        let node = meshly_core_proto::canonical_node_id(&node_id);
+
+        let mut b = bundle(5);
+        b.revoked_jtis = vec![RevokedJtiEntry {
+            jti: "bundle-jti".into(),
+            expires_at: (now + 3600) as u64,
+        }];
+        let policy_path = store.legacy_policy_path();
+        std::fs::write(&policy_path, serde_json::to_vec(&b).unwrap()).unwrap();
+        let legacy_revocations = serde_json::json!({
+            "entries": [
+                {"kind": "token", "target": "legacy-token", "reason": "old", "expires_at": now + 3600, "revoked_at": now},
+                {"kind": "node", "target": node, "reason": "old node", "expires_at": now + 3600, "revoked_at": now}
+            ]
+        });
+        let legacy_revocations_text = serde_json::to_vec(&legacy_revocations).unwrap();
+        let revocations_path = store.legacy_revocations_path();
+        std::fs::write(&revocations_path, &legacy_revocations_text).unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            Some(5)
         );
+        assert!(state.is_token_revoked("legacy-token"));
+        assert!(state.is_token_revoked("bundle-jti"));
+        assert!(state.is_node_revoked(node_id));
+
+        let snapshot = store.load().unwrap().unwrap();
+        assert_eq!(snapshot.schema_version, STATE_SCHEMA_VERSION);
+        assert_eq!(snapshot.bundle.as_ref().unwrap().policy.rev, 5);
+        assert!(
+            snapshot
+                .revocations
+                .iter()
+                .any(|e| e.kind == RevocationKind::Credential && e.target == "legacy-token"),
+            "old token entry must migrate to credential: {:?}",
+            snapshot.revocations
+        );
+        assert!(
+            snapshot
+                .revocations
+                .iter()
+                .any(|e| e.kind == RevocationKind::Node && e.target == node)
+        );
+        assert!(
+            snapshot
+                .revocations
+                .iter()
+                .any(|e| e.kind == RevocationKind::Jti && e.target == "bundle-jti"),
+            "bundle revoked_jtis must migrate to jti kind: {:?}",
+            snapshot.revocations
+        );
+
+        assert!(!policy_path.exists());
+        assert!(!revocations_path.exists());
+        assert!(dir.path().join("policy.json.bak").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("revocations.json.bak")).unwrap(),
+            legacy_revocations_text
+        );
+    }
+
+    #[test]
+    fn migrated_old_token_entry_still_blocks_exact_target_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let now = now_secs();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "kind": "token",
+                "target": "jti-migrated-as-token",
+                "reason": "old jti revocation",
+                "expires_at": now + 3600,
+                "revoked_at": now
+            }]
+        }))
+        .unwrap();
+        std::fs::write(store.legacy_revocations_path(), raw).unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            None
+        );
+        assert!(state.is_token_revoked("jti-migrated-as-token"));
+        let snapshot = store.load().unwrap().unwrap();
+        assert!(snapshot.bundle.is_none());
+        assert_eq!(snapshot.revocations.len(), 1);
+        assert_eq!(snapshot.revocations[0].kind, RevocationKind::Credential);
+        assert!(store.legacy_revocations_path().with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn snapshot_is_authoritative_and_ignores_corrupt_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let now = now_secs();
+        let snapshot = StateSnapshot {
+            schema_version: STATE_SCHEMA_VERSION,
+            bundle: Some(bundle(9)),
+            revocations: vec![revocation(RevocationKind::Jti, "snap-jti", now + 3600)],
+        };
+        store.save(&snapshot).unwrap();
+        std::fs::write(store.legacy_policy_path(), b"{ corrupt").unwrap();
+        std::fs::write(store.legacy_revocations_path(), b"{ corrupt").unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            Some(9)
+        );
+        assert!(state.is_token_revoked("snap-jti"));
+        // Old files are ignored untouched when state.json already exists.
+        assert!(store.legacy_policy_path().exists());
+        assert!(store.legacy_revocations_path().exists());
+        assert!(!dir.path().join("policy.json.bak").exists());
+    }
+
+    #[test]
+    fn corrupt_legacy_policy_file_fails_closed_without_writing_or_renaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let legacy_policy = b"{ not json";
+        std::fs::write(store.legacy_policy_path(), legacy_policy).unwrap();
+        std::fs::write(
+            store.legacy_revocations_path(),
+            b"{\"entries\":[]}",
+        )
+        .unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        let err = restore_persisted_bundle(&store, &state, &policy)
+            .expect_err("corrupt legacy policy.json must fail closed");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("parse") || text.contains("repair or remove"),
+            "recovery guidance missing: {text}"
+        );
+        assert!(!store.path().exists(), "no snapshot after failed migration");
+        assert!(store.legacy_policy_path().exists());
+        assert!(store.legacy_revocations_path().exists());
+        assert!(!dir.path().join("policy.json.bak").exists());
+        assert!(!dir.path().join("revocations.json.bak").exists());
+    }
+
+    #[test]
+    fn corrupt_legacy_revocations_file_fails_closed_without_writing_or_renaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        std::fs::write(
+            store.legacy_policy_path(),
+            serde_json::to_vec(&bundle(1)).unwrap(),
+        )
+        .unwrap();
+        let raw = serde_json::json!({
+            "entries": [{
+                "kind": "scope",
+                "target": "g1:abcdef",
+                "reason": "old",
+                "expires_at": null,
+                "revoked_at": 1000
+            }]
+        });
+        std::fs::write(
+            store.legacy_revocations_path(),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        let err = restore_persisted_bundle(&store, &state, &policy)
+            .expect_err("legacy scope revocation must fail closed");
+        let text = format!("{err:#}");
+        assert!(text.contains("scope"), "{text}");
+        assert!(text.contains("removed"), "{text}");
+        assert!(text.contains("delete the file"), "{text}");
+        assert!(!store.path().exists());
+        assert!(store.legacy_policy_path().exists());
+        assert!(store.legacy_revocations_path().exists());
+    }
+
+    #[test]
+    fn expired_legacy_entries_are_swept_during_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let now = now_secs();
+        let raw = serde_json::json!({
+            "entries": [
+                {"kind": "token", "target": "expired", "reason": "old", "expires_at": now - 10, "revoked_at": now - 100},
+                {"kind": "token", "target": "active", "reason": "live", "expires_at": now + 3600, "revoked_at": now}
+            ]
+        });
+        std::fs::write(
+            store.legacy_revocations_path(),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            None
+        );
+        let snapshot = store.load().unwrap().unwrap();
+        assert_eq!(snapshot.revocations.len(), 1);
+        assert_eq!(snapshot.revocations[0].target, "active");
+        assert!(!state.is_token_revoked("expired"));
+        assert!(state.is_token_revoked("active"));
+    }
+
+    #[test]
+    fn expired_snapshot_revocations_are_swept_and_not_resurrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let now = now_secs();
+        let snapshot = StateSnapshot {
+            schema_version: STATE_SCHEMA_VERSION,
+            bundle: None,
+            revocations: vec![
+                revocation(RevocationKind::Jti, "jti-expired", now - 10),
+                revocation(RevocationKind::Jti, "jti-live", now + 3600),
+            ],
+        };
+        store.save(&snapshot).unwrap();
+
+        let state = test_state();
+        let policy = PolicyEngine::default_free();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state, &policy).unwrap(),
+            None
+        );
+        let raw = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("jti-expired"), "{raw}");
+        assert!(raw.contains("jti-live"), "{raw}");
+        assert!(!state.is_token_revoked("jti-expired"));
+        assert!(state.is_token_revoked("jti-live"));
+
+        // A second restore reads the swept snapshot and cannot resurrect it.
+        let state2 = test_state();
+        assert_eq!(
+            restore_persisted_bundle(&store, &state2, &policy).unwrap(),
+            None
+        );
+        assert!(!state2.is_token_revoked("jti-expired"));
+        assert!(state2.is_token_revoked("jti-live"));
+    }
+
+    #[test]
+    fn bundle_validation_rejects_bad_revoked_jtis() {
+        let state = test_state();
         let mut b = bundle(1);
         b.revoked_jtis = vec![RevokedJtiEntry {
             jti: "   ".into(),
@@ -418,9 +943,8 @@ mod tests {
         }];
         validate_bundle(&state, &b).unwrap();
 
-        let now = crate::admin_contract::now_secs();
+        let now = now_secs();
 
-        // Duplicate jtis are rejected.
         let mut b = bundle(1);
         b.revoked_jtis = vec![
             RevokedJtiEntry {
@@ -435,7 +959,6 @@ mod tests {
         let err = validate_bundle(&state, &b).unwrap_err();
         assert!(err.contains("duplicate"), "{err}");
 
-        // Control characters are rejected.
         let mut b = bundle(1);
         b.revoked_jtis = vec![RevokedJtiEntry {
             jti: "bad\njti".into(),
@@ -444,7 +967,6 @@ mod tests {
         let err = validate_bundle(&state, &b).unwrap_err();
         assert!(err.contains("control"), "{err}");
 
-        // expirations must fit i64 and stay inside the documented horizon.
         let mut b = bundle(1);
         b.revoked_jtis = vec![RevokedJtiEntry {
             jti: "far-future".into(),
@@ -476,14 +998,10 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let store = PolicyStore::new(dir.path());
+        let store = StateStore::new(dir.path());
         let legacy = r#"{"policy":{"schema_version":1,"rev":1,"capabilities":[]},"groups":[],"revoked_scopes":[],"groups_declarative":false}"#;
-        std::fs::write(store.path(), legacy).unwrap();
-        let state = ServerState::new(
-            &[],
-            &crate::server_config::GroupsPolicyConfig::default(),
-            &[],
-        );
+        std::fs::write(store.legacy_policy_path(), legacy).unwrap();
+        let state = test_state();
         let policy = PolicyEngine::default_free();
         let err = restore_persisted_bundle(&store, &state, &policy)
             .expect_err("a legacy policy.json carrying removed group fields must fail closed");
@@ -496,6 +1014,8 @@ mod tests {
             text.contains("unknown field") || text.contains("groups"),
             "error should identify the rejected legacy field: {text}"
         );
+        assert!(!store.path().exists());
+        assert!(store.legacy_policy_path().exists());
     }
 
     #[test]
@@ -512,19 +1032,32 @@ mod tests {
             cmd
         );
 
-        let r = RevocationRequest {
-            kind: RevocationKind::Token,
-            target: "jti".into(),
-            reason: Some("test".into()),
-            expires_at: None,
-        };
-        assert_eq!(
-            serde_json::from_str::<RevocationRequest>(&serde_json::to_string(&r).unwrap()).unwrap(),
-            r
-        );
+        for (kind, wire) in [
+            (RevocationKind::Credential, "credential"),
+            (RevocationKind::Jti, "jti"),
+            (RevocationKind::Node, "node"),
+        ] {
+            let r = RevocationRequest {
+                kind,
+                target: "x".into(),
+                reason: Some("test".into()),
+                expires_at: None,
+            };
+            let json = serde_json::to_string(&r).unwrap();
+            assert!(json.contains(&format!("\"kind\":\"{wire}\"")), "{json}");
+            assert_eq!(
+                serde_json::from_str::<RevocationRequest>(&json).unwrap(),
+                r
+            );
+        }
         assert!(
             serde_json::from_str::<RevocationRequest>(r#"{"kind":"scope","target":"g1:abc"}"#)
                 .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RevocationRequest>(r#"{"kind":"token","target":"g1:abc"}"#)
+                .is_err(),
+            "legacy token kind must not be accepted by the new wire vocabulary"
         );
     }
 }

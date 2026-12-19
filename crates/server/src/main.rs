@@ -168,15 +168,16 @@ async fn real_main() -> Result<ExitCode> {
     };
     let policy_store = admin_listeners
         .as_ref()
-        .map(|l| Arc::new(store::PolicyStore::new(&l.state_dir)));
+        .map(|l| Arc::new(store::StateStore::new(&l.state_dir)));
     if let Some(store) = &policy_store {
-        // Fail closed. A missing file is a cold start, but a file that exists
-        // and cannot be parsed is authoritative state we failed to honour:
-        // booting with the default (open) policy would silently discard a
-        // managed bundle and its restrictions.
+        // Fail closed. A missing snapshot (and missing legacy files) is a
+        // cold start, but a file that exists and cannot be parsed is
+        // authoritative state we failed to honour: booting with the default
+        // (open) policy would silently discard a managed bundle and its
+        // restrictions.
         match store::restore_persisted_bundle(store, &state, &policy).with_context(|| {
             format!(
-                "restore persisted policy bundle from {}; repair or remove the corrupt file before restarting",
+                "restore persisted state from {}; repair or remove the corrupt file before restarting",
                 store.path().display()
             )
         })? {
@@ -643,16 +644,33 @@ fn run_status_offline(config_path: &Path, compact: bool) -> Result<ExitCode> {
     let state = resolve_state(&cfg);
     let policy = resolve_policy(&cfg, secret_key.public())?;
 
-    // A managed server persists the last applied bundle, and the old `--status`
-    // reflected it; `--offline` must show the same policy. A config whose
-    // `[admin]` cannot resolve simply has no bundle to restore.
+    // A managed server persists the last applied bundle in state.json (or in
+    // legacy files that this load migrates); `--offline` must show the same
+    // policy and fail closed on a corrupt snapshot, exactly like startup. A
+    // config whose `[admin]` cannot resolve simply has no bundle to restore.
     let admin_cfg = cfg.admin.clone().unwrap_or_default();
-    if let Ok(listeners) = admin::AdminListeners::resolve(&admin_cfg)
-        && let Ok(Some(bundle)) = store::PolicyStore::new(&listeners.state_dir).load()
-    {
-        store::apply_bundle(&state, &policy, &bundle)
-            .map_err(anyhow::Error::msg)
-            .context("apply persisted policy bundle")?;
+    if let Ok(listeners) = admin::AdminListeners::resolve(&admin_cfg) {
+        let store = store::StateStore::new(&listeners.state_dir);
+        let now = meshly_core_server::admin_contract::now_secs();
+        if let Some(snapshot) = store
+            .load_or_migrate(&state, now)
+            .with_context(|| {
+                format!(
+                    "restore persisted state from {}; repair or remove the corrupt file before restarting",
+                    store.path().display()
+                )
+            })?
+            && let Some(bundle) = snapshot.bundle
+        {
+            store::apply_bundle(&state, &policy, &bundle)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!(
+                        "apply persisted policy bundle from {}; repair or remove the file before restarting",
+                        store.path().display()
+                    )
+                })?;
+        }
     }
 
     let audit = audit::AuditLog::new();

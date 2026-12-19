@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use meshly_core_server::admin::AdminServer;
 use meshly_core_server::policy::{ClockFn, PolicyEngine, SessionAuth};
 use meshly_core_server::registry::ServerState;
-use meshly_core_server::store::PolicyStore;
+use meshly_core_server::store::{StateSnapshot, StateStore, STATE_SCHEMA_VERSION};
 
 const SCOPE_A: &str = "g1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SCOPE_B: &str = "g1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -119,15 +119,15 @@ fn test_state() -> Arc<ServerState> {
     )
 }
 
-fn test_store(dir: &Path) -> Arc<PolicyStore> {
-    Arc::new(PolicyStore::new(&dir.join("state")))
+fn test_store(dir: &Path) -> Arc<StateStore> {
+    Arc::new(StateStore::new(&dir.join("state")))
 }
 
 fn server(
     state: Arc<ServerState>,
     policy: Arc<PolicyEngine>,
     audit: Arc<audit::AuditLog>,
-    store: Arc<PolicyStore>,
+    store: Arc<StateStore>,
 ) -> Arc<AdminServer> {
     AdminServer::new(
         SecretKey::generate().public(),
@@ -262,8 +262,8 @@ async fn policy_apply_is_monotonic_persistent_and_live() {
     assert_eq!(policy.current().source, PolicySource::Remote);
     assert_eq!(policy.publish_allowlist().len(), 1);
 
-    // Atomic persistence.
-    let stored = store.load().unwrap().expect("policy.json written");
+    // Atomic persistence in the one snapshot.
+    let stored = store.load().unwrap().expect("state.json written").bundle.expect("bundle in snapshot");
     assert_eq!(stored.policy.rev, 1);
     #[cfg(unix)]
     {
@@ -294,7 +294,7 @@ async fn policy_apply_is_monotonic_persistent_and_live() {
     // no TTL and no connection required.
     let restored_policy = free_engine();
     let restored_state = test_state();
-    let bundle = store.load().unwrap().unwrap();
+    let bundle = store.load().unwrap().unwrap().bundle.unwrap();
     store::apply_bundle(&restored_state, &restored_policy, &bundle).unwrap();
     assert_eq!(restored_policy.current().rev, 1);
     assert_eq!(restored_policy.publish_allowlist().len(), 1);
@@ -436,7 +436,7 @@ async fn concurrent_policy_apply_never_persists_a_stale_rev() {
     // rev) or applies after it. Never two conflicting non-409s out of order.
     assert!(statuses.contains(&200), "{statuses:?}");
     assert_eq!(policy.current().rev, 3);
-    assert_eq!(store.load().unwrap().unwrap().policy.rev, 3);
+    assert_eq!(store.load().unwrap().unwrap().bundle.unwrap().policy.rev, 3);
 
     cancel.cancel();
 }
@@ -585,7 +585,7 @@ async fn commands_kick_unpublish_and_set_rate() {
 // ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn revocations_accept_token_and_node_and_reject_scope() {
+async fn revocations_accept_credential_and_node_and_reject_scope() {
     let dir = tempdir().unwrap();
     let state = test_state();
     let policy = free_engine();
@@ -626,8 +626,8 @@ async fn revocations_accept_token_and_node_and_reject_scope() {
     assert_eq!(err.code, CONTROL_ERR_SCOPE_REVOKED);
     assert_eq!(err.reason, "node revoked");
 
-    // token
-    let body = revoke(RevocationKind::Token, "legacy-token");
+    // credential
+    let body = revoke(RevocationKind::Credential, "legacy-token");
     let (status, _) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
     assert_eq!(status, 200);
     let other = SecretKey::generate().public();
@@ -713,7 +713,9 @@ async fn revoked_jtis_persist_restart_kick_and_unpublish() {
             expires_at: 1,
         },
     ];
-    store.save(&bundle).unwrap();
+    let revocations = meshly_core_server::revocations::entries_from_bundle(&bundle, now).unwrap();
+    let snapshot = StateSnapshot { schema_version: STATE_SCHEMA_VERSION, bundle: Some(bundle.clone()), revocations };
+    store.save(&snapshot).unwrap();
 
     // Startup restore records the live jti but skips the already-expired one.
     let restored_state = test_state();
@@ -782,7 +784,7 @@ async fn token_revocation_kicks_only_the_matching_jti_and_unpublishes() {
         .unwrap();
 
     let body = serde_json::to_vec(&RevocationRequest {
-        kind: RevocationKind::Token,
+        kind: RevocationKind::Jti,
         target: "jti-target".into(),
         reason: Some("test".into()),
         expires_at: None,
@@ -814,7 +816,7 @@ async fn imperative_revocations_persist_across_restart() {
     let node_hex = meshly_core_proto::canonical_node_id(&node);
 
     for (kind, target) in [
-        (RevocationKind::Token, "jti-durable".to_string()),
+        (RevocationKind::Jti, "jti-durable".to_string()),
         (RevocationKind::Node, node_hex),
     ] {
         let body = serde_json::to_vec(&RevocationRequest {
@@ -869,7 +871,7 @@ async fn bundle_omitting_previously_revoked_jti_does_not_unrevoke_after_restart(
     .await;
     assert_eq!(status, 200, "{body}");
 
-    // A later bundle replaces policy.json but omits the jti.
+    // A later bundle replaces the bundle in state.json but omits the jti.
     let mut second = policy_bundle(2);
     second.revoked_jtis = Vec::new();
     let (status, body) = http(
@@ -880,7 +882,8 @@ async fn bundle_omitting_previously_revoked_jti_does_not_unrevoke_after_restart(
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let persisted = test_store(dir.path()).load().unwrap().unwrap();
+    let snapshot = test_store(dir.path()).load().unwrap().unwrap();
+    let persisted = snapshot.bundle.unwrap();
     assert_eq!(persisted.policy.rev, 2);
     assert!(persisted.revoked_jtis.is_empty());
 
@@ -907,7 +910,7 @@ async fn corrupt_revocations_file_refuses_startup() {
 
     let state = test_state();
     let policy = free_engine();
-    let err = store::restore_persisted_bundle(&PolicyStore::new(&state_dir), &state, &policy)
+    let err = store::restore_persisted_bundle(&StateStore::new(&state_dir), &state, &policy)
         .expect_err("corrupt revocations file must abort startup");
     let text = format!("{err:#}");
     assert!(
@@ -939,7 +942,7 @@ async fn expired_revocations_are_swept_and_not_resurrected() {
     let restored_policy = free_engine();
     assert_eq!(
         store::restore_persisted_bundle(
-            &PolicyStore::new(&state_dir),
+            &StateStore::new(&state_dir),
             &restored_state,
             &restored_policy
         )
@@ -948,14 +951,15 @@ async fn expired_revocations_are_swept_and_not_resurrected() {
     );
     assert!(!restored_state.is_token_revoked("jti-expired"));
     assert!(restored_state.is_token_revoked("jti-active"));
-    let file = std::fs::read_to_string(state_dir.join("revocations.json")).unwrap();
+    let file = std::fs::read_to_string(state_dir.join("state.json")).unwrap();
     assert!(!file.contains("jti-expired"), "{file}");
     assert!(file.contains("jti-active"), "{file}");
+    assert!(state_dir.join("revocations.json.bak").exists());
 
     // A second restore cannot resurrect the swept entry.
     let second_state = test_state();
     let second_policy = free_engine();
-    store::restore_persisted_bundle(&PolicyStore::new(&state_dir), &second_state, &second_policy)
+    store::restore_persisted_bundle(&StateStore::new(&state_dir), &second_state, &second_policy)
         .unwrap();
     assert!(!second_state.is_token_revoked("jti-expired"));
     assert!(second_state.is_token_revoked("jti-active"));
@@ -965,8 +969,8 @@ async fn expired_revocations_are_swept_and_not_resurrected() {
 async fn failed_revocation_write_leaves_live_state_unchanged() {
     let dir = tempdir().unwrap();
     let state_dir = dir.path().join("state");
-    // Making the revocations path a directory forces read/write failure.
-    std::fs::create_dir_all(state_dir.join("revocations.json")).unwrap();
+    // Making the snapshot path a directory forces read/write failure.
+    std::fs::create_dir_all(state_dir.join("state.json")).unwrap();
     let state = test_state();
     let policy = free_engine();
     let store = test_store(dir.path());
@@ -979,7 +983,7 @@ async fn failed_revocation_write_leaves_live_state_unchanged() {
     .await;
 
     let body = serde_json::to_vec(&RevocationRequest {
-        kind: RevocationKind::Token,
+        kind: RevocationKind::Jti,
         target: "jti-blocked".into(),
         reason: Some("test".into()),
         expires_at: None,
@@ -1004,8 +1008,8 @@ async fn failed_revocation_write_leaves_live_state_unchanged() {
     .await;
     assert_eq!(status, 500, "{value}");
     assert_eq!(policy.current().rev, 0);
-    assert!(store.load().unwrap().is_none());
     assert!(!state.is_token_revoked("jti-bundle-blocked"));
+    assert!(store.load().is_err());
     cancel.cancel();
 }
 
@@ -1073,7 +1077,7 @@ async fn bundle_with_many_revoked_jtis_kicks_matching_sessions_in_one_pass() {
 }
 
 #[tokio::test]
-async fn token_revocation_target_matching_scope_and_jti_counts_once() {
+async fn credential_revocation_kicks_scope_session_once() {
     let dir = tempdir().unwrap();
     let state = test_state();
     let policy = free_engine();
@@ -1100,7 +1104,7 @@ async fn token_revocation_target_matching_scope_and_jti_counts_once() {
         .cancel;
 
     let body = serde_json::to_vec(&RevocationRequest {
-        kind: RevocationKind::Token,
+        kind: RevocationKind::Credential,
         target: SCOPE_A.into(),
         reason: Some("test".into()),
         expires_at: None,
@@ -1131,7 +1135,7 @@ async fn revocations_without_expires_at_default_to_thirty_days() {
 
     let before = meshly_core_server::admin_contract::now_secs();
     for (kind, target) in [
-        (RevocationKind::Token, "jti-no-expiry".to_string()),
+        (RevocationKind::Jti, "jti-no-expiry".to_string()),
         (RevocationKind::Node, node_hex.clone()),
     ] {
         let body = serde_json::to_vec(&RevocationRequest {
@@ -1146,8 +1150,8 @@ async fn revocations_without_expires_at_default_to_thirty_days() {
     }
     let after = meshly_core_server::admin_contract::now_secs();
     let ttl = meshly_core_server::revocations::DEFAULT_REVOCATION_TTL_SECS;
-    let store = meshly_core_server::revocations::RevocationStore::new(&dir.path().join("state"));
-    let loaded = store.load(after).unwrap();
+    let store = StateStore::new(&dir.path().join("state"));
+    let loaded = store.load().unwrap().unwrap().revocations;
     assert_eq!(loaded.len(), 2);
     for entry in &loaded {
         assert!(
@@ -1183,7 +1187,7 @@ async fn scope_entry_in_revocations_file_refuses_startup() {
 
     let state = test_state();
     let policy = free_engine();
-    let err = store::restore_persisted_bundle(&PolicyStore::new(&state_dir), &state, &policy)
+    let err = store::restore_persisted_bundle(&StateStore::new(&state_dir), &state, &policy)
         .expect_err("a legacy scope revocation entry must abort startup");
     let text = format!("{err:#}");
     assert!(text.contains("scope"), "{text}");

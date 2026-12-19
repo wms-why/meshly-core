@@ -186,7 +186,8 @@ is normative.
 - **Local** (Free, capability `admin`): Unix socket (`0600`, default
   `<state_dir>/admin.sock`) and/or loopback TCP (`[admin].local_listen`, must be
   loopback). Unauthenticated by design. It is on **by default even when
-  `[admin]` is omitted**, and so is restoring `<state_dir>/policy.json`; only
+  `[admin]` is omitted**, and so is restoring `<state_dir>/state.json` (legacy
+  `policy.json` / `revocations.json` are migrated on load); only
   `local_enabled = false` turns it off.
 - **Remote** (managed-only): `[admin].listen` + mandatory `tls_cert`/`tls_key` +
   at least one verifying key (`public_key` legacy single key and/or
@@ -229,15 +230,21 @@ Never echo a full scope key, key material, or a stack trace.
 `POST /admin/v1/policy` takes `AdminPolicyBundle` (`policy`, optional
 `publish_allowlist`, and `revoked_jtis`). `policy.validate()` runs first; `rev`
 must be **strictly** greater than current (else `409` with
-`current_rev`/`received_rev`). Applying replaces the engine base with
-`PolicySource::Remote`, swaps the live allowlist
-(`PolicyEngine::publish_allowlist`, no restart), records non-expired
-`revoked_jtis` last and kicks their sessions in one pass, then atomically
-writes `<state_dir>/policy.json` (`0600`, temp + fsync + rename + parent-dir
-fsync). Bundle revocations are unioned into the durable add-only
-`<state_dir>/revocations.json` (cap 100,000, expired swept on load and write,
-corrupt file fails startup), alongside imperative revocations. Startup
-restores both files before serving. **No TTL, no expiry** on the bundle; only a
+`current_rev`/`received_rev`). `AdminWriter` is the single writer: it builds
+the next `<state_dir>/state.json` snapshot (schema_version 1,
+`{ "schema_version": 1, "bundle": {...}, "revocations": [...] }`) by unioning
+the bundle's non-expired `revoked_jtis` into the add-only revocation list, and
+writes it atomically (`0600`, temp + fsync + rename + parent-dir fsync). Only
+after that write succeeds does it replace the engine base with
+`PolicySource::Remote`, swap the live allowlist
+(`PolicyEngine::publish_allowlist`, no restart), and record `revoked_jtis`
+last so their sessions are kicked in one pass. A failed write leaves live
+state untouched. Startup and `status --offline` restore the snapshot before
+serving; an existing snapshot is authoritative, while legacy `policy.json`
+and/or `revocations.json` are read once, validated, unioned like the old boot
+path, written to `state.json`, and then renamed to `*.bak` only after the
+snapshot write succeeds. A corrupt/invalid snapshot or legacy file fails
+closed with recovery guidance. **No TTL, no expiry** on the bundle; only a
 revocation's `expires_at` is clock-checked. `/admin/v1/snapshot` advertises
 `bundle_features: ["revoked_jtis"]`.
 
@@ -247,33 +254,40 @@ demand from a client's derived scope key, or the automatic account group of a
 verified entitlement `sub` (`u1:` scope, created on demand and reclaimed with
 its last session). Service access is not authorized by group, and scope
 revocation does not exist. A legacy `policy.json` carrying `groups`,
-`revoked_scopes` or `groups_declarative` is refused at startup by
-`deny_unknown_fields`; delete the file (there are no existing users and no
-migration).
+`revoked_scopes` or `groups_declarative` is refused during migration by
+`deny_unknown_fields`; delete the legacy file (removed group fields are not
+migrated).
 
 ### Revocation store growth
 
-`<state_dir>/revocations.json` is add-only: an omission from a later bundle
-never removes an entry. Both token and node revocations always carry a finite
-`expires_at`: bundle `revoked_jtis` carry the token's expiry and already-expired
-ones are skipped; an imperative request that omits `expires_at` (or a stored
-entry that omits it) defaults to `now + 30 days`. Every revocation is
-clock-checked and swept when the file is loaded or rewritten; revoking an
-existing `(kind, target)` only widens `expires_at`, never shortens it. A legacy
-`revocations.json` containing a `scope` entry is refused at startup with an
-error naming the removed concept; delete the file (there are no existing users
-and no migration).
+The snapshot's `revocations` list is add-only: an omission from a later bundle
+never removes an entry. Durable revocation kinds are `node` (NodeID),
+`credential` (the group credential string, checked against the opening
+credential and kicking that group's sessions), and `jti` (the entitlement token
+id, kicking sessions whose verified `auth.jti` matches). All kinds share one
+string-keyed in-memory `revoked_tokens` table for tokens/credentials/jtis, so
+migrating an old `token` entry to `credential` still blocks the same target
+string. Every revocation carries a finite `expires_at`: bundle `revoked_jtis`
+carry the token's expiry and already-expired ones are skipped; an imperative
+request that omits `expires_at` (or a stored entry that omits it) defaults to
+`now + 30 days`. Every revocation is clock-checked and swept when the snapshot
+is loaded or rewritten; revoking an existing `(kind, target)` only widens
+`expires_at`, never shortens it. Legacy migration maps old `token` entries to
+`credential` and keeps `node`; a legacy `revocations.json` containing a `scope`
+entry is refused with an error naming the removed concept; delete the legacy
+file.
 
-Every append loads the table, merges in memory, and atomically rewrites the
-entire file (`0600`, temp + fsync + rename), so write cost and file size grow
-with the number of live rows. The table is capped at 100,000 entries; a write
-past the cap is refused fail-closed (`500 revocation_store_full`) and logs an
-`error!` (cap and error, never targets). An append that takes the table past
-80 % of the cap logs a `warn!` with the live count and cap, never the targets.
+Every mutation loads the snapshot, merges the revocation list in memory, and
+atomically rewrites the entire file (`0600`, temp + fsync + rename), so write
+cost and file size grow with the number of live rows plus the bundle. The
+table is capped at 100,000 entries; a write past the cap is refused fail-closed
+(`500 revocation_store_full`) and logs an `error!` (cap and error, never
+targets). A write that takes the table past 80 % of the cap logs a `warn!` with
+the live count and cap, never the targets.
 
 When that warning appears, there is no automatic eviction because dropping a
 row would un-revoke its target. Because every row now expires, the operator can
-wait for expired rows to sweep or raise the cap; an already-large local file
+wait for expired rows to sweep or raise the cap; an already-large snapshot
 needs the same treatment at the server (remove dead rows with the process
 stopped, or rebuild with a raised cap).
 
@@ -297,9 +311,10 @@ stopped, or rebuild with a raised cap).
   public HTTP ingress checks legacy token, provider node and revoked/expired
   entitlement token on the already-published path.
 - `kick_tokens` snapshots groups once and drops every session whose `auth.jti`
-  is in the set; `kick_token` is a one-element wrapper, and the token
-  revocation command uses the combined token/scope-key pass for a legacy
-  `group_token` target so counts are unique.
+  is in the set; `kick_token` is a one-element wrapper. The revocation command
+  dispatches by kind: `credential` uses the scope/credential pass for the
+  group's opening credential, `jti` uses the jti pass, and
+  `kick_tokens_and_scopes` drops each matching session once.
 - Every `Session` carries a `CancellationToken`; `kick_node`/`kick_token`
   cancel it and the control loop's `select!` closes the connection.
 - `relay_rate_overrides` is a `DashMap`; `set_relay_rate` updates a live

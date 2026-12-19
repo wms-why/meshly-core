@@ -76,7 +76,7 @@ pub enum CtlAction {
         bytes_per_sec: u64,
     },
 
-    /// Record a token/node revocation.
+    /// Record a node/credential/jti revocation.
     Revoke {
         #[arg(long, value_enum)]
         kind: RevokeKindArg,
@@ -89,21 +89,23 @@ pub enum CtlAction {
 
 #[derive(Subcommand, Debug)]
 pub enum PolicyAction {
-    /// Apply a `policy.json` bundle (monotonic `rev` enforced by the server).
+    /// Apply an `AdminPolicyBundle` JSON file (monotonic `rev` enforced by the server).
     Apply { file: PathBuf },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum RevokeKindArg {
-    Token,
     Node,
+    Credential,
+    Jti,
 }
 
 impl RevokeKindArg {
     pub fn to_wire(self) -> RevocationKind {
         match self {
-            RevokeKindArg::Token => RevocationKind::Token,
             RevokeKindArg::Node => RevocationKind::Node,
+            RevokeKindArg::Credential => RevocationKind::Credential,
+            RevokeKindArg::Jti => RevocationKind::Jti,
         }
     }
 }

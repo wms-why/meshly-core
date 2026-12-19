@@ -234,7 +234,7 @@ impl AuthConfig {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
-    /// Directory for the persisted `policy.json` and the default
+    /// Directory for the persisted `state.json` snapshot and the default
     /// `admin.sock`. Defaults to `<config_dir>/meshly-core/state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
@@ -2601,7 +2601,7 @@ mode = "managed"
         let default = AdminConfig::default();
         assert!(default.local_enabled());
         // The server resolves `AdminConfig::default()` so local admin and
-        // `<state_dir>/policy.json` are on even without `[admin]`.
+        // `<state_dir>/state.json` restore are on even without `[admin]`.
         assert!(default.local_socket().is_some());
         assert!(default.state_dir().unwrap().ends_with("meshly-core/state"));
     }

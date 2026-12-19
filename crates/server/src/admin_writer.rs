@@ -1,10 +1,10 @@
 //! Single writer task for every admin mutation.
 //!
 //! The HTTP handlers validate and translate requests into [`AdminCommand`]
-//! values; this task owns all mutation of `ServerState`, `PolicyEngine`, the
-//! policy store and the durable revocation store. Commands are processed one at
-//! a time, so persist-before-apply ordering and add-only revocation unions can
-//! never interleave across concurrent admin requests.
+//! values; this task owns all mutation of `ServerState`, `PolicyEngine` and the
+//! durable snapshot store. Commands are processed one at a time, so
+//! persist-before-apply ordering and add-only revocation unions can never
+//! interleave across concurrent admin requests.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -12,13 +12,15 @@ use std::sync::Arc;
 use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::admin_contract::{AdminPolicyBundle, RevocationKind};
 use crate::policy::PolicyEngine;
 use crate::registry::ServerState;
-use crate::revocations::{self, RevocationStore, StoredRevocation};
-use crate::store::{self, PolicyStore};
+use crate::revocations::{
+    self, CAP_WARN_PERCENT, MAX_REVOCATION_ENTRIES, StoredRevocation,
+};
+use crate::store::{self, StateSnapshot, StateStore, STATE_SCHEMA_VERSION};
 
 /// One mutation accepted by the admin writer.
 #[derive(Debug)]
@@ -86,8 +88,7 @@ impl AdminWriter {
     pub(crate) fn spawn(
         state: Arc<ServerState>,
         policy: Arc<PolicyEngine>,
-        store: Arc<PolicyStore>,
-        revocations: Arc<RevocationStore>,
+        store: Arc<StateStore>,
         shutdown: CancellationToken,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<AdminRequest>(64);
@@ -99,13 +100,7 @@ impl AdminWriter {
                     _ = task_shutdown.cancelled() => break,
                     req = rx.recv() => {
                         let Some(req) = req else { break };
-                        let outcome = apply(
-                            &state,
-                            &policy,
-                            &store,
-                            &revocations,
-                            req.command,
-                        );
+                        let outcome = apply(&state, &policy, &store, req.command);
                         let _ = req.reply.send(outcome);
                     }
                 }
@@ -137,12 +132,11 @@ impl AdminWriter {
 fn apply(
     state: &ServerState,
     policy: &PolicyEngine,
-    store: &PolicyStore,
-    revocations: &RevocationStore,
+    store: &StateStore,
     command: AdminCommand,
 ) -> Result<AdminOutcome, AdminError> {
     match command {
-        AdminCommand::ApplyPolicy { bundle } => apply_policy(state, policy, store, revocations, bundle),
+        AdminCommand::ApplyPolicy { bundle } => apply_policy(state, policy, store, bundle),
         AdminCommand::Kick { node, scope_key } => {
             if let Some(scope) = &scope_key
                 && state.group_by_scope_key(scope).is_none()
@@ -175,21 +169,55 @@ fn apply(
             let now = entry.revoked_at;
             // Persist before applying: a failed write leaves live state
             // unchanged instead of pretending the revocation is active.
-            if let Err(e) = revocations.append(&[entry], now) {
-                warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
-                return Err(revocation_persist_error(&e));
+            let existing = match store.load_or_migrate(state, now) {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+                    return Err(revocation_persist_error(&e));
+                }
+            };
+            let existed = existing.is_some();
+            let mut snapshot = existing.unwrap_or_else(StateSnapshot::empty);
+            let added_active = entry.active(now);
+            let merged = match merge_revocations(
+                snapshot.revocations,
+                std::slice::from_ref(&entry),
+                now,
+            ) {
+                Ok(merged) => merged,
+                Err(e) => {
+                    warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+                    return Err(revocation_persist_error(&e));
+                }
+            };
+            if existed || added_active {
+                snapshot.schema_version = STATE_SCHEMA_VERSION;
+                snapshot.revocations = merged;
+                if let Err(e) = store.save(&snapshot) {
+                    warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+                    return Err(AdminError::PersistFailed);
+                }
+                warn_if_past_cap(snapshot.revocations.len());
             }
             match kind {
-                RevocationKind::Token => {
+                RevocationKind::Credential => {
                     state.revoke_token(&target, &reason, expires_at);
-                    // A `jti` targets verified sessions; a legacy token target
-                    // is a scope key, so kick both shapes in one pass without
-                    // double-counting.
-                    let mut jtis = HashSet::new();
+                    // The opening credential is the group's scope key; kick
+                    // every live session whose group uses that credential.
+                    let no_jtis = HashSet::new();
                     let mut scopes = HashSet::new();
-                    jtis.insert(target.as_str());
                     scopes.insert(target.as_str());
-                    let kicked = state.kick_tokens_and_scopes(&jtis, &scopes);
+                    let kicked = state.kick_tokens_and_scopes(&no_jtis, &scopes);
+                    Ok(AdminOutcome::Revoked { kicked })
+                }
+                RevocationKind::Jti => {
+                    state.revoke_token(&target, &reason, expires_at);
+                    // A jti targets verified sessions whose auth.jti matches;
+                    // group credentials are handled by the credential kind.
+                    let mut jtis = HashSet::new();
+                    jtis.insert(target.as_str());
+                    let no_scopes = HashSet::new();
+                    let kicked = state.kick_tokens_and_scopes(&jtis, &no_scopes);
                     Ok(AdminOutcome::Revoked { kicked })
                 }
                 RevocationKind::Node => {
@@ -208,8 +236,7 @@ fn apply(
 fn apply_policy(
     state: &ServerState,
     policy: &PolicyEngine,
-    store: &PolicyStore,
-    revocations: &RevocationStore,
+    store: &StateStore,
     bundle: AdminPolicyBundle,
 ) -> Result<AdminOutcome, AdminError> {
     // Validate everything (policy, allowlist rows, revoked_jtis) before
@@ -224,21 +251,47 @@ fn apply_policy(
         });
     }
     let rev = bundle.policy.rev;
+    let now = crate::admin_contract::now_secs();
 
-    // Persist revocations first (add-only, unioned with what is already
-    // recorded): a bundle that omits an earlier revocation must not erase it,
-    // and a failed write leaves live state untouched.
-    if let Err(e) = revocations::persist_bundle(revocations, &bundle) {
-        warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
-        return Err(revocation_persist_error(&e));
-    }
+    // Build the next snapshot by unioning the bundle's revocations into the
+    // existing durable table (add-only): a bundle that omits an earlier
+    // revocation must not erase it, and a failed write leaves live state
+    // untouched.
+    let existing = match store.load_or_migrate(state, now) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+            return Err(revocation_persist_error(&e));
+        }
+    };
+    let existing_revocations = existing.map(|s| s.revocations).unwrap_or_default();
+    let additions = match revocations::entries_from_bundle(&bundle, now) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+            return Err(revocation_persist_error(&e));
+        }
+    };
+    let merged = match merge_revocations(existing_revocations, &additions, now) {
+        Ok(merged) => merged,
+        Err(e) => {
+            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
+            return Err(revocation_persist_error(&e));
+        }
+    };
 
+    let snapshot = StateSnapshot {
+        schema_version: STATE_SCHEMA_VERSION,
+        bundle: Some(bundle.clone()),
+        revocations: merged,
+    };
     // Persist first: if the disk write fails, live state is untouched and
     // memory cannot diverge from the file that survives a restart.
-    if let Err(e) = store.save(&bundle) {
+    if let Err(e) = store.save(&snapshot) {
         warn!(err = %e, "admin: policy bundle persistence failed; live state unchanged");
         return Err(AdminError::PersistFailed);
     }
+    warn_if_past_cap(snapshot.revocations.len());
     if let Err(e) = store::apply_bundle(state, policy, &bundle) {
         // Validation passed and the file is written, so this is a bug or a lock
         // failure; make it loud but do not pretend it applied.
@@ -247,6 +300,28 @@ fn apply_policy(
     }
     info!(rev, "admin: policy bundle persisted and applied");
     Ok(AdminOutcome::Applied { rev })
+}
+
+fn merge_revocations(
+    existing: Vec<StoredRevocation>,
+    additions: &[StoredRevocation],
+    now: i64,
+) -> Result<Vec<StoredRevocation>, anyhow::Error> {
+    revocations::merge_additions(existing, additions, now, MAX_REVOCATION_ENTRIES).map_err(|e| {
+        error!(cap = MAX_REVOCATION_ENTRIES, err = %e, "revocation store write refused");
+        e
+    })
+}
+
+fn warn_if_past_cap(entries: usize) {
+    let cap = MAX_REVOCATION_ENTRIES;
+    if entries > cap.saturating_mul(CAP_WARN_PERCENT) / 100 {
+        warn!(
+            entries,
+            cap,
+            "revocation store is past {CAP_WARN_PERCENT}% of its cap; writes will be refused once full"
+        );
+    }
 }
 
 /// Map a durable-store write failure to a fixed API error.
@@ -271,13 +346,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = ServerState::new(&[], &GroupsPolicyConfig::default(), &[]);
         let policy = PolicyEngine::default_free();
-        let store = Arc::new(PolicyStore::new(dir.path()));
-        let revocations = Arc::new(RevocationStore::new(dir.path()));
+        let store = Arc::new(StateStore::new(dir.path()));
         let writer = AdminWriter::spawn(
             state.clone(),
             policy.clone(),
             store.clone(),
-            revocations.clone(),
             CancellationToken::new(),
         );
 
@@ -298,7 +371,7 @@ mod tests {
             .map(|i| {
                 let target = format!("jti-admin-{i}");
                 let entry = StoredRevocation {
-                    kind: RevocationKind::Token,
+                    kind: RevocationKind::Jti,
                     target: target.clone(),
                     reason: "for test".into(),
                     expires_at: now + 3600,
@@ -306,7 +379,7 @@ mod tests {
                 };
                 writer.send(AdminCommand::Revoke {
                     entry,
-                    kind: RevocationKind::Token,
+                    kind: RevocationKind::Jti,
                     node: None,
                     target,
                     reason: "for test".into(),
@@ -323,8 +396,10 @@ mod tests {
         }
 
         assert_eq!(policy.current().rev, 2);
-        assert_eq!(store.load().unwrap().unwrap().policy.rev, 2);
-        let stored = revocations.load(now + 1).unwrap();
+        let snapshot = store.load().unwrap().unwrap();
+        assert_eq!(snapshot.schema_version, STATE_SCHEMA_VERSION);
+        assert_eq!(snapshot.bundle.unwrap().policy.rev, 2);
+        let stored = snapshot.revocations;
         assert!(stored.iter().any(|entry| entry.target == "jti-bundle"));
         for i in 0..8 {
             let target = format!("jti-admin-{i}");

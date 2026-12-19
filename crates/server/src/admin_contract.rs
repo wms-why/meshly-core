@@ -281,8 +281,9 @@ pub struct RevokedJtiEntry {
 
 /// The whole managed state pushed by the web control plane.
 ///
-/// This is also the on-disk `<state_dir>/policy.json` shape, so a restart
-/// restores exactly what was last applied — with no TTL and no expiry.
+/// This is also the `bundle` field inside the on-disk `<state_dir>/state.json`
+/// snapshot, so a restart restores exactly what was last applied — with no TTL
+/// and no expiry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminPolicyBundle {
@@ -321,8 +322,9 @@ pub enum AdminCommandRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationKind {
-    Token,
     Node,
+    Credential,
+    Jti,
 }
 
 /// `POST /admin/v1/revocations`.

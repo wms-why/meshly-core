@@ -46,8 +46,8 @@ use crate::admin_writer::{AdminCommand, AdminError, AdminOutcome, AdminWriter};
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{Action, PolicyEngine};
 use crate::registry::ServerState;
-use crate::revocations::{self, RevocationStore, StoredRevocation};
-use crate::store::PolicyStore;
+use crate::revocations::{self, StoredRevocation};
+use crate::store::StateStore;
 
 /// Hard cap on an admin request body (the web sends small JSON documents).
 pub const MAX_ADMIN_BODY_BYTES: usize = 1024 * 1024;
@@ -127,9 +127,7 @@ pub struct AdminServer {
     pub state: Arc<ServerState>,
     pub policy: Arc<PolicyEngine>,
     pub audit: Arc<AuditLog>,
-    pub store: Arc<PolicyStore>,
-    /// Durable, add-only revocation table parallel to the policy store.
-    pub revocations: Arc<RevocationStore>,
+    pub store: Arc<StateStore>,
     pub http: Option<HttpConfig>,
     pub trusted_proxies: Vec<crate::net::IpCidr>,
     /// Trusted verifying keys for the managed remote binding.
@@ -170,7 +168,7 @@ impl AdminServer {
         state: Arc<ServerState>,
         policy: Arc<PolicyEngine>,
         audit: Arc<AuditLog>,
-        store: Arc<PolicyStore>,
+        store: Arc<StateStore>,
         http: Option<HttpConfig>,
         trusted_proxies: Vec<crate::net::IpCidr>,
         remote_key: Option<ed25519_dalek::VerifyingKey>,
@@ -196,17 +194,15 @@ impl AdminServer {
         state: Arc<ServerState>,
         policy: Arc<PolicyEngine>,
         audit: Arc<AuditLog>,
-        store: Arc<PolicyStore>,
+        store: Arc<StateStore>,
         http: Option<HttpConfig>,
         trusted_proxies: Vec<crate::net::IpCidr>,
         remote_keys: KeySet,
     ) -> Arc<Self> {
-        let revocations = Arc::new(RevocationStore::new(store.state_dir()));
         let writer = AdminWriter::spawn(
             state.clone(),
             policy.clone(),
             store.clone(),
-            revocations.clone(),
             CancellationToken::new(),
         );
         Arc::new(Self {
@@ -215,7 +211,6 @@ impl AdminServer {
             policy,
             audit,
             store,
-            revocations,
             http,
             trusted_proxies,
             remote_keys,
@@ -874,7 +869,7 @@ impl AdminServer {
             RevocationKind::Node => {
                 meshly_core_proto::canonical_node_id(node.as_ref().expect("validated node target"))
             }
-            RevocationKind::Token => req.target.clone(),
+            RevocationKind::Credential | RevocationKind::Jti => req.target.clone(),
         };
         // No revocation may be never-expiring: an omitted expiry defaults to
         // 30 days from now, so the durable table stays bounded and sweepable.
@@ -1074,7 +1069,7 @@ mod tests {
         );
         let policy = PolicyEngine::default_free();
         let audit = AuditLog::new();
-        let store = Arc::new(PolicyStore::new(dir.path()));
+        let store = Arc::new(StateStore::new(dir.path()));
         let server = AdminServer::new(
             iroh::SecretKey::generate().public(),
             state,

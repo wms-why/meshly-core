@@ -27,7 +27,7 @@ use meshly_core_server::policy::PolicyEngine;
 #[cfg(unix)]
 use meshly_core_server::registry::ServerState;
 #[cfg(unix)]
-use meshly_core_server::store::PolicyStore;
+use meshly_core_server::store::StateStore;
 #[cfg(unix)]
 use meshly_core_server::{audit, status};
 use serde_json::Value;
@@ -108,7 +108,7 @@ fn admin_server(state: Arc<ServerState>, state_dir: &Path) -> Arc<AdminServer> {
         state,
         PolicyEngine::new_with_explicit_caps(Policy::default_free(), LicenseState::None, false),
         audit::AuditLog::new(),
-        Arc::new(PolicyStore::new(state_dir)),
+        Arc::new(StateStore::new(state_dir)),
         None,
         Vec::new(),
         None,
@@ -187,6 +187,159 @@ fn offline_document_reports_the_resolved_config() {
         out.stdout.iter().filter(|byte| **byte == b'\n').count(),
         1,
         "--compact must print one line"
+    );
+}
+
+fn offline_config_with_state_dir(dir: &Path, state_dir: &Path) -> PathBuf {
+    let config = dir.join("server.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[common]
+identity_path = "{}"
+
+[admin]
+state_dir = "{}"
+
+[[group]]
+name = "static"
+group_token = "status-cli-token"
+"#,
+            dir.join("identity.key").display(),
+            state_dir.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+fn write_state_snapshot_policy(state_dir: &Path, rev: u64) {
+    use meshly_core_server::admin_contract::AdminPolicyBundle;
+    use meshly_core_server::policy_model::Policy;
+    use meshly_core_server::store::{StateSnapshot, StateStore, STATE_SCHEMA_VERSION};
+
+    std::fs::create_dir_all(state_dir).unwrap();
+    let mut policy = Policy::default_free();
+    policy.rev = rev;
+    let snapshot = StateSnapshot {
+        schema_version: STATE_SCHEMA_VERSION,
+        bundle: Some(AdminPolicyBundle {
+            policy,
+            publish_allowlist: None,
+            revoked_jtis: Vec::new(),
+        }),
+        revocations: Vec::new(),
+    };
+    StateStore::new(state_dir).save(&snapshot).unwrap();
+}
+
+#[test]
+fn offline_status_migrates_legacy_files_and_applies_persisted_bundle() {
+    use meshly_core_server::admin_contract::{
+        AdminPolicyBundle, RevocationKind, RevokedJtiEntry,
+    };
+    use meshly_core_server::policy_model::Policy;
+    use meshly_core_server::store::StateStore;
+
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let config = offline_config_with_state_dir(dir.path(), &state_dir);
+    let now = meshly_core_server::admin_contract::now_secs();
+
+    let mut policy = Policy::default_free();
+    policy.rev = 5;
+    let bundle = AdminPolicyBundle {
+        policy,
+        publish_allowlist: None,
+        revoked_jtis: vec![RevokedJtiEntry {
+            jti: "bundle-jti".into(),
+            expires_at: (now + 3600) as u64,
+        }],
+    };
+    std::fs::write(
+        state_dir.join("policy.json"),
+        serde_json::to_vec(&bundle).unwrap(),
+    )
+    .unwrap();
+    let legacy_revocations = serde_json::json!({
+        "entries": [{
+            "kind": "token",
+            "target": "legacy-token",
+            "reason": "old",
+            "expires_at": now + 3600,
+            "revoked_at": now
+        }]
+    });
+    std::fs::write(
+        state_dir.join("revocations.json"),
+        serde_json::to_vec(&legacy_revocations).unwrap(),
+    )
+    .unwrap();
+
+    let out = run_binary(
+        dir.path(),
+        &["-c", config.to_str().unwrap(), "status", "--offline"],
+    );
+    assert!(
+        out.status.success(),
+        "status --offline failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("pure JSON stdout");
+    assert_eq!(json["policy"]["rev"], 5);
+
+    let snapshot = StateStore::new(&state_dir).load().unwrap().unwrap();
+    assert_eq!(snapshot.bundle.as_ref().unwrap().policy.rev, 5);
+    assert!(snapshot.revocations.iter().any(|entry| {
+        entry.kind == RevocationKind::Credential && entry.target == "legacy-token"
+    }));
+    assert!(snapshot.revocations.iter().any(|entry| {
+        entry.kind == RevocationKind::Jti && entry.target == "bundle-jti"
+    }));
+    assert!(!state_dir.join("policy.json").exists());
+    assert!(!state_dir.join("revocations.json").exists());
+    assert!(state_dir.join("policy.json.bak").exists());
+    assert!(state_dir.join("revocations.json.bak").exists());
+}
+
+#[test]
+fn offline_status_reads_snapshot_and_corrupt_snapshot_fails_closed() {
+    let dir = tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    write_state_snapshot_policy(&state_dir, 7);
+    // A stale/corrupt legacy file is ignored once state.json is authoritative.
+    std::fs::write(state_dir.join("policy.json"), b"{ corrupt").unwrap();
+    let config = offline_config_with_state_dir(dir.path(), &state_dir);
+
+    let out = run_binary(
+        dir.path(),
+        &["-c", config.to_str().unwrap(), "status", "--offline"],
+    );
+    assert!(
+        out.status.success(),
+        "status --offline failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("pure JSON stdout");
+    assert_eq!(json["policy"]["rev"], 7);
+    assert!(state_dir.join("policy.json").exists());
+
+    std::fs::write(state_dir.join("state.json"), b"{ corrupt").unwrap();
+    let out = run_binary(
+        dir.path(),
+        &["-c", config.to_str().unwrap(), "status", "--offline"],
+    );
+    assert!(
+        !out.status.success(),
+        "a corrupt state.json must fail closed in --offline"
+    );
+    assert!(out.stdout.is_empty(), "no document on failed restore");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("parse") || stderr.contains("repair or remove"),
+        "recovery guidance missing: {stderr}"
     );
 }
 

@@ -148,7 +148,7 @@ managed-only — those are separate capabilities from export.
 
 ### `POST /admin/v1/policy`
 
-Request body is the bundle (also the on-disk `policy.json` shape):
+Request body is the bundle (also the `bundle` field in the on-disk `state.json` snapshot):
 
 ```json
 {
@@ -178,11 +178,14 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   {"error":"stale_rev","current_rev":3,"received_rev":3}
   ```
 
-- On success the engine's base policy is replaced with `source = "remote"`,
-  the allowlist is swapped, and non-expired `revoked_jtis` are recorded
-  **last** and their live sessions kicked in one pass. Then
-  `<state_dir>/revocations.json` is unioned and `<state_dir>/policy.json`
-  written atomically (`0600`, temp file + fsync + rename + parent-dir fsync).
+- Before any live change, `AdminWriter` (the single admin writer) builds the
+  next `<state_dir>/state.json` snapshot by unioning the existing revocation
+  list with the bundle's non-expired `revoked_jtis` (recorded as kind `jti`),
+  and writes it atomically (`0600`, temp file + fsync + rename + parent-dir
+  fsync). Only after that write succeeds does it replace the engine's base
+  policy with `source = "remote"`, swap the allowlist, and record the
+  `revoked_jtis` **last** so their live sessions are kicked in one pass. A
+  failed write leaves live state untouched.
 - `revoked_jtis` rejects duplicates, control characters, non-`i64` expiries and
   expiries more than ten years ahead.
 - The control plane does not manage groups and does not persist membership: a
@@ -192,8 +195,8 @@ Request body is the bundle (also the on-disk `policy.json` shape):
   session ends). Service access is not authorized by group, and scope
   revocation does not exist.
 - A legacy `policy.json` carrying `groups`, `revoked_scopes` or
-  `groups_declarative` is refused at startup by `deny_unknown_fields`; delete
-  the file (there are no existing users and no migration).
+  `groups_declarative` is refused during migration by `deny_unknown_fields`;
+  delete the legacy file (removed group fields are not migrated).
 - Response: `200 {"ok":true,"rev":7}`.
 
 ### `GET /admin/v1/snapshot`
@@ -270,24 +273,30 @@ prefix, 8-char uuid prefix).
 ### `POST /admin/v1/revocations`
 
 ```json
-{"kind":"token"|"node","target":"...","reason":"...","expires_at":1700000000}
+{"kind":"credential"|"jti"|"node","target":"...","reason":"...","expires_at":1700000000}
 ```
 
-- `token`: record in `revoked_tokens` (checked at `Hello`), kick live sessions
-  whose verified entitlement carries that `jti` (and any legacy-token scope
-  shape) and unpublish their endpoints.
+- `credential`: record the group credential string in the single string-keyed
+  `revoked_tokens` table (checked at `Hello`), kick live sessions whose group
+  opening credential matches, and unpublish their endpoints.
+- `jti`: record the entitlement token id in the same `revoked_tokens` table,
+  kick live sessions whose verified entitlement `auth.jti` matches, and
+  unpublish their endpoints. Kind selects the kick path and the durable label;
+  the in-memory lookup is still by target string.
 - `node`: record in `revoked_nodes`, kick the node everywhere, and refuse both
   `Hello` and relay dialing while active. An `expires_at` in the past lifts the
   revocation on the next check (local clock).
-- Both kinds must expire: bundle `revoked_jtis` carry the token's
-  `expires_at`, and an imperative request that omits `expires_at` defaults to
+- Every kind must expire: bundle `revoked_jtis` carry the token's `expires_at`,
+  and an imperative request that omits `expires_at` defaults to
   `now + 30 days`. Never-expiring revocations are not accepted.
-- A legacy `revocations.json` containing a `kind: "scope"` entry is refused at
-  startup with an error naming the removed concept; delete the file (there are
-  no existing users and no migration).
-- Every imperative revocation is appended to `<state_dir>/revocations.json`
-  **before** live state changes; if the write fails the call returns `500`
-  (`persist_failed` / `revocation_store_full`) and nothing is applied.
+- Migration of a legacy `revocations.json`: old `kind: "token"` entries become
+  `credential` (the string lookup still blocks a migrated jti target), old
+  `kind: "node"` entries stay `node`, and a `kind: "scope"` entry is refused
+  with an error naming the removed concept; delete the legacy file.
+- Every imperative revocation is merged into the next `<state_dir>/state.json`
+  snapshot and written **before** live state changes; if the write fails the
+  call returns `500` (`persist_failed` / `revocation_store_full`) and nothing is
+  applied.
 
 ## 4. Error codes
 
@@ -304,29 +313,47 @@ prefix, 8-char uuid prefix).
 
 ## 5. Persistence and disconnect semantics (decision 6)
 
-- The last applied bundle is written to `<state_dir>/policy.json` with
-  `0600`. On startup it is loaded and applied **before** any session can be
-  admitted.
-- Revocations are durable and add-only in `<state_dir>/revocations.json`
-  (entries carry `kind`, `target`, `reason`, finite `expires_at`, and
-  `revoked_at`; `0600`, atomic write + parent-dir fsync). Bundle entries are
-  unioned into it; a later bundle that omits a previously revoked `jti` never
-  un-revokes it. Re-revoking an existing `(kind, target)` keeps its original
-  `reason` and `revoked_at` and only widens `expires_at`, so a revocation is
-  never shortened. Stored entries that omit `expires_at` default to
-  `now + 30 days`, both kinds expire and are swept on load and write, the table
-  is capped at 100,000 entries (a write past the cap fails closed), and a
-  corrupt file or a legacy `scope` entry aborts startup. The bundle and the
-  durable store are both restored on startup, and bundle entries are validated
-  before either is applied.
+- Server durable state is one snapshot at `<state_dir>/state.json` (`0600`,
+  atomic temp + fsync + rename + parent-dir fsync):
+
+  ```json
+  { "schema_version": 1, "bundle": { ...AdminPolicyBundle... }, "revocations": [ ... ] }
+  ```
+
+  The `bundle` is the last applied `AdminPolicyBundle` and `revocations` is the
+  add-only list of durable revocation records (`kind` in `node`, `credential`,
+  `jti`; `target`, `reason`, finite `expires_at`, `revoked_at`). `AdminWriter`
+  is the single writer for admin mutations: it builds the next snapshot,
+  persists it atomically, then applies the change to live state; it is the only
+  file written after migration.
+- On startup and on `status --offline`, an existing `state.json` is
+  authoritative and legacy files are ignored. If `state.json` is absent and
+  `policy.json` and/or `revocations.json` exist, both are read and validated,
+  revocations are unioned exactly like the old boot path (legacy revocations
+  plus non-expired `revoked_jtis` mapped to kind `jti`; legacy `token` entries
+  mapped to `credential`), the snapshot is written atomically, and only then
+  are the old files renamed to `policy.json.bak` / `revocations.json.bak`. A
+  corrupt or invalid snapshot, or a corrupt legacy file during migration, fails
+  closed with recovery guidance; renaming happens only after the snapshot write
+  succeeds.
+- Revocations are add-only: bundle entries are unioned into the snapshot, and a
+  later bundle that omits a previously revoked `jti` never un-revokes it.
+  Re-revoking an existing `(kind, target)` keeps its original `reason` and
+  `revoked_at` and only widens `expires_at`, so a revocation is never
+  shortened. Stored entries that omit `expires_at` default to `now + 30 days`;
+  all kinds expire and are swept on load and write; the table is capped at
+  100,000 entries (a write past the cap fails closed). A corrupt snapshot or a
+  legacy `scope` entry aborts startup. The bundle and durable revocations are
+  both restored on startup, and bundle entries are validated before either is
+  applied.
 - **No TTL, no expiry, no fail-open/closed.** If the web disappears, the
   server keeps enforcing the last bundle indefinitely. `rev` is monotonic;
   repeats are rejected with `409 stale_rev`.
 - The only thing evaluated against the local clock is a revocation's
-  `expires_at`, so a revoked node/token cannot become valid forever just
-  because the control plane is unreachable. Durable revocations (including
-  bundle `revoked_jtis`) are restored on startup and remain rejected across
-  restarts.
+  `expires_at`, so a revoked node/credential/jti cannot become valid forever
+  just because the control plane is unreachable. Durable revocations
+  (including bundle `revoked_jtis`) are restored on startup and remain
+  rejected across restarts.
 - Reconnection is a normal `POST /admin/v1/policy` with the current bundle;
   it is idempotent only in the sense that the same `rev` is rejected as stale
   — the web must send `rev + 1` for any change.
@@ -336,7 +363,7 @@ prefix, 8-char uuid prefix).
 ```text
 meshly-core-server ctl --socket /run/meshly/admin.sock snapshot
 meshly-core-server ctl --url http://127.0.0.1:9444 audit --since 12
-meshly-core-server ctl --socket ... policy apply policy.json
+meshly-core-server ctl --socket ... policy apply bundle.json
 meshly-core-server ctl --socket ... kick <node hex> [--scope-key g1:...]
 meshly-core-server ctl --socket ... unpublish <uuid>
 meshly-core-server ctl --socket ... set-relay-rate --stream-id 3 --bytes-per-sec 4096

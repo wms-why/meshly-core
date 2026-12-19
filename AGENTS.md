@@ -23,7 +23,7 @@ spells a production domain. The mirrors move in the same change: `meshly-web`'s
 cargo build --workspace
 cargo test  --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-./scripts/check-arch.sh            # R1-R3, R6-R11 gates (arch-check workflow runs on every push)
+./scripts/check-arch.sh            # R1-R3, R6-R13 gates (arch-check workflow runs on every push)
 ```
 
 CI runs `check-arch.sh` in `.github/workflows/arch-check.yml` on every push
@@ -380,6 +380,15 @@ since release 0.1.8 (unreleased)".
   ServerAddrCell}`; `ConsumeSpec` gained `provider_addrs` / `provider_relay`;
   `ServerAddrCell::set` now takes control-plane metadata.
 - `ServiceInvite` gained `kind` (wire name `service_kind`), `addrs`, `relay`.
+- **Durable state is one snapshot.** `policy.json` + `revocations.json` are
+  replaced by `<state_dir>/state.json` (`schema_version: 1`, `bundle`,
+  `revocations`); the old files are migrated on first load and renamed to
+  `*.bak`. `store::PolicyStore` / `store::RevocationStore` are gone
+  (`store::StateStore`), and `--status --offline` now fails closed on a corrupt
+  snapshot instead of silently ignoring it.
+- **Revocation kinds.** `RevocationKind` is `Node` / `Credential` / `Jti`
+  (`node` / `credential` / `jti`); `Token` is gone, and a `scope` entry in a
+  legacy file is still refused by name.
 - Status JSON keys `expose` / `static` / `ssh` / `consume` / `ssh_forward` and
   `features[].kind` keep the old table names for compatibility; config uses
   `[[provide]]` / `[[consume]]` plus `kind`. `RuntimeStatus::subscribe()` is
@@ -402,12 +411,18 @@ says whether it is already true or still to be done.
 - **A flag day is acceptable.** The only deployment is the author's own, so a
   breaking wire or admin change needs no dual-stack window. Revisit when a
   second operator exists.
-- **The admin API may break.** Revocation vocabulary will change when a
-  credential stops being a group's identity; `scripts/` in the umbrella moves
-  with it.
-- **Persistence moves to one snapshot, migrated automatically.** `policy.json`
-  and `revocations.json` become a single versioned state file; the old files are
-  renamed aside on first start, and an unreadable one still fails closed.
+- **The admin API breaks when the domain does.** It did once for the
+  revocation vocabulary: `kind` is now `node` / `credential` / `jti`, and the
+  old `token` kind is gone. `scripts/` in the umbrella moves with it.
+- **Persistence is one snapshot, migrated automatically.** `state.json`
+  (`schema_version`, `bundle`, `revocations`) is the only durable state file.
+  `policy.json` and `revocations.json` are read once, migrated and renamed to
+  `*.bak`; an unreadable snapshot or legacy file fails closed.
+- **Revocation kinds do not conflate a credential and a token id.**
+  `credential` targets what `Hello.group_token` carries, `jti` targets an
+  entitlement token id, `node` targets a NodeID. The in-memory blocklist is
+  still one string-keyed table; the kind selects the kick path and the
+  durable label.
 - **`meshly1.` invite decoding is gone.** Only `meshly2.` decodes; do not
   re-add a compatibility path for the old format.
 

@@ -496,6 +496,18 @@ the provider advertised `"multi-stream"`, dialing fresh otherwise — and hands
   the provider's NodeID. Group-aware servers also advertise the `"discover"`
   capability and answer `Discover` (0x1B) with the caller's own-group
   peer/service snapshot (see "Groups" below).
+- **Server durable state**: `meshly-core-server` keeps one atomic `0600`
+  snapshot at `<state_dir>/state.json` (`schema_version: 1`, `bundle`, and an
+  add-only `revocations` list), written only by `AdminWriter` with
+  persist-before-apply ordering. On startup and `status --offline`, an existing
+  snapshot is authoritative and legacy files are ignored; if it is absent and
+  legacy `policy.json` / `revocations.json` exist, they are validated, unioned
+  like the old boot path (legacy `token` becomes `credential`; bundle
+  `revoked_jtis` become `jti`), written to the snapshot, and renamed to
+  `*.bak` only after the write succeeds. A corrupt/invalid snapshot or legacy
+  file fails closed with recovery guidance. Revocation kinds are `node`,
+  `credential`, and `jti`; all carry finite expiries, are swept on load/write,
+  and are capped at 100,000 live entries.
 
 ## Dialling: consumer per stream, server per pool
 
