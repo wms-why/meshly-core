@@ -1124,7 +1124,8 @@ async fn account_group_is_reclaimed_on_target_teardown() {
             .sessions
             .get(&target.id())
             .unwrap()
-            .config_edit_state,
+            .config_edit
+            .state,
         Some(ConfigEditState {
             editable: true,
             revision: 2

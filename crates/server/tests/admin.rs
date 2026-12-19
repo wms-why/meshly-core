@@ -553,8 +553,7 @@ async fn commands_kick_unpublish_and_set_rate() {
     assert_eq!(status, 200, "{value}");
     assert_eq!(value["removed"], true);
     assert!(state.lookup_public(UUID).is_none());
-    let g = state.group_by_scope_key(SCOPE_A).unwrap();
-    assert!(g.services.get("ssh").unwrap().public_uuid.is_none());
+    assert!(!state.is_already_published(SCOPE_A, "ssh", node2, UUID));
 
     // set-relay-rate: live stream + future override
     let stream_id = state.alloc_stream_id();

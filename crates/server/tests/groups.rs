@@ -721,6 +721,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
         .sessions
         .get(&provider_b)
         .expect("provider_b session")
+        .core
         .session_id;
     state.drop_session(&group_b, provider_b, session_id_b);
     assert!(

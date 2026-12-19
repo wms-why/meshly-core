@@ -13,12 +13,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
+use dashmap::DashMap;
+use iroh::EndpointId;
 use meshly_core_common::admin::{AdminPolicyBundle, RevocationKind, now_secs};
+use meshly_core_common::group::redact_scope_key;
+use meshly_core_common::identity::canonical_node_id;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
+use crate::clock::unix_now;
 use crate::registry::ServerState;
 use crate::store::write_private_atomic;
 
@@ -31,6 +37,176 @@ pub const MAX_REVOCATION_ENTRIES: usize = 100_000;
 const CAP_WARN_PERCENT: usize = 80;
 /// Lifetime of a revocation entry that did not carry an explicit `expires_at`.
 pub const DEFAULT_REVOCATION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// A node/token revocation kept in memory. Every record carries a finite
+/// expiry.
+#[derive(Debug, Clone)]
+pub struct RevocationRecord {
+    pub reason: String,
+    /// UTC Unix seconds.
+    pub expires_at: i64,
+    #[allow(dead_code)] // kept for operator tooling / future history output
+    pub revoked_at: Instant,
+}
+
+impl RevocationRecord {
+    fn active(&self, now: i64) -> bool {
+        now < self.expires_at
+    }
+}
+
+/// In-memory revocation mirrors. The durable file format lives in
+/// [`RevocationStore`]; this table is the live, bounded, sweepable copy.
+#[derive(Debug)]
+pub(crate) struct Revocations {
+    /// Revoked nodes (admin API). Checked before admitting a session and before
+    /// relaying, and enforced until `expires_at` (if any).
+    revoked_nodes: DashMap<EndpointId, RevocationRecord>,
+    /// Revoked legacy tokens by `scope_key` (admin API).
+    revoked_tokens: DashMap<String, RevocationRecord>,
+}
+
+impl Revocations {
+    pub(crate) fn new() -> Self {
+        Self {
+            revoked_nodes: DashMap::new(),
+            revoked_tokens: DashMap::new(),
+        }
+    }
+
+    /// Revoke a node until `expires_at`.
+    pub(crate) fn revoke_node(&self, node: EndpointId, reason: &str, expires_at: i64) -> bool {
+        self.try_revoke_node(node, reason, expires_at)
+    }
+
+    /// Revoke a node, returning `false` when the bounded table is full.
+    pub(crate) fn try_revoke_node(&self, node: EndpointId, reason: &str, expires_at: i64) -> bool {
+        if !self.revoked_nodes.contains_key(&node)
+            && self.revoked_nodes.len() >= MAX_REVOCATION_ENTRIES
+        {
+            warn!(
+                node = %canonical_node_id(&node),
+                reason,
+                "revoked node table at capacity; refusing new revocation"
+            );
+            return false;
+        }
+        self.revoked_nodes.insert(
+            node,
+            RevocationRecord {
+                reason: reason.to_string(),
+                expires_at,
+                revoked_at: Instant::now(),
+            },
+        );
+        true
+    }
+
+    /// Revoke a legacy token / scope key used as one.
+    pub(crate) fn revoke_token(&self, token: &str, reason: &str, expires_at: i64) -> bool {
+        self.try_revoke_token(token, reason, expires_at)
+    }
+
+    /// Revoke a token, returning `false` when the bounded table is full.
+    pub(crate) fn try_revoke_token(&self, token: &str, reason: &str, expires_at: i64) -> bool {
+        if !self.revoked_tokens.contains_key(token)
+            && self.revoked_tokens.len() >= MAX_REVOCATION_ENTRIES
+        {
+            warn!(
+                scope_key_prefix = %redact_scope_key(token),
+                reason,
+                "revoked token table at capacity; refusing new revocation"
+            );
+            return false;
+        }
+        self.revoked_tokens.insert(
+            token.to_string(),
+            RevocationRecord {
+                reason: reason.to_string(),
+                expires_at,
+                revoked_at: Instant::now(),
+            },
+        );
+        warn!(
+            scope_key_prefix = %redact_scope_key(token),
+            reason,
+            "token revoked"
+        );
+        true
+    }
+
+    /// Whether `token_id` is currently revoked (expired entries are swept).
+    #[allow(dead_code)] // consumed by entitlement-token verification
+    pub(crate) fn is_token_revoked(&self, token_id: &str) -> bool {
+        self.revoked_token_reason(token_id).is_some()
+    }
+
+    pub(crate) fn revoked_token_reason(&self, token_id: &str) -> Option<String> {
+        let now = unix_now();
+        let entry = self.revoked_tokens.get(token_id)?;
+        if entry.active(now) {
+            return Some(entry.reason.clone());
+        }
+        drop(entry);
+        self.revoked_tokens.remove(token_id);
+        None
+    }
+
+    /// Whether `node` is currently revoked (expired entries are swept).
+    pub(crate) fn is_node_revoked(&self, node: EndpointId) -> bool {
+        self.is_node_revoked_at(node, unix_now())
+    }
+
+    pub(crate) fn is_node_revoked_at(&self, node: EndpointId, now: i64) -> bool {
+        let Some(entry) = self.revoked_nodes.get(&node) else {
+            return false;
+        };
+        if entry.active(now) {
+            return true;
+        }
+        drop(entry);
+        self.revoked_nodes.remove(&node);
+        false
+    }
+
+    /// Snapshot of revoked nodes, for `--status`.
+    pub(crate) fn revoked_nodes_snapshot(&self) -> Vec<(EndpointId, String, i64)> {
+        let now = unix_now();
+        self.revoked_nodes
+            .iter()
+            .filter(|e| e.value().active(now))
+            .map(|e| (*e.key(), e.value().reason.clone(), e.value().expires_at))
+            .collect()
+    }
+
+    /// Sweep expired entries from both tables. Returns the number removed.
+    pub(crate) fn sweep(&self, now: i64) -> usize {
+        let before = self.revoked_nodes.len() + self.revoked_tokens.len();
+        self.revoked_nodes.retain(|_, record| record.active(now));
+        self.revoked_tokens.retain(|_, record| record.active(now));
+        before - (self.revoked_nodes.len() + self.revoked_tokens.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_token(&self, token: String, record: RevocationRecord) {
+        self.revoked_tokens.insert(token, record);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoked_token_count(&self) -> usize {
+        self.revoked_tokens.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_revoked_token(&self, token: &str) -> bool {
+        self.revoked_tokens.contains_key(token)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoked_node_count(&self) -> usize {
+        self.revoked_nodes.len()
+    }
+}
 
 fn default_expires_at() -> i64 {
     now_secs().saturating_add(DEFAULT_REVOCATION_TTL_SECS)

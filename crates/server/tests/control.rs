@@ -909,7 +909,7 @@ async fn dropping_a_session_garbage_collects_its_public_endpoint() {
 
     let group = state.group(TEST_GROUP_NAME).unwrap();
     let client_id = client_ep.secret_key().public();
-    let session_id = group.sessions.get(&client_id).unwrap().session_id;
+    let session_id = group.sessions.get(&client_id).unwrap().core.session_id;
     state.drop_session(&group, client_id, session_id);
 
     assert!(state.lookup_public(PUBLIC_UUID).is_none());
@@ -979,7 +979,7 @@ async fn server_reaps_expired_session_on_heartbeat_timeout() {
             .sessions
             .get_mut(&fake_provider)
             .expect("session present");
-        entry.last_heartbeat = old;
+        entry.core.last_heartbeat = old;
     }
     group
         .register_service("ssh", fake_provider, None, false)
@@ -1017,11 +1017,11 @@ fn sweep_dead_sessions(state: &Arc<ServerState>, timeout: Duration) {
             let dead: Vec<_> = g
                 .sessions
                 .iter()
-                .filter(|s| s.last_heartbeat < cutoff)
+                .filter(|s| s.core.last_heartbeat < cutoff)
                 .map(|s| *s.key())
                 .collect();
             for id in dead {
-                let session_id = g.sessions.get(&id).map(|s| s.session_id).unwrap_or(0);
+                let session_id = g.sessions.get(&id).map(|s| s.core.session_id).unwrap_or(0);
                 g.drop_session(id, session_id);
             }
         }
@@ -1172,7 +1172,7 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
         .expect("old session");
     let (old_id, old_cancel) = {
         let session = group.sessions.get(&node).expect("old session stored");
-        (session.session_id, session.cancel.clone())
+        (session.core.session_id, session.control.cancel.clone())
     };
     state
         .register_service(&group, "web", node, Some("tcp"), false)
@@ -1188,7 +1188,7 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
     assert!(old_cancel.is_cancelled(), "old token is replaced");
     let (new_id, new_cancel) = {
         let session = group.sessions.get(&node).expect("new session stored");
-        (session.session_id, session.cancel.clone())
+        (session.core.session_id, session.control.cancel.clone())
     };
     assert!(new_id > old_id, "session ids must be monotonic");
 
@@ -1196,7 +1196,7 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
     // session it remembers. The compare-and-remove must ignore it.
     state.drop_session(&group, node, old_id);
     let current = group.sessions.get(&node).expect("new session survives");
-    assert_eq!(current.session_id, new_id);
+    assert_eq!(current.core.session_id, new_id);
     assert!(
         !new_cancel.is_cancelled(),
         "new token must not be cancelled"

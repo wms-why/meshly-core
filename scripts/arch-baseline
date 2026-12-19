@@ -22,7 +22,6 @@ over-file-lines 2858 crates/common/src/config/server.rs
 over-file-lines 2693 crates/client/src/lib.rs
 over-file-lines 2436 crates/server/src/http.rs
 over-file-lines 2360 crates/client/src/status.rs
-over-file-lines 2182 crates/server/src/registry.rs
 over-file-lines 2088 crates/common/src/discovery.rs
 over-file-lines 2083 crates/common/src/update.rs
 over-file-lines 1815 crates/server/tests/admin.rs
@@ -30,7 +29,6 @@ over-file-lines 1665 crates/client/src/static_http.rs
 over-file-lines 1660 crates/e2e/tests/account_engine.rs
 over-file-lines 1613 crates/common/src/protocol.rs
 over-file-lines 1574 crates/client/src/control_client.rs
-over-impl-lines 1407 crates/server/src/registry.rs impl ServerState
 over-impl-lines 818 crates/server/src/control.rs impl ControlHandler
 over-impl-lines 787 crates/server/src/admin.rs impl AdminServer
 
