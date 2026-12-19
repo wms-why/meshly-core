@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod admin_contract;
+pub mod admin_writer;
 pub mod audit;
 pub mod cli;
 mod clock;

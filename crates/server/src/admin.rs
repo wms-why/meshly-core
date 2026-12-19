@@ -42,11 +42,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::admin_writer::{AdminCommand, AdminError, AdminOutcome, AdminWriter};
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{Action, PolicyEngine};
 use crate::registry::ServerState;
 use crate::revocations::{self, RevocationStore, StoredRevocation};
-use crate::store::{self, PolicyStore};
+use crate::store::PolicyStore;
 
 /// Hard cap on an admin request body (the web sends small JSON documents).
 pub const MAX_ADMIN_BODY_BYTES: usize = 1024 * 1024;
@@ -140,9 +141,8 @@ pub struct AdminServer {
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
     /// Bounded concurrent connections across the local and remote bindings.
     connections: Arc<Semaphore>,
-    /// Serialises check-`rev` → validate → persist → apply. Never held across
-    /// an `.await`: `apply_policy` is a synchronous function.
-    policy_write_lock: std::sync::Mutex<()>,
+    /// Single actor that owns every admin mutation.
+    writer: AdminWriter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +202,13 @@ impl AdminServer {
         remote_keys: KeySet,
     ) -> Arc<Self> {
         let revocations = Arc::new(RevocationStore::new(store.state_dir()));
+        let writer = AdminWriter::spawn(
+            state.clone(),
+            policy.clone(),
+            store.clone(),
+            revocations.clone(),
+            CancellationToken::new(),
+        );
         Arc::new(Self {
             node_id,
             state,
@@ -216,7 +223,7 @@ impl AdminServer {
             replay_lock: Mutex::new(()),
             buckets: Mutex::new(HashMap::new()),
             connections: Arc::new(Semaphore::new(MAX_ADMIN_CONNECTIONS)),
-            policy_write_lock: std::sync::Mutex::new(()),
+            writer,
         })
     }
 
@@ -541,7 +548,7 @@ impl AdminServer {
         }
 
         let result = match (&method, path.as_str()) {
-            (&Method::POST, "/admin/v1/policy") => self.apply_policy(&body),
+            (&Method::POST, "/admin/v1/policy") => self.apply_policy(&body).await,
             (&Method::GET, "/admin/v1/snapshot") => Ok(json_response(
                 StatusCode::OK,
                 crate::status::admin_snapshot(
@@ -553,8 +560,8 @@ impl AdminServer {
                 ),
             )),
             (&Method::GET, "/admin/v1/audit") => self.audit_events(parts.uri.query()),
-            (&Method::POST, "/admin/v1/command") => self.run_command(&body),
-            (&Method::POST, "/admin/v1/revocations") => self.revoke(&body),
+            (&Method::POST, "/admin/v1/command") => self.run_command(&body).await,
+            (&Method::POST, "/admin/v1/revocations") => self.revoke(&body).await,
             _ => Err(ApiError::not_found("unknown endpoint")),
         };
 
@@ -741,64 +748,21 @@ impl AdminServer {
     // Endpoint handlers
     // -------------------------------------------------------------------
 
-    fn apply_policy(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+    async fn apply_policy(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
         let bundle: AdminPolicyBundle = serde_json::from_slice(body)
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
-
-        // One writer at a time: check-rev → validate-all → persist → apply.
-        // The lock is a `std::sync::Mutex` and nothing here awaits, so it is
-        // never held across a suspension point.
-        let _guard = match self.policy_write_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        // Validate everything (policy, allowlist rows, revoked_jtis) before
-        // touching the engine or the disk, so a bad bundle is a pure 400.
-        store::validate_bundle(&self.state, &bundle).map_err(ApiError::bad_request)?;
-
-        let current_rev = self.policy.current().rev;
-        if bundle.policy.rev <= current_rev {
-            return Err(ApiError {
-                status: StatusCode::CONFLICT,
-                code: "stale_rev".into(),
-                extra: Some(json!({
-                    "error": "stale_rev",
-                    "current_rev": current_rev,
-                    "received_rev": bundle.policy.rev,
-                })),
-            });
+        match self
+            .writer
+            .send(AdminCommand::ApplyPolicy { bundle })
+            .await
+            .map_err(admin_error)?
+        {
+            AdminOutcome::Applied { rev } => Ok(json_response(
+                StatusCode::OK,
+                json!({"ok": true, "rev": rev}),
+            )),
+            _ => Err(ApiError::internal("internal_error")),
         }
-        let rev = bundle.policy.rev;
-
-        // Persist revocations first (add-only, unioned with what is already
-        // recorded): a bundle that omits an earlier revocation must not erase
-        // it, and a failed write leaves live state untouched.
-        if let Err(e) = revocations::persist_bundle(&self.revocations, &bundle) {
-            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
-            return Err(revocation_persist_error(&e));
-        }
-
-        // Persist first: if the disk write fails, live state is untouched and
-        // memory cannot diverge from the file that survives a restart.
-        if let Err(e) = self.store.save(&bundle) {
-            warn!(err = %e, "admin: policy bundle persistence failed; live state unchanged");
-            return Err(ApiError::internal("persist_failed"));
-        }
-        if let Err(e) = store::apply_bundle(&self.state, &self.policy, &bundle) {
-            // Validation passed and the file is written, so this is a bug or
-            // a lock failure; make it loud but do not pretend it applied.
-            warn!(err = %e, "admin: validated bundle failed to apply");
-            return Err(ApiError::internal("apply_failed"));
-        }
-        info!(rev, "admin: policy bundle persisted and applied");
-        Ok(json_response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "rev": rev,
-            }),
-        ))
     }
 
     fn audit_events(&self, query: Option<&str>) -> Result<Response<Full<Bytes>>, ApiError> {
@@ -832,31 +796,23 @@ impl AdminServer {
         ))
     }
 
-    fn run_command(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+    async fn run_command(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
         let cmd: AdminCommandRequest = serde_json::from_slice(body)
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
-        match cmd {
+        let outcome = match cmd {
             AdminCommandRequest::Kick { node_id, scope_key } => {
                 let node = meshly_core_proto::parse_endpoint_id(&node_id)
                     .ok_or_else(|| ApiError::bad_request("invalid node_id"))?;
-                if let Some(scope) = &scope_key
-                    && self.state.group_by_scope_key(scope).is_none()
-                {
-                    return Err(ApiError::not_found("unknown scope_key"));
-                }
-                let kicked = self.state.kick_node(node, scope_key.as_deref());
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "kicked": kicked}),
-                ))
+                self.writer
+                    .send(AdminCommand::Kick { node, scope_key })
+                    .await
+                    .map_err(admin_error)?
             }
-            AdminCommandRequest::Unpublish { uuid } => {
-                let removed = self.state.unpublish_by_uuid(&uuid);
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "removed": removed}),
-                ))
-            }
+            AdminCommandRequest::Unpublish { uuid } => self
+                .writer
+                .send(AdminCommand::Unpublish { uuid })
+                .await
+                .map_err(admin_error)?,
             AdminCommandRequest::SetRelayRate {
                 stream_id,
                 node_id,
@@ -872,19 +828,37 @@ impl AdminServer {
                     ),
                     None => None,
                 };
-                let applied = self.state.set_relay_rate(stream_id, node, bytes_per_sec);
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "applied": applied}),
-                ))
+                self.writer
+                    .send(AdminCommand::SetRelayRate {
+                        stream_id,
+                        node,
+                        bytes_per_sec,
+                    })
+                    .await
+                    .map_err(admin_error)?
             }
+        };
+        match outcome {
+            AdminOutcome::Kicked { kicked } => Ok(json_response(
+                StatusCode::OK,
+                json!({"ok": true, "kicked": kicked}),
+            )),
+            AdminOutcome::Unpublished { removed } => Ok(json_response(
+                StatusCode::OK,
+                json!({"ok": true, "removed": removed}),
+            )),
+            AdminOutcome::RelayRate { applied } => Ok(json_response(
+                StatusCode::OK,
+                json!({"ok": true, "applied": applied}),
+            )),
+            _ => Err(ApiError::internal("internal_error")),
         }
     }
 
-    fn revoke(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
+    async fn revoke(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ApiError> {
         let req: RevocationRequest = serde_json::from_slice(body)
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
-        let reason = req.reason.as_deref().unwrap_or("revoked by admin");
+        let reason = req.reason.as_deref().unwrap_or("revoked by admin").to_string();
         let now = now_secs();
 
         // Validate node targets before writing anything durable.
@@ -909,57 +883,57 @@ impl AdminServer {
             .unwrap_or_else(|| now.saturating_add(revocations::DEFAULT_REVOCATION_TTL_SECS));
         let entry = StoredRevocation {
             kind: req.kind,
-            target,
-            reason: reason.to_string(),
+            target: target.clone(),
+            reason: reason.clone(),
             expires_at,
             revoked_at: now,
         };
-
-        // Persist before applying: a failed write leaves live state unchanged
-        // and returns an error instead of pretending the revocation is active.
-        self.revocations.append(&[entry], now).map_err(|e| {
-            warn!(err = %e, "admin: revocation persistence failed; live state unchanged");
-            revocation_persist_error(&e)
-        })?;
-
-        match req.kind {
-            RevocationKind::Token => {
-                self.state.revoke_token(&req.target, reason, expires_at);
-                // A `jti` targets verified sessions; a legacy token target is
-                // a scope key, so kick both shapes in one pass without
-                // double-counting.
-                let mut jtis = std::collections::HashSet::new();
-                let mut scopes = std::collections::HashSet::new();
-                jtis.insert(req.target.as_str());
-                scopes.insert(req.target.as_str());
-                let kicked = self.state.kick_tokens_and_scopes(&jtis, &scopes);
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "kicked": kicked}),
-                ))
-            }
-            RevocationKind::Node => {
-                let node = node.expect("validated node target");
-                self.state.revoke_node(node, reason, expires_at);
-                let kicked = self.state.kick_node(node, None);
-                Ok(json_response(
-                    StatusCode::OK,
-                    json!({"ok": true, "kicked": kicked}),
-                ))
-            }
+        let outcome = self
+            .writer
+            .send(AdminCommand::Revoke {
+                entry,
+                kind: req.kind,
+                node,
+                target,
+                reason,
+                expires_at,
+            })
+            .await
+            .map_err(admin_error)?;
+        match outcome {
+            AdminOutcome::Revoked { kicked } => Ok(json_response(
+                StatusCode::OK,
+                json!({"ok": true, "kicked": kicked}),
+            )),
+            _ => Err(ApiError::internal("internal_error")),
         }
     }
 }
 
-/// Map a durable-store write failure to a fixed API error code: an over-cap
-/// table is `revocation_store_full`, any other I/O/parse failure is
-/// `persist_failed`.
-fn revocation_persist_error(e: &anyhow::Error) -> ApiError {
-    let text = format!("{e:#}");
-    if text.contains("maximum") || text.contains("exceed") {
-        ApiError::internal("revocation_store_full")
-    } else {
-        ApiError::internal("persist_failed")
+fn admin_error(error: AdminError) -> ApiError {
+    match error {
+        AdminError::BadRequest(message) => ApiError::bad_request(message),
+        AdminError::NotFound(code) => ApiError::not_found(code),
+        AdminError::StaleRev {
+            current_rev,
+            received_rev,
+        } => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "stale_rev".into(),
+            extra: Some(json!({
+                "error": "stale_rev",
+                "current_rev": current_rev,
+                "received_rev": received_rev,
+            })),
+        },
+        AdminError::PersistFailed => ApiError::internal("persist_failed"),
+        AdminError::RevocationStoreFull => ApiError::internal("revocation_store_full"),
+        AdminError::ApplyFailed => ApiError::internal("apply_failed"),
+        AdminError::ShuttingDown => ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "shutting_down".into(),
+            extra: None,
+        },
     }
 }
 
@@ -1081,6 +1055,7 @@ pub fn spawn_all(
                     _ = sweep.tick() => server.sweep_tables(),
                 }
             }
+            server.writer.shutdown();
         }));
     }
     tasks
@@ -1113,8 +1088,8 @@ mod tests {
         (server, audit, dir)
     }
 
-    #[test]
-    fn replay_cache_full_fails_closed_audits_and_waits_for_sweep() {
+    #[tokio::test]
+    async fn replay_cache_full_fails_closed_audits_and_waits_for_sweep() {
         let (server, audit, _dir) = test_admin_server();
         let now = now_secs();
         let expired_at = now - ADMIN_REPLAY_WINDOW_SECS * 2 - 10;
@@ -1142,8 +1117,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn admin_ip_table_full_fails_closed_audits_and_waits_for_sweep() {
+    #[tokio::test]
+    async fn admin_ip_table_full_fails_closed_audits_and_waits_for_sweep() {
         let (server, audit, _dir) = test_admin_server();
         let now = Instant::now();
         let expired_ip: IpAddr = "10.0.0.1".parse().unwrap();
@@ -1179,8 +1154,8 @@ mod tests {
         assert_eq!(server.allow_bucket(new_ip), BucketOutcome::Allowed);
     }
 
-    #[test]
-    fn admin_connection_limit_fails_closed_and_audits() {
+    #[tokio::test]
+    async fn admin_connection_limit_fails_closed_and_audits() {
         let (server, audit, _dir) = test_admin_server();
         let mut permits = Vec::new();
         while let Some(permit) = server.try_acquire_connection() {

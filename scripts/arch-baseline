@@ -31,7 +31,7 @@ over-file-lines 1613 crates/proto/src/protocol.rs
 over-file-lines 1574 crates/client/src/control_client.rs
 over-file-lines 1522 crates/server/src/license_file.rs
 over-impl-lines 818 crates/server/src/control.rs impl ControlHandler
-over-impl-lines 787 crates/server/src/admin.rs impl AdminServer
+over-impl-lines 746 crates/server/src/admin.rs impl AdminServer
 
 # --- R8 one implementation per invariant ------------------------------------
 # The home is the only file allowed to define the helper. `allow` lines are the
