@@ -38,8 +38,8 @@
 //!
 //! [`normalize_node_id`] is the single NodeID normaliser (64 lowercase hex,
 //! base32 accepted on input) and [`normalize_server_url`] the single
-//! control-plane URL validator. `common::config::client` and
-//! `common::invite` both call them rather than re-deriving the rules.
+//! control-plane URL validator. `meshly_core_config::config::client` and
+//! `crate::invite` both call them rather than re-deriving the rules.
 
 use std::collections::BTreeMap;
 use std::io::Write;

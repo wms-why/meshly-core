@@ -59,9 +59,9 @@ Rules:
   `z` inside `0.1.x`, never `x.y`. `version_policy.rs` fails a line that
   leaves the prefix, and the same rule holds for `meshly-desktop` and
   `meshly-web` (umbrella `docs/development.md` §1).
-- `crates/e2e/tests/version_policy.rs` enforces all of this; `common`'s
-  updater clients take the caller's release version for their User-Agent,
-  because `env!("CARGO_PKG_VERSION")` inside `common` is the *library* line.
+- `crates/e2e/tests/version_policy.rs` enforces all of this; `update`'s updater
+  clients take the caller's release version for their User-Agent, because
+  `env!("CARGO_PKG_VERSION")` inside `update` is the *library* line.
 - `meshly-desktop` is a **separate product release** with its own `0.1.x`
   line — never rewrite it to the core binary release line.
 

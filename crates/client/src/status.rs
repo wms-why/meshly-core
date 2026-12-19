@@ -191,7 +191,7 @@ pub struct AuthStatus {
 /// Reported verbatim by `meshly-core-client status` (and by the Desktop app's
 /// Overview) so a human can tell "official, fetched live" from "self-hosted,
 /// identity pinned in the config" without reading logs. Every string is a
-/// stable enum name from `common::config` / `common::discovery`; the fields
+/// stable enum name from `meshly_core_config::config` / `proto::discovery`; the fields
 /// stay `String` rather than those enums so a status document written by a
 /// newer build still deserialises here.
 ///
