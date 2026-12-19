@@ -1,0 +1,68 @@
+# Ratchet baseline for scripts/check-arch.sh — the *state* half of R8-R11.
+#
+# Every line here records a known violation of a rule. The gate fails when
+#   * a recorded violation grows,
+#   * a new violation appears, or
+#   * a recorded violation no longer exists (delete the line when you fix it).
+#
+# Adding a line is a rule change: it needs a reason in the commit message, never
+# a reflex. A baseline that only ever shrinks is the whole point — it is what
+# turns "we should split that file" from a wish into a gate.
+#
+# Rule definitions (patterns, caps, invariants) live in scripts/check-arch.sh.
+# This file only records where the tree stands against them.
+
+# --- R10 size caps ----------------------------------------------------------
+# A source file, or a top-level `impl` block, may not exceed the cap unless it
+# is listed here with the size it had when the ratchet was installed.
+cap-file-lines 1500
+cap-impl-lines 600
+over-file-lines 3736 crates/common/src/config/client.rs
+over-file-lines 2858 crates/common/src/config/server.rs
+over-file-lines 2693 crates/client/src/lib.rs
+over-file-lines 2436 crates/server/src/http.rs
+over-file-lines 2360 crates/client/src/status.rs
+over-file-lines 2182 crates/server/src/registry.rs
+over-file-lines 2088 crates/common/src/discovery.rs
+over-file-lines 2083 crates/common/src/update.rs
+over-file-lines 1815 crates/server/tests/admin.rs
+over-file-lines 1665 crates/client/src/static_http.rs
+over-file-lines 1660 crates/e2e/tests/account_engine.rs
+over-file-lines 1613 crates/common/src/protocol.rs
+over-file-lines 1574 crates/client/src/control_client.rs
+over-impl-lines 1407 crates/server/src/registry.rs impl ServerState
+over-impl-lines 818 crates/server/src/control.rs impl ControlHandler
+over-impl-lines 787 crates/server/src/admin.rs impl AdminServer
+
+# --- R8 one implementation per invariant ------------------------------------
+# The home is the only file allowed to define the helper. `allow` lines are the
+# copies still waiting to be folded into it.
+home node-id crates/common/src/identity.rs
+allow node-id crates/server/src/identity.rs
+allow node-id crates/server/src/admin.rs
+allow node-id crates/client/src/lib.rs
+home public-uuid crates/common/src/uuid.rs
+home service-name crates/common/src/alpn.rs
+home invite-codec crates/common/src/invite.rs
+
+# --- R9 public API surface --------------------------------------------------
+# Engine entry points in `meshly_core_client`, and `#[doc(hidden)]` items in any
+# library source. Both are test seams leaking into the published API.
+max-client-run-entries 13
+max-doc-hidden 20
+
+# --- R11 module ownership ---------------------------------------------------
+# A module in a shared crate with a single production consumer belongs to that
+# consumer, not to the shared crate.
+shared-crate crates/common
+single-consumer admin
+single-consumer io
+single-consumer keyset
+single-consumer license
+single-consumer net
+single-consumer policy
+# Out-of-tree consumers the gate cannot see. Declaring one is a claim, not a
+# workaround: it must name a repository that really links the shared crate.
+external-consumer uuid meshly-desktop
+external-consumer defaults meshly-desktop
+over-file-lines 1522 crates/common/src/license.rs

@@ -23,7 +23,7 @@ spells a production domain. The mirrors move in the same change: `meshly-web`'s
 cargo build --workspace
 cargo test  --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-./scripts/check-arch.sh            # R1-R3, R6, R7 gates (arch-check workflow runs on every push)
+./scripts/check-arch.sh            # R1-R3, R6-R11 gates (arch-check workflow runs on every push)
 ```
 
 CI runs `check-arch.sh` in `.github/workflows/arch-check.yml` on every push
@@ -67,6 +67,18 @@ Rules:
 
 ## Architectural rules
 
+**Every rule in this section has a gate.** A rule nobody can fail is a wish: it
+decays the first time someone is in a hurry. `scripts/check-arch.sh` enforces
+the rules that can be checked by reading the tree; `ci.yml` enforces the ones
+that need a compiler. Add a rule here and its gate lands in the same change —
+and if a rule genuinely cannot be gated, say so next to it instead of leaving it
+looking enforced.
+
+R8-R11 are *ratchets*: `scripts/arch-baseline` records the violations that
+exist today, and the gate fails when one grows, when a new one appears, or when
+a recorded one is gone (delete its line). The baseline may only shrink. Adding
+a line is a rule change and needs a reason in the commit message.
+
 **R1 — no `#[path]` source includes.** Module layout comes from the file tree;
 `#[path = "..."]` defeats `rg`, rust-analyzer and review, so `check-arch.sh` fails
 on any occurrence. Tests use library targets instead: `meshly_core_server`,
@@ -103,6 +115,31 @@ build time and are never committed.
 `aws-lc-rs` or `aws-lc-sys`. Depend on `rustls` / `tokio-rustls` with
 `default-features = false` and the `ring` feature, so the musl and cross
 release matrix stays free of the C/CMake TLS stack.
+
+**R8 — one implementation per invariant, mechanically.** The prose version of
+this rule is below ("One implementation per invariant"); the gate makes it
+real. `check-arch.sh` knows four invariants — node-id spelling, public-uuid
+validation, service-name validation and the invite codec — and fails on any
+definition outside the module the baseline names as its home. Adding an
+invariant means adding its pattern to the script and its home to the baseline.
+
+**R9 — the published API surface only shrinks.** `meshly_core_client` exports
+one engine entry point per shape of the world today; that is a cartesian
+product, and every extra one is a promise. The gate caps the `run*` entry
+points and the `#[doc(hidden)]` items in library sources at their current
+count. Test-only seams belong behind `cfg(test)` or an explicit
+`for_test()` constructor, not in the published surface.
+
+**R10 — size ratchet.** No source file over 1500 lines, no top-level `impl`
+block over 600, unless the baseline records the size it had when the ratchet was
+installed — and then it may not grow. A god object is not a style preference:
+it is where a change stops being reviewable.
+
+**R11 — a module with one consumer belongs to that consumer.** A shared crate
+that accumulates single-consumer modules is a junk drawer with a publish flag.
+The gate counts the in-tree production consumers of every module in a shared
+crate, plus any out-of-tree consumer the baseline declares, and fails when a
+module has fewer than two.
 
 **Startup contract.** Whether startup touches the control plane is decided by
 one predicate: a control session is required when `[[join]]` is non-empty, or
@@ -320,6 +357,31 @@ since release 0.1.8 (unreleased)".
   `[[provide]]` / `[[consume]]` plus `kind`. `RuntimeStatus::subscribe()` is
   now public (returns `tokio::sync::watch::Receiver<u64>`); `changed()` remains
   a single-waiter `Notify`.
+
+## Decisions on record
+
+Settled, so nobody re-litigates them or "fixes" them by accident. Each line
+says whether it is already true or still to be done.
+
+- **The data plane carries no group, on purpose.** `AuthHello` is a bare tag and
+  `ServerState::verify_relay_target` scans every group, preferring the one where
+  the provider owns the service and otherwise falling back to the consumer's
+  first scope. Isolation is the provider's `accepted_secrets` check, not the
+  server's. *Tightening this would change who can reach what*, so it is a
+  product decision, not a refactor — do not "fix" it while moving code around.
+  The extension point, if it is ever wanted, is a `ServiceRef { group, service }`
+  on the data plane; no wire change is planned.
+- **A flag day is acceptable.** The only deployment is the author's own, so a
+  breaking wire or admin change needs no dual-stack window. Revisit when a
+  second operator exists.
+- **The admin API may break.** Revocation vocabulary will change when a
+  credential stops being a group's identity; `scripts/` in the umbrella moves
+  with it.
+- **Persistence moves to one snapshot, migrated automatically.** `policy.json`
+  and `revocations.json` become a single versioned state file; the old files are
+  renamed aside on first start, and an unreadable one still fails closed.
+- **`meshly1.` invite decoding goes away.** Not removed yet; do not re-add a
+  compatibility path for it.
 
 ## Reference index
 

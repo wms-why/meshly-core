@@ -1,6 +1,6 @@
 name: arch-check
 
-# Fast, always-on architectural gates (AGENTS.md R1-R3, R6, R7). Deliberately
+# Fast, always-on architectural gates (AGENTS.md R1-R3, R6-R11). Deliberately
 # has no `paths-ignore`: doc-only PRs skip the heavy Rust builds in ci.yml, but
 # still enforce R2 (no project phase tags) on AGENTS.md, docs/ and friends.
 on:

@@ -7,6 +7,13 @@
 #   R3  ALPN bytes constructed only in crates/common/src/alpn.rs
 #   R6  default origins written only in crates/common/src/defaults.rs (tests excepted)
 #   R7  no aws-lc-rs / aws-lc-sys in Cargo.lock (ring-only TLS crypto)
+#   R8  one implementation per invariant (node id, public uuid, service name, invite codec)
+#   R9  public API surface: engine entry points and `#[doc(hidden)]` items
+#   R10 size ratchet: file and top-level `impl` block line caps
+#   R11 module ownership: a shared-crate module with one consumer belongs to that consumer
+#
+# R8-R11 read their *state* from scripts/arch-baseline, which may only shrink.
+# The rule definitions live here; the known violations live there.
 #
 # These are hard gates: any hit exits non-zero.
 #
@@ -20,7 +27,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -40,9 +47,18 @@ done
 # Always run from the repository root so the reported paths are stable.
 cd "$(dirname "$0")/.."
 
+BASELINE="scripts/arch-baseline"
+if [ ! -f "$BASELINE" ]; then
+    printf 'check-arch: missing %s (the R8-R11 ratchet state)\n' "$BASELINE" >&2
+    exit 2
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
 # --- search backends -------------------------------------------------------
 
-# Patterns are POSIX ERE without `\b`/\s, which GNU grep, BSD grep and ripgrep
+# Patterns are POSIX ERE without `\b`/`\s`, which GNU grep, BSD grep and ripgrep
 # all accept: `\b` is an extension that BSD grep does not guarantee.
 # R1: `#[path` followed by optional spaces/tabs and `=`.
 PAT_R1='#\[path[[:space:]]*='
@@ -54,6 +70,8 @@ PAT_ALPN='b"meshly-core/|"meshly-core/'
 PAT_DEFAULT_ORIGIN='meshly(-server)?\.invalid'
 # R7: a forbidden C/CMake TLS crypto package in the dependency lock.
 PAT_AWSLC='name = "aws-lc-(rs|sys)"'
+# R9: a hidden-but-public item.
+PAT_DOC_HIDDEN='#\[doc\(hidden\)\]'
 
 have_rg=0
 if command -v rg >/dev/null 2>&1; then
@@ -80,6 +98,11 @@ count_records() {
     else
         printf '%s\n' "$1" | grep -c . || true
     fi
+}
+
+# baseline_value <key> -> the single scalar value of a `key value` line
+baseline_value() {
+    awk -v k="$1" '$1 == k { print $2; exit }' "$BASELINE"
 }
 
 failures=0
@@ -165,6 +188,299 @@ if [ "$r7_count" -gt 0 ]; then
     report_failure "FAIL: R7 found $r7_count aws-lc package entry(ies) in Cargo.lock — keep TLS on the pure-Rust ring provider"
 else
     printf 'ok: R7 no aws-lc-rs / aws-lc-sys in Cargo.lock\n'
+fi
+
+# --- R8: one implementation per invariant ---------------------------------
+
+# Each invariant names a definition pattern. Only the `home` file recorded in
+# the baseline may define it; every other definition must be an `allow` line,
+# and an `allow` line that no longer matches anything is a stale entry.
+r8_pattern() {
+    case "$1" in
+        node-id) printf 'fn (node_id_hex|node_id_base32|node_id_to_base32|canonical_node_id)' ;;
+        public-uuid) printf 'fn validate_public_uuid' ;;
+        service-name) printf 'fn validate_service_name' ;;
+        invite-codec) printf 'fn (decode_invite|looks_like_invite)' ;;
+        *)
+            printf 'check-arch: unknown R8 invariant: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+}
+
+r8_failed=0
+for invariant in $(awk '$1 == "home" { print $2 }' "$BASELINE" | sort -u); do
+    pattern="$(r8_pattern "$invariant")"
+    home="$(awk -v i="$invariant" '$1 == "home" && $2 == i { print $3 }' "$BASELINE")"
+    allowed="$home $(awk -v i="$invariant" '$1 == "allow" && $2 == i { print $3 }' "$BASELINE" | tr '\n' ' ')"
+    hits="$(search "$pattern" crates/*/src | sed 's/:.*//' | sort -u || true)"
+    for file in $hits; do
+        case " $allowed " in
+            *" $file "*) continue ;;
+        esac
+        printf 'R8 %s: %s defines a %s helper outside its home (%s)\n' "$invariant" "$file" "$invariant" "$home" >&2
+        r8_failed=1
+    done
+    # A home that defines nothing, or an allow line that matches nothing, is a
+    # baseline that has drifted from the tree.
+    for file in $allowed; do
+        if ! printf '%s\n' "$hits" | grep -Fxq "$file"; then
+            printf 'R8 %s: baseline lists %s but it no longer defines one — delete the line\n' "$invariant" "$file" >&2
+            r8_failed=1
+        fi
+    done
+done
+
+if [ "$r8_failed" -gt 0 ]; then
+    report_failure "FAIL: R8 an invariant has more than one implementation — fold the copies into the home module and delete the baseline line"
+else
+    printf 'ok: R8 every invariant has one implementation\n'
+fi
+
+# --- R9: public API surface -----------------------------------------------
+
+r9_run_entries="$(grep -c '^pub async fn run' crates/client/src/lib.rs || true)"
+r9_run_max="$(baseline_value max-client-run-entries)"
+r9_hidden="$(count_records "$(search "$PAT_DOC_HIDDEN" crates/*/src)")"
+r9_hidden_max="$(baseline_value max-doc-hidden)"
+r9_failed=0
+
+if [ "$r9_run_entries" -gt "$r9_run_max" ]; then
+    printf 'R9: meshly_core_client exports %s run* entry points, baseline allows %s — collapse them behind one options struct\n' \
+        "$r9_run_entries" "$r9_run_max" >&2
+    r9_failed=1
+fi
+if [ "$r9_hidden" -gt "$r9_hidden_max" ]; then
+    printf 'R9: %s #[doc(hidden)] items in library sources, baseline allows %s — keep test seams behind cfg(test)\n' \
+        "$r9_hidden" "$r9_hidden_max" >&2
+    r9_failed=1
+fi
+
+if [ "$r9_failed" -gt 0 ]; then
+    report_failure "FAIL: R9 the published API surface grew"
+else
+    printf 'ok: R9 public API surface within baseline (%s run* entries, %s hidden items)\n' \
+        "$r9_run_entries" "$r9_hidden"
+fi
+
+# --- R10: size ratchet ----------------------------------------------------
+
+# Files and top-level `impl` blocks above the cap must be recorded in the
+# baseline with the size they had when the ratchet was installed, and may not
+# grow. An unrecorded offender is a new violation; a recorded one that is gone
+# or back under the cap is a stale baseline line.
+r10_file_cap="$(baseline_value cap-file-lines)"
+r10_impl_cap="$(baseline_value cap-impl-lines)"
+r10_failed=0
+
+: > "$tmp/files"
+find crates/*/src crates/*/tests tests -name '*.rs' 2>/dev/null | sort | while read -r f; do
+    printf '%s\t%s\n' "$(wc -l < "$f" | tr -d ' ')" "$f"
+done > "$tmp/files"
+
+while IFS="$(printf '\t')" read -r lines file; do
+    [ -n "${lines:-}" ] || continue
+    recorded="$(awk -v p="$file" '$1 == "over-file-lines" && $3 == p { print $2 }' "$BASELINE")"
+    if [ "$lines" -le "$r10_file_cap" ]; then
+        if [ -n "$recorded" ]; then
+            printf 'R10: %s is back under the cap (%s lines) — delete its baseline line\n' "$file" "$lines" >&2
+            r10_failed=1
+        fi
+        continue
+    fi
+    if [ -z "$recorded" ]; then
+        printf 'R10: %s has %s lines, over the %s cap, and is not in the baseline — split it\n' \
+            "$file" "$lines" "$r10_file_cap" >&2
+        r10_failed=1
+    elif [ "$lines" -gt "$recorded" ]; then
+        printf 'R10: %s grew from %s to %s lines — the ratchet only goes down\n' "$file" "$recorded" "$lines" >&2
+        r10_failed=1
+    fi
+done < "$tmp/files"
+
+# Top-level `impl` blocks: a header is everything from `impl` up to the brace,
+# whitespace-collapsed, and the block ends at the first column-0 `}`.
+: > "$tmp/impls"
+for f in $(find crates/*/src -name '*.rs' | sort); do
+    awk -v F="$f" -v cap="$r10_impl_cap" '
+        /^impl /{ if (inb == 0) { hdr = $0; start = NR; inb = 1 } }
+        inb && /^}/{
+            n = NR - start + 1
+            if (n > cap) {
+                gsub(/[ \t]+/, " ", hdr); sub(/ *\{$/, "", hdr)
+                printf "%d\t%s\t%s\n", n, F, hdr
+            }
+            inb = 0
+        }
+    ' "$f"
+done > "$tmp/impls"
+
+while IFS="$(printf '\t')" read -r lines file header; do
+    [ -n "${lines:-}" ] || continue
+    recorded="$(awk -v p="$file" -v h="$header" '
+        $1 == "over-impl-lines" && $3 == p {
+            rest = $4
+            for (i = 5; i <= NF; i++) rest = rest " " $i
+            if (rest == h) { print $2; exit }
+        }' "$BASELINE")"
+    if [ -z "$recorded" ]; then
+        printf 'R10: %s (%s) is %s lines, over the %s cap, and is not in the baseline — split it\n' \
+            "$file" "$header" "$lines" "$r10_impl_cap" >&2
+        r10_failed=1
+    elif [ "$lines" -gt "$recorded" ]; then
+        printf 'R10: %s (%s) grew from %s to %s lines — the ratchet only goes down\n' \
+            "$file" "$header" "$recorded" "$lines" >&2
+        r10_failed=1
+    fi
+done < "$tmp/impls"
+
+# Stale impl baselines: recorded but no longer over the cap.
+while read -r recorded file header; do
+    [ -n "${recorded:-}" ] || continue
+    if ! awk -v p="$file" -v h="$header" -F '\t' '$2 == p && $3 == h { found = 1 } END { exit found ? 0 : 1 }' "$tmp/impls"; then
+        printf 'R10: baseline records %s (%s) but it is no longer over the cap — delete the line\n' \
+            "$file" "$header" >&2
+        r10_failed=1
+    fi
+done < <(awk '$1 == "over-impl-lines" {
+    rest = $4
+    for (i = 5; i <= NF; i++) rest = rest " " $i
+    print $2, $3, rest
+}' "$BASELINE")
+
+if [ "$r10_failed" -gt 0 ]; then
+    report_failure "FAIL: R10 a file or impl block is over its size budget"
+else
+    printf 'ok: R10 no file or impl block over the %s/%s line caps\n' "$r10_file_cap" "$r10_impl_cap"
+fi
+
+# --- R11: module ownership ------------------------------------------------
+
+# A module in a shared crate with a single production consumer belongs to that
+# consumer. Consumers are the in-tree library crates that name the module (or
+# one of its public items) through the shared crate's path, plus any
+# out-of-tree consumer declared in the baseline.
+r11_modules() {
+    crate_dir="$1"
+    for f in "$crate_dir"/src/*.rs; do
+        [ "$(basename "$f")" = "lib.rs" ] && continue
+        basename "$f" .rs
+    done
+    for f in "$crate_dir"/src/*/mod.rs; do
+        [ -e "$f" ] || continue
+        basename "$(dirname "$f")"
+    done
+}
+
+# Public item names a module defines, plus the names it re-exports from the
+# crate root — that is how a consumer usually reaches it.
+r11_symbols() {
+    crate_dir="$1"
+    mod="$2"
+    file="$crate_dir/src/$mod.rs"
+    [ -f "$file" ] || file="$crate_dir/src/$mod/mod.rs"
+    {
+        if [ -f "$file" ]; then
+            grep -oE '^pub (async )?(fn|struct|enum|const|type|trait|static|mod) [A-Za-z_][A-Za-z0-9_]*' "$file" \
+                | awk '{ print $NF }'
+        fi
+        for r in "$crate_dir/src/lib.rs" "$crate_dir/src/$mod/mod.rs"; do
+            [ -f "$r" ] || continue
+            awk -v m="$mod" '
+                { buf = buf " " $0 }
+                END {
+                    while (match(buf, "pub use " m "::[^;]*;")) {
+                        stmt = substr(buf, RSTART, RLENGTH); buf = substr(buf, RSTART + RLENGTH)
+                        n = split(stmt, p, /[^A-Za-z0-9_]+/)
+                        for (i = 1; i <= n; i++)
+                            if (p[i] != "" && p[i] != "pub" && p[i] != "use" && p[i] != m) print p[i]
+                    }
+                }' "$r"
+        done
+    } | sort -u
+}
+
+# Every identifier a consumer reaches through the shared crate's path: the
+# module itself, a re-exported symbol, or anything inside a `use` group.
+r11_tokens() {
+    dir="$1"
+    shared="$2"
+    find "$dir" -name '*.rs' -print0 | xargs -0 awk -v shared="$shared" '
+        { buf = buf " " $0 }
+        END {
+            b = buf
+            while (match(b, "use[ \t]+" shared "::[^;]*;")) {
+                stmt = substr(b, RSTART, RLENGTH); b = substr(b, RSTART + RLENGTH)
+                n = split(stmt, p, /[^A-Za-z0-9_]+/)
+                for (i = 1; i <= n; i++)
+                    if (p[i] != "" && p[i] != "use" && p[i] != shared) print p[i]
+            }
+            b = buf
+            while (match(b, shared "::[A-Za-z_][A-Za-z0-9_]*")) {
+                s = substr(b, RSTART, RLENGTH); b = substr(b, RSTART + RLENGTH)
+                sub("^" shared "::", "", s); print s
+            }
+        }' | sort -u
+}
+
+r11_failed=0
+for shared_dir in $(awk '$1 == "shared-crate" { print $2 }' "$BASELINE"); do
+    [ -d "$shared_dir" ] || continue
+    # The crate name is the directory name with dashes; the Rust path uses
+    # underscores. Derive it from the manifest to stay honest.
+    shared_path="$(awk '
+        /^\[package\]/ { in_pkg = 1; next }
+        /^\[/ { in_pkg = 0 }
+        in_pkg && /^name[[:space:]]*=/ { gsub(/"/, "", $3); print $3; exit }
+    ' "$shared_dir/Cargo.toml" | tr '-' '_')"
+    if [ -z "$shared_path" ]; then
+        printf 'R11: cannot read the crate name for %s\n' "$shared_dir" >&2
+        r11_failed=1
+        continue
+    fi
+
+    r11_tokens crates/client/src "$shared_path" > "$tmp/tok-client"
+    r11_tokens crates/server/src "$shared_path" > "$tmp/tok-server"
+
+    for mod in $(r11_modules "$shared_dir"); do
+        r11_symbols "$shared_dir" "$mod" > "$tmp/sym"
+        printf '%s\n' "$mod" >> "$tmp/sym"
+        consumers=0
+        grep -Fxf "$tmp/sym" "$tmp/tok-client" > /dev/null 2>&1 && consumers=$((consumers + 1))
+        grep -Fxf "$tmp/sym" "$tmp/tok-server" > /dev/null 2>&1 && consumers=$((consumers + 1))
+        consumers=$((consumers + $(awk -v m="$mod" '$1 == "external-consumer" && $2 == m' "$BASELINE" | grep -c . || true)))
+        if [ "$consumers" -ge 2 ]; then
+            continue
+        fi
+        if awk -v m="$mod" '$1 == "single-consumer" && $2 == m { found = 1 } END { exit found ? 0 : 1 }' "$BASELINE"; then
+            continue
+        fi
+        printf 'R11: %s::%s has %s consumer(s) — move it into the crate that uses it, or record it in the baseline while it is being moved\n' \
+            "$shared_path" "$mod" "$consumers" >&2
+        r11_failed=1
+    done
+
+    # A recorded single-consumer module that gained a consumer is progress:
+    # force the baseline line out so the ratchet keeps tightening.
+    while read -r mod; do
+        [ -n "${mod:-}" ] || continue
+        r11_symbols "$shared_dir" "$mod" > "$tmp/sym"
+        printf '%s\n' "$mod" >> "$tmp/sym"
+        consumers=0
+        grep -Fxf "$tmp/sym" "$tmp/tok-client" > /dev/null 2>&1 && consumers=$((consumers + 1))
+        grep -Fxf "$tmp/sym" "$tmp/tok-server" > /dev/null 2>&1 && consumers=$((consumers + 1))
+        consumers=$((consumers + $(awk -v m="$mod" '$1 == "external-consumer" && $2 == m' "$BASELINE" | grep -c . || true)))
+        if [ "$consumers" -ge 2 ]; then
+            printf 'R11: %s::%s now has %s consumers — delete its baseline line\n' "$shared_path" "$mod" "$consumers" >&2
+            r11_failed=1
+        fi
+    done < <(awk '$1 == "single-consumer" { print $2 }' "$BASELINE")
+done
+
+if [ "$r11_failed" -gt 0 ]; then
+    report_failure "FAIL: R11 a shared-crate module has a single consumer"
+else
+    printf 'ok: R11 no shared-crate module is owned by one consumer\n'
 fi
 
 # --- verdict --------------------------------------------------------------
