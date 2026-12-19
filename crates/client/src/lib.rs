@@ -72,7 +72,7 @@ pub use control_client::{
     subscribe_on,
 };
 pub use discovery::{DiscoveryOptions, ResolutionSource, ResolvedControlPlane};
-pub use meshly_core_common::config_edit::{
+pub use meshly_core_proto::config_edit::{
     CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_MAX_OPS, CONFIG_EDIT_MAX_PAYLOAD_BYTES, ConfigEdit,
     ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse, ConfigEditResult,
     ConfigEditState, validate_payload_envelope,
@@ -101,8 +101,8 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::config::{ClientConfig, ResolvedServerTarget, ServerTargetMode};
+use meshly_core_proto::alpn::alpn_control;
+use meshly_core_config::config::{ClientConfig, ResolvedServerTarget, ServerTargetMode};
 
 use control_client::{ControlContext, control_loop};
 
@@ -574,10 +574,10 @@ const NO_ACCOUNT_DATA_KEY_REASON: &str = "not started: no shared_secret and no a
 /// and because spawned consumers captured the old key at spawn time the
 /// refresh restarts the implicit account session so consumers re-spawn with
 /// the new key.
-fn account_data_key(claims: &meshly_core_common::auth::EntitlementClaims) -> Option<[u8; 32]> {
+fn account_data_key(claims: &meshly_core_proto::auth::EntitlementClaims) -> Option<[u8; 32]> {
     let raw = claims.akid.as_deref()?;
-    match meshly_core_common::auth::decode_akid(raw) {
-        Some(akid) => Some(meshly_core_common::group::derive_account_data_key(&akid)),
+    match meshly_core_proto::auth::decode_akid(raw) {
+        Some(akid) => Some(meshly_core_proto::group::derive_account_data_key(&akid)),
         None => {
             warn!(
                 sub = %claims.sub,
@@ -748,7 +748,7 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
                 } else {
                     "derived"
                 },
-                &meshly_core_common::group::redact_scope_key(&scope_key),
+                &meshly_core_proto::group::redact_scope_key(&scope_key),
                 data_key.is_some(),
             )
             .await;
@@ -769,16 +769,16 @@ async fn init_groups(config: &ClientConfig, auth: &crate::auth::AuthCredential) 
     // empty; the derived scope is local only (status/debug).
     if joined.is_empty()
         && let Some(token) = auth.resolve()
-        && let Ok(claims) = meshly_core_common::auth::decode_unverified_claims(&token)
+        && let Ok(claims) = meshly_core_proto::auth::decode_unverified_claims(&token)
     {
-        let derived_scope = meshly_core_common::group::account_group_scope(&claims.sub);
+        let derived_scope = meshly_core_proto::group::account_group_scope(&claims.sub);
         let control = GroupControl::new(ACCOUNT_GROUP_NAME, &derived_scope);
         let data_key = account_data_key(&claims);
         status
             .describe_group(
                 ACCOUNT_GROUP_NAME,
                 "account",
-                &meshly_core_common::group::redact_scope_key(&derived_scope),
+                &meshly_core_proto::group::redact_scope_key(&derived_scope),
                 data_key.is_some(),
             )
             .await;
@@ -954,7 +954,7 @@ async fn register_providers(
             server_node_id,
             public: false,
         });
-        let alpn = meshly_core_common::alpn::alpn_for_service(&e.name)?;
+        let alpn = meshly_core_proto::alpn::alpn_for_service(&e.name)?;
         router_builder = router_builder.accept(alpn, expose::ExposeHandler { spec });
         info!(
             service = %e.name,
@@ -979,7 +979,7 @@ async fn register_providers(
             server_node_id,
             public: false,
         });
-        let alpn = meshly_core_common::alpn::alpn_for_service(&s.name)?;
+        let alpn = meshly_core_proto::alpn::alpn_for_service(&s.name)?;
         router_builder = router_builder.accept(alpn, static_http::StaticHandler { spec });
         info!(
             service = %s.name,
@@ -1004,7 +1004,7 @@ async fn register_providers(
             user: s.user.clone(),
             server_node_id,
         });
-        let alpn = meshly_core_common::alpn::alpn_for_service(&s.name)?;
+        let alpn = meshly_core_proto::alpn::alpn_for_service(&s.name)?;
         router_builder = router_builder.accept(alpn, ssh::SshHandler { spec });
         info!(
             service = %s.name,
@@ -1208,7 +1208,7 @@ async fn spawn_consumer_entry(
     tasks: &mut JoinSet<()>,
 ) -> Result<ConsumerStart> {
     let direct_provider = match entry.node_id {
-        Some(raw) => Some(meshly_core_common::parse_endpoint_id(raw).with_context(|| {
+        Some(raw) => Some(meshly_core_proto::parse_endpoint_id(raw).with_context(|| {
             format!("{} {:?}: direct node_id {raw:?}", entry.table, entry.name)
         })?),
         None => None,
@@ -1882,7 +1882,7 @@ async fn run_inner(
                 if token != last_account_token {
                     last_account_token = token.clone();
                     let claims = token.as_deref().and_then(|token| {
-                        meshly_core_common::auth::decode_unverified_claims(token).ok()
+                        meshly_core_proto::auth::decode_unverified_claims(token).ok()
                     });
                     let new_data_key = claims.as_ref().and_then(account_data_key);
                     let same_account_and_key = claims.as_ref().is_some_and(|claims| {
@@ -1922,7 +1922,7 @@ async fn run_inner(
                         }
                         if let Some(claims) = claims {
                             let scope_key =
-                                meshly_core_common::group::account_group_scope(&claims.sub);
+                                meshly_core_proto::group::account_group_scope(&claims.sub);
                             let control = GroupControl::new(ACCOUNT_GROUP_NAME, &scope_key);
                             let data_key = new_data_key;
                             groups
@@ -1930,7 +1930,7 @@ async fn run_inner(
                                 .describe_group(
                                     ACCOUNT_GROUP_NAME,
                                     "account",
-                                    &meshly_core_common::group::redact_scope_key(&scope_key),
+                                    &meshly_core_proto::group::redact_scope_key(&scope_key),
                                     data_key.is_some(),
                                 )
                                 .await;
@@ -2216,10 +2216,10 @@ fn load_identity_for_client(
     identity_path: Option<&std::path::Path>,
 ) -> anyhow::Result<(iroh::SecretKey, String, PathBuf)> {
     let (key, paths) = match identity_path {
-        Some(p) => meshly_core_common::load_or_generate_at(p)?,
-        None => meshly_core_common::load_or_generate()?,
+        Some(p) => meshly_core_proto::load_or_generate_at(p)?,
+        None => meshly_core_proto::load_or_generate()?,
     };
-    let node_id = meshly_core_common::canonical_node_id(&key.public());
+    let node_id = meshly_core_proto::canonical_node_id(&key.public());
     tracing::info!(node_id = %node_id, identity = %paths.key_file.display(),
         "client identity ready");
     Ok((key, node_id, paths.key_file))
@@ -2247,7 +2247,7 @@ pub fn existing_node_id(identity_path: Option<&Path>) -> Option<String> {
         Some(_) => return None,
         // No moving here either, so a pre-0.1.4 key still in `meshly-core/` is
         // used as-is rather than adopted.
-        None => meshly_core_common::key_file_candidates()
+        None => meshly_core_proto::key_file_candidates()
             .ok()?
             .into_iter()
             .find(|path| path.is_file())?,
@@ -2391,7 +2391,7 @@ fn ssh_provider_transport_config(
 /// status if trust succeeded. Extracted so the loop and its test share the
 /// exact update path.
 async fn refresh_discovery_once(
-    target: &meshly_core_common::config::ResolvedServerTarget,
+    target: &meshly_core_config::config::ResolvedServerTarget,
     options: &crate::discovery::DiscoveryOptions,
     status: &Arc<crate::status::RuntimeStatus>,
     server_addr: &Arc<ServerAddrCell>,
@@ -2417,13 +2417,13 @@ async fn refresh_discovery_once(
 /// updates the shared control-plane address and the reported status, while a
 /// failure leaves the existing session alone and is logged for follow-up.
 async fn refresh_discovery_loop(
-    target: meshly_core_common::config::ResolvedServerTarget,
+    target: meshly_core_config::config::ResolvedServerTarget,
     options: crate::discovery::DiscoveryOptions,
     status: Arc<crate::status::RuntimeStatus>,
     server_addr: Arc<ServerAddrCell>,
     cancel: CancellationToken,
 ) {
-    let period = Duration::from_secs(meshly_core_common::discovery::TTL_MIN_SECS);
+    let period = Duration::from_secs(meshly_core_proto::discovery::TTL_MIN_SECS);
     let mut tick = tokio::time::interval(period);
     tick.tick().await;
     loop {
@@ -2469,7 +2469,7 @@ mod tests {
 
     #[test]
     fn ssh_provider_keepalive_uses_the_tightest_positive_setting() {
-        let ssh = |keepalive_secs| meshly_core_common::config::SshExposeConfig {
+        let ssh = |keepalive_secs| meshly_core_config::config::SshExposeConfig {
             name: "home".into(),
             local_addr: "127.0.0.1:22".parse().unwrap(),
             shared_secret: Some("s".into()),
@@ -2492,20 +2492,20 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "discovery")]
     async fn background_discovery_refresh_updates_the_shared_address_and_status() {
-        use meshly_core_common::discovery::{
+        use meshly_core_proto::discovery::{
             CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryServerEntry,
             ServerCache, ServerCacheEntry,
         };
 
         let server_key = iroh::SecretKey::from_bytes(&[21u8; 32]);
-        let server_id = meshly_core_common::canonical_node_id(&server_key.public());
+        let server_id = meshly_core_proto::canonical_node_id(&server_key.public());
         let old_key = iroh::SecretKey::from_bytes(&[22u8; 32]).public();
         let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join(meshly_core_common::SERVER_CACHE_FILE);
+        let cache_path = dir.path().join(meshly_core_proto::SERVER_CACHE_FILE);
         let url = "http://127.0.0.1:1";
         let document = DiscoveryDocument {
             version: DISCOVERY_SCHEMA_VERSION,
-            generated_at: meshly_core_common::discovery::now_unix_secs(),
+            generated_at: meshly_core_proto::discovery::now_unix_secs(),
             ttl_secs: 300,
             default_server_id: "primary".into(),
             servers: vec![DiscoveryServerEntry {
@@ -2526,7 +2526,7 @@ mod tests {
                 pinned_node_id: server_id.clone(),
                 trust_kind: CacheTrustKind::Tofu,
                 etag: None,
-                fetched_at: meshly_core_common::discovery::now_unix_secs(),
+                fetched_at: meshly_core_proto::discovery::now_unix_secs(),
                 server_id: Some("primary".into()),
                 document,
             },
@@ -2614,7 +2614,7 @@ mod tests {
             source: ResolutionSource::Live,
             url: Some("https://mesh.example.com".into()),
             node_id: "ab".repeat(32),
-            trust: meshly_core_common::discovery::TrustStatus::TofuFirstUse,
+            trust: meshly_core_proto::discovery::TrustStatus::TofuFirstUse,
             addrs: Vec::new(),
             relay_url: relay_url.map(str::to_string),
             region: None,

@@ -1,6 +1,6 @@
 //! `meshly-core-server --update` / `--check-update`.
 //!
-//! Shares the engine in [`meshly_core_common::update`] with the client, and the
+//! Shares the engine in [`meshly_core_update`] with the client, and the
 //! same safety rules: nothing is installed without `--yes` (or an interactive
 //! confirmation), and the running process is never restarted or re-executed —
 //! a server is normally owned by systemd/dsh, which decides when it comes back.
@@ -10,7 +10,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use meshly_core_common::update::{self, Binary, Channel, InstallReport, UpdateOptions, UpdatePlan};
+use meshly_core_update as update;
+use meshly_core_update::{Binary, Channel, InstallReport, UpdateOptions, UpdatePlan};
 
 /// Version of the binary making the request.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");

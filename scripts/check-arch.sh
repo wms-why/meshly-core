@@ -4,8 +4,8 @@
 #
 #   R1  no `#[path = "..."]` source includes in crates/
 #   R2  no project phase tags in crates/, AGENTS.md, docs/, examples/ or scripts/
-#   R3  ALPN bytes constructed only in crates/common/src/alpn.rs
-#   R6  default origins written only in crates/common/src/defaults.rs (tests excepted)
+#   R3  ALPN bytes constructed only in crates/proto/src/alpn.rs
+#   R6  default origins written only in crates/proto/src/defaults.rs (tests excepted)
 #   R7  no aws-lc-rs / aws-lc-sys in Cargo.lock (ring-only TLS crypto)
 #   R8  one implementation per invariant (node id, public uuid, service name, invite codec)
 #   R9  public API surface: engine entry points and `#[doc(hidden)]` items
@@ -156,7 +156,7 @@ fi
 # (`meshly-core/state`, `meshly-core/license.json`) are not ALPN literals.
 r3_all="$(search "$PAT_ALPN" crates)"
 r3_hits="$(printf '%s\n' "$r3_all" \
-    | grep -v '^crates/common/src/alpn\.rs:' \
+    | grep -v '^crates/proto/src/alpn\.rs:' \
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
     | grep -vE 'meshly-core/(state|license\.json|auth\.json|identity\.key)' \
     || true)"
@@ -164,29 +164,29 @@ r3_count="$(count_records "$r3_hits")"
 
 if [ "$r3_count" -gt 0 ]; then
     printf '%s\n' "$r3_hits" >&2
-    report_failure "FAIL: R3 found $r3_count hardcoded meshly-core ALPN literal(s) outside crates/common/src/alpn.rs — use alpn_control() / alpn_data() / alpn_for_service()"
+    report_failure "FAIL: R3 found $r3_count hardcoded meshly-core ALPN literal(s) outside crates/proto/src/alpn.rs — use alpn_control() / alpn_data() / alpn_for_service()"
 else
-    printf 'ok: R3 ALPN bytes come from crates/common/src/alpn.rs only\n'
+    printf 'ok: R3 ALPN bytes come from crates/proto/src/alpn.rs only\n'
 fi
 
 # --- R6: default origins have one source ----------------------------------
 
-# The placeholder defaults may only be spelled in `common::defaults` (and in
+# The placeholder defaults may only be spelled in `proto::defaults` (and in
 # integration tests under `crates/*/tests/`). Everything else goes through
 # DEFAULT_SERVER_URL / DEFAULT_WEB_URL (or the env overrides). Production
 # origins are never committed; release builds inject them from secrets.
 r6_all="$(search "$PAT_DEFAULT_ORIGIN" crates examples scripts)"
 r6_hits="$(printf '%s\n' "$r6_all" \
-    | grep -v '^crates/common/src/defaults\.rs:' \
+    | grep -v '^crates/proto/src/defaults\.rs:' \
     | grep -vE '^crates/[^/]+/tests/' \
     || true)"
 r6_count="$(count_records "$r6_hits")"
 
 if [ "$r6_count" -gt 0 ]; then
     printf '%s\n' "$r6_hits" >&2
-    report_failure "FAIL: R6 found $r6_count hardcoded default origin(s) — use common::defaults::{DEFAULT_SERVER_URL, DEFAULT_WEB_URL} or a placeholder"
+    report_failure "FAIL: R6 found $r6_count hardcoded default origin(s) — use proto::defaults::{DEFAULT_SERVER_URL, DEFAULT_WEB_URL} or a placeholder"
 else
-    printf 'ok: R6 default origins live in crates/common/src/defaults.rs only\n'
+    printf 'ok: R6 default origins live in crates/proto/src/defaults.rs only\n'
 fi
 
 # --- R7: pure-Rust ring TLS crypto ----------------------------------------
@@ -389,14 +389,21 @@ fi
 # out-of-tree consumer declared in the baseline.
 r11_modules() {
     crate_dir="$1"
+    found=0
     for f in "$crate_dir"/src/*.rs; do
+        [ -e "$f" ] || continue
         [ "$(basename "$f")" = "lib.rs" ] && continue
         basename "$f" .rs
+        found=1
     done
     for f in "$crate_dir"/src/*/mod.rs; do
         [ -e "$f" ] || continue
         basename "$(dirname "$f")"
+        found=1
     done
+    if [ "$found" -eq 0 ] && [ -f "$crate_dir/src/lib.rs" ]; then
+        basename "$crate_dir"
+    fi
 }
 
 # Public item names a module defines, plus the names it re-exports from the
@@ -404,15 +411,39 @@ r11_modules() {
 r11_symbols() {
     crate_dir="$1"
     mod="$2"
+    crate_name="$(basename "$crate_dir")"
+    root_module=0
     file="$crate_dir/src/$mod.rs"
     [ -f "$file" ] || file="$crate_dir/src/$mod/mod.rs"
+    if [ "$mod" = "$crate_name" ] \
+        && [ ! -f "$crate_dir/src/$mod.rs" ] \
+        && [ ! -f "$crate_dir/src/$mod/mod.rs" ] \
+        && [ -f "$crate_dir/src/lib.rs" ]; then
+        file="$crate_dir/src/lib.rs"
+        root_module=1
+    fi
     {
         if [ -f "$file" ]; then
             grep -oE '^pub (async )?(fn|struct|enum|const|type|trait|static|mod) [A-Za-z_][A-Za-z0-9_]*' "$file" \
                 | awk '{ print $NF }'
+            if [ "$root_module" -eq 1 ]; then
+                awk '
+                    { buf = buf " " $0 }
+                    END {
+                        while (match(buf, "pub use [^;]*;")) {
+                            stmt = substr(buf, RSTART, RLENGTH); buf = substr(buf, RSTART + RLENGTH)
+                            n = split(stmt, p, /[^A-Za-z0-9_]+/)
+                            for (i = 1; i <= n; i++)
+                                if (p[i] != "" && p[i] != "pub" && p[i] != "use") print p[i]
+                        }
+                    }' "$file"
+            fi
         fi
         for r in "$crate_dir/src/lib.rs" "$crate_dir/src/$mod/mod.rs"; do
             [ -f "$r" ] || continue
+            if [ "$root_module" -eq 1 ] && [ "$r" = "$crate_dir/src/lib.rs" ]; then
+                continue
+            fi
             awk -v m="$mod" '
                 { buf = buf " " $0 }
                 END {

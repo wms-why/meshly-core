@@ -24,7 +24,7 @@ pub const FILE_NAME: &str = "client.toml";
 
 /// Directory holding the user-level config: `<config_dir>/meshly`.
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|base| base.join(meshly_core_common::CONFIG_DIR_NAME))
+    dirs::config_dir().map(|base| base.join(meshly_core_proto::CONFIG_DIR_NAME))
 }
 
 /// `<config_dir>/meshly/client.toml`, the second candidate.
@@ -160,7 +160,7 @@ mod tests {
     /// control plane, so a freshly written template runs immediately.
     #[test]
     fn template_parses_as_an_empty_client_config() {
-        let cfg: meshly_core_common::config::ClientConfig = toml::from_str(TEMPLATE).unwrap();
+        let cfg: meshly_core_config::config::ClientConfig = toml::from_str(TEMPLATE).unwrap();
         assert!(cfg.server_node_id.is_none());
         assert!(cfg.group_token.is_none());
         assert!(cfg.join.is_empty());

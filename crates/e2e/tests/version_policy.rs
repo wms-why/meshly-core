@@ -4,7 +4,7 @@
 //! independently:
 //!
 //! - The **library line** — `[workspace.package].version`, currently `0.1.0`.
-//!   It is what an embedder links against: `meshly-core-common` and the
+//!   It is what an embedder links against: `meshly-core-proto`, `meshly-core-config`, `meshly-core-update` and the
 //!   internal test crates inherit it, and a change to it is a change to the
 //!   embeddable API.
 //! - The **release line** — the version of the two published binaries,
@@ -74,8 +74,10 @@ fn workspace_version() -> String {
 }
 
 /// The crates that embedders link against: they inherit the library line.
-const LIBRARY_CRATES: [&str; 3] = [
-    "crates/common/Cargo.toml",
+const LIBRARY_CRATES: [&str; 5] = [
+    "crates/proto/Cargo.toml",
+    "crates/config/Cargo.toml",
+    "crates/update/Cargo.toml",
     "crates/e2e/Cargo.toml",
     "crates/test-support/Cargo.toml",
 ];

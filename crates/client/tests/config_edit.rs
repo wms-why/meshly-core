@@ -28,10 +28,10 @@ use meshly_core_client::{
     run_with_config_edit_commands_and_address_lookup,
     run_with_config_edit_commands_and_address_lookup_with_timeout,
 };
-use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
-use meshly_core_common::config::{ClientConfig, CommonConfig};
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_control;
+use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_config::config::{ClientConfig, CommonConfig};
+use meshly_core_proto::protocol::{
     CAPABILITY_DISCOVER, ConfigEditResult, DiscoverOk, Frame, HelloOk, PeerInfo,
 };
 

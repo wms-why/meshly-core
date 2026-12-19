@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use meshly_core_common::admin::{
+use crate::admin_contract::{
     AdminCommandRequest, AdminPolicyBundle, RevocationKind, RevocationRequest, sign_request,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -83,16 +83,16 @@ fn sign_headers(
         bail!("--signing-key requires --server-id");
     };
     let key_hex = read_secret(key)?;
-    let signing_key = meshly_core_common::admin::parse_signing_key_hex(&key_hex)
+    let signing_key = crate::admin_contract::parse_signing_key_hex(&key_hex)
         .context("parse --signing-key")?;
     let key_id = match &target.key_id {
         Some(raw) => Some(
-            raw.parse::<meshly_core_common::keyset::KeyId>()
+            raw.parse::<meshly_core_proto::keyset::KeyId>()
                 .context("parse --key-id")?,
         ),
         None => None,
     };
-    let timestamp = meshly_core_common::admin::now_secs();
+    let timestamp = crate::admin_contract::now_secs();
     let nonce = format!("{:032x}", rand::random::<u128>());
     let signature = sign_request(
         &signing_key,
@@ -106,18 +106,18 @@ fn sign_headers(
     let mut headers = vec![
         format!(
             "{}: {timestamp}",
-            meshly_core_common::admin::HEADER_TIMESTAMP
+            crate::admin_contract::HEADER_TIMESTAMP
         ),
-        format!("{}: {nonce}", meshly_core_common::admin::HEADER_NONCE),
+        format!("{}: {nonce}", crate::admin_contract::HEADER_NONCE),
         format!(
             "{}: {signature}",
-            meshly_core_common::admin::HEADER_SIGNATURE
+            crate::admin_contract::HEADER_SIGNATURE
         ),
     ];
     if let Some(kid) = key_id {
         headers.push(format!(
             "{}: {kid}",
-            meshly_core_common::admin::HEADER_KEY_ID
+            crate::admin_contract::HEADER_KEY_ID
         ));
     }
     Ok(Some(headers))

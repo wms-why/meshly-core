@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
-use meshly_core_common::policy::CapabilitySet;
-use meshly_core_common::protocol::ConfigEditState;
+use crate::policy_model::CapabilitySet;
+use meshly_core_proto::protocol::ConfigEditState;
 use tokio_util::sync::CancellationToken;
 
 use crate::policy::SessionAuth;
@@ -47,7 +47,7 @@ pub struct SessionCore {
     /// provider handlers accept one data stream per connection, so the server
     /// must not pool them.
     ///
-    /// [`CAPABILITY_MULTI_STREAM`]: meshly_core_common::protocol::CAPABILITY_MULTI_STREAM
+    /// [`CAPABILITY_MULTI_STREAM`]: meshly_core_proto::protocol::CAPABILITY_MULTI_STREAM
     pub supports_multi_stream: bool,
 }
 

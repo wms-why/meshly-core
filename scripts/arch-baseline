@@ -17,32 +17,32 @@
 # is listed here with the size it had when the ratchet was installed.
 cap-file-lines 1500
 cap-impl-lines 600
-over-file-lines 3736 crates/common/src/config/client.rs
-over-file-lines 2858 crates/common/src/config/server.rs
+over-file-lines 3736 crates/config/src/config/client.rs
+over-file-lines 2858 crates/server/src/server_config.rs
 over-file-lines 2693 crates/client/src/lib.rs
 over-file-lines 2436 crates/server/src/http.rs
 over-file-lines 2360 crates/client/src/status.rs
-over-file-lines 2088 crates/common/src/discovery.rs
-over-file-lines 2083 crates/common/src/update.rs
+over-file-lines 2088 crates/proto/src/discovery.rs
+over-file-lines 2083 crates/update/src/lib.rs
 over-file-lines 1815 crates/server/tests/admin.rs
 over-file-lines 1665 crates/client/src/static_http.rs
 over-file-lines 1660 crates/e2e/tests/account_engine.rs
-over-file-lines 1613 crates/common/src/protocol.rs
+over-file-lines 1613 crates/proto/src/protocol.rs
 over-file-lines 1574 crates/client/src/control_client.rs
-over-file-lines 1522 crates/common/src/license.rs
+over-file-lines 1522 crates/server/src/license_file.rs
 over-impl-lines 818 crates/server/src/control.rs impl ControlHandler
 over-impl-lines 787 crates/server/src/admin.rs impl AdminServer
 
 # --- R8 one implementation per invariant ------------------------------------
 # The home is the only file allowed to define the helper. `allow` lines are the
 # copies still waiting to be folded into it.
-home node-id crates/common/src/identity.rs
+home node-id crates/proto/src/identity.rs
 allow node-id crates/server/src/identity.rs
 allow node-id crates/server/src/admin.rs
 allow node-id crates/client/src/lib.rs
-home public-uuid crates/common/src/uuid.rs
-home service-name crates/common/src/alpn.rs
-home invite-codec crates/common/src/invite.rs
+home public-uuid crates/proto/src/uuid.rs
+home service-name crates/proto/src/alpn.rs
+home invite-codec crates/proto/src/invite.rs
 
 # --- R9 public API surface --------------------------------------------------
 # Engine entry points in `meshly_core_client`, and `#[doc(hidden)]` items in any
@@ -53,12 +53,11 @@ max-doc-hidden 20
 # --- R11 module ownership ---------------------------------------------------
 # A module in a shared crate with a single production consumer belongs to that
 # consumer, not to the shared crate.
-shared-crate crates/common
-single-consumer admin
+shared-crate crates/proto
+shared-crate crates/config
+shared-crate crates/update
 single-consumer io
 single-consumer keyset
-single-consumer license
-single-consumer net
 single-consumer policy
 # Out-of-tree consumers the gate cannot see. Declaring one is a claim, not a
 # workaround: it must name a repository that really links the shared crate.

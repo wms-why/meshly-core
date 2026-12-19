@@ -24,10 +24,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::{alpn_data, alpn_for_service};
-use meshly_core_common::handshake::{HandshakeError, client_hmac_handshake};
-use meshly_core_common::protocol::Frame;
-use meshly_core_common::tunnel::{BiStream, bridge};
+use meshly_core_proto::alpn::{alpn_data, alpn_for_service};
+use meshly_core_proto::handshake::{HandshakeError, client_hmac_handshake};
+use meshly_core_proto::protocol::Frame;
+use meshly_core_proto::tunnel::{BiStream, bridge};
 
 use crate::control_client::GroupControl;
 use crate::server_addr::ServerAddrCell;
@@ -531,7 +531,7 @@ pub struct RelayPolicyError {
 
 /// Whether this dial error is a policy/auth refusal (non-retryable).
 pub fn is_non_retryable_relay_error(e: &anyhow::Error) -> bool {
-    use meshly_core_common::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
+    use meshly_core_proto::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
     e.downcast_ref::<RelayPolicyError>().is_some_and(|err| {
         matches!(
             err.code,
@@ -595,7 +595,7 @@ pub async fn dial_direct(
     // Run the HMAC handshake on the same bi-stream we will bridge, so
     // we do not need a second stream and do not leak an unauthenticated
     // one into the provider's handler. `client_hmac_handshake` is the exact
-    // mirror of the provider half (see `meshly_core_common::handshake`).
+    // mirror of the provider half (see `meshly_core_proto::handshake`).
     let (mut send, mut recv) = conn.open_bi().await?;
     client_hmac_handshake(&mut send, &mut recv, &service_name, &shared_secret)
         .await
@@ -660,7 +660,7 @@ pub async fn dial_relay(
     Frame::DataOpen {
         target_service: state.spec.name.clone(),
         target_provider: provider_id.to_string(),
-        consumer_node_id: meshly_core_common::canonical_node_id(
+        consumer_node_id: meshly_core_proto::canonical_node_id(
             &state.endpoint.secret_key().public(),
         ),
         proof: [0u8; 32],
@@ -707,7 +707,7 @@ fn relay_handshake_error(e: HandshakeError) -> anyhow::Error {
 }
 
 fn relay_refusal(code: u8, reason: &str) -> RelayPolicyError {
-    use meshly_core_common::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
+    use meshly_core_proto::protocol::{AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED};
     let message = match code {
         AUTH_ERR_AUTH_REQUIRED => {
             "relay requires sign-in (run 'meshly-core-client login')".to_string()
@@ -906,12 +906,12 @@ mod tests {
     }
 
     fn server_addr_cell(addr: EndpointAddr) -> Arc<ServerAddrCell> {
-        use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
+        use meshly_core_config::config::{ResolvedServerTarget, ServerTargetMode};
         ServerAddrCell::new(
             ResolvedServerTarget {
                 mode: ServerTargetMode::SelfHosted,
                 url: None,
-                node_id: Some(meshly_core_common::canonical_node_id(&addr.id)),
+                node_id: Some(meshly_core_proto::canonical_node_id(&addr.id)),
                 region: None,
                 addrs: Vec::new(),
                 relay_url: None,

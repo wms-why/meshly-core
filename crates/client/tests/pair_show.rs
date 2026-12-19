@@ -2,8 +2,8 @@
 //! needs no process or QR renderer.
 
 use meshly_core_client::pair::invite_for_published_service;
-use meshly_core_common::config::ClientConfig;
-use meshly_core_common::invite::{InviteKind, decode_invite, encode};
+use meshly_core_config::config::ClientConfig;
+use meshly_core_proto::invite::{InviteKind, decode_invite, encode};
 
 const SERVER: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
 

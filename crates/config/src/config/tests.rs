@@ -1,15 +1,10 @@
-//! TOML backwards-compatibility guards.
+//! TOML backwards-compatibility guards for client configs.
 //!
-//! Every config file this repo ships — `examples/` — has to keep
-//! loading under the split between [`ClientConfig`] and [`ServerConfig`]. These
-//! tests read the real files rather than literal copies, so a new example is
-//! covered the moment it lands.
+//! Every client config file in `examples/` has to keep loading.
 
 use super::ClientConfig;
-#[cfg(feature = "server-config")]
-use super::ServerConfig;
 
-/// Repository root: `CARGO_MANIFEST_DIR` is `crates/common`.
+/// Repository root: `CARGO_MANIFEST_DIR` is `crates/config`.
 fn repo_path(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -83,35 +78,4 @@ fn every_example_client_toml_validates() {
         cfg.validate()
             .unwrap_or_else(|e| panic!("{name} must validate: {e}"));
     }
-}
-
-#[cfg(feature = "server-config")]
-#[test]
-fn example_server_toml_parses_and_validates() {
-    let text = read("examples/server.toml");
-    let cfg: ServerConfig =
-        toml::from_str(&text).expect("examples/server.toml must parse as ServerConfig");
-    assert_eq!(cfg.groups.len(), 1);
-    assert!(cfg.http.is_some());
-    cfg.validate()
-        .expect("examples/server.toml must validate");
-}
-
-/// The two roles are disjoint for real files, not just for hand-written
-/// snippets: a client example is not a `ServerConfig` and vice versa.
-#[cfg(feature = "server-config")]
-#[test]
-fn shipped_examples_are_rejected_by_the_other_role() {
-    for name in client_examples() {
-        let text = read(&format!("examples/{name}"));
-        assert!(
-            toml::from_str::<ServerConfig>(&text).is_err(),
-            "{name} must not deserialize into ServerConfig"
-        );
-    }
-    let rel = "examples/server.toml";
-    assert!(
-        toml::from_str::<ClientConfig>(&read(rel)).is_err(),
-        "{rel} must not deserialize into ClientConfig"
-    );
 }

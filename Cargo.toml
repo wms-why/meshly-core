@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/common",
+    "crates/proto",
+    "crates/config",
+    "crates/update",
     "crates/server",
     "crates/client",
     "crates/test-support",
@@ -10,7 +12,8 @@ members = [
 
 [workspace.package]
 # The **library line**: the version of the crates an embedder links against
-# (`meshly-core-common` and the internal test crates inherit it). It moves
+# (`meshly-core-proto`, `meshly-core-config`, `meshly-core-update` and the
+# internal test crates inherit it). It moves
 # when the embeddable API moves.
 #
 # The **release line** is a different number and lives in the two binary
@@ -84,14 +87,14 @@ http-body-util = "0.1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pemfile = "2"
 
-# Self-update (crates/common/src/update.rs)
+# Self-update (crates/update/src/lib.rs)
 #
 # `reqwest` is already in the tree via iroh; declaring it explicitly keeps the
 # update engine from depending on whatever feature set iroh happens to enable.
 # `rustls-no-provider` (not `rustls`) so reqwest does not pull in `aws-lc-rs`:
 # iroh already builds the `ring` provider, and a second C/CMake TLS stack would
 # follow the release matrix (musl, aarch64-cross, MSVC) into every build.
-# `crates/common/src/update.rs` installs that provider before building a client.
+# `crates/update/src/lib.rs` installs that provider before building a client.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 semver = "1"
@@ -113,7 +116,9 @@ qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 dashmap = "6"
 
 # Internal
-meshly-core-common = { path = "crates/common" }
+meshly-core-proto = { path = "crates/proto" }
+meshly-core-config = { path = "crates/config" }
+meshly-core-update = { path = "crates/update" }
 meshly-core-server = { path = "crates/server" }
 meshly-core-client = { path = "crates/client" }
 meshly-core-test-support = { path = "crates/test-support" }

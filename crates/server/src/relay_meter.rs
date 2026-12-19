@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use iroh::EndpointId;
-use meshly_core_common::identity::canonical_node_id;
+use meshly_core_proto::identity::canonical_node_id;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Declared capacity of active relay streams. The same bound gates the relay

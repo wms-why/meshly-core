@@ -14,9 +14,9 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId};
 use tempfile::tempdir;
 
-use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::group::derive_data_key;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_for_service;
+use meshly_core_proto::group::derive_data_key;
+use meshly_core_proto::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_OK, AuthErr, AuthNonce, AuthOk, AuthProof, Frame, compute_proof,
 };
 

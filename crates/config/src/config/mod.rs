@@ -1,17 +1,7 @@
 //! Configuration schema and validation.
 //!
-//! One TOML file per process, one Rust type per role: [`ServerConfig`] for
-//! `server.toml` and [`ClientConfig`] for `client.toml`. The split is enforced
-//! by serde, not by a runtime guess — both types carry
-//! `#[serde(deny_unknown_fields)]`, so a file that mixes the two roles fails to
-//! parse instead of being classified by which sections happen to be present.
-//! The TOML surface is unchanged: every key and default is one the flattened
-//! schema accepted, so existing config files keep loading.
-//!
-//! [`client`] holds the provider and consumer tables, [`server`] the group
-//! registry plus the policy/licence/admin/ingress plane, and this module the
-//! pieces they share. Everything public is re-exported here, so
-//! `meshly_core_common::config::<Type>` stays the one import path.
+//! Shared config base plus the client schema: [`ClientConfig`] for
+//! `client.toml`. The server schema lives in `meshly-core-server`.
 
 use std::path::PathBuf;
 
@@ -19,19 +9,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod client;
-#[cfg(feature = "server-config")]
-pub mod server;
 
 pub use client::{
     ClientConfig, ConsumeConfig, ExposeConfig, JoinGroupConfig, ReconnectConfig,
     ResolvedServerTarget, ServerTargetConfig, ServerTargetMode, SshExposeConfig, SshForwardConfig,
     StaticConfig,
-};
-#[cfg(feature = "server-config")]
-pub use server::{
-    AdminConfig, AuthConfig, AuthMode, GroupConfig, GroupsPolicyConfig, HeartbeatConfig,
-    HttpConfig, LicenseConfig, PolicyConfig, PublishPolicyConfig, PublishPolicySection,
-    QuotaConfig, RelayConfig, RelayRateOverride, ServerConfig, VerifyingKeyConfig,
 };
 
 /// Common fields (logging, identity).
@@ -68,7 +50,7 @@ fn default_log_level() -> String {
 }
 
 /// Placeholder printed instead of any secret in `Debug` output.
-pub(crate) const REDACTED: &str = "<redacted>";
+pub const REDACTED: &str = "<redacted>";
 
 /// Local name reported for a legacy `group_token` config, which has no group
 /// name of its own.
@@ -114,10 +96,10 @@ impl GroupCredential {
     }
 
     /// The identifier presented in `Hello.group_token`.
-    pub fn scope_key(&self) -> Result<String, crate::group::GroupError> {
+    pub fn scope_key(&self) -> Result<String, meshly_core_proto::group::GroupError> {
         match self {
             GroupCredential::Derived { name, password } => {
-                crate::group::derive_scope_key(name, password)
+                meshly_core_proto::group::derive_scope_key(name, password)
             }
             GroupCredential::Legacy { token } => Ok(token.clone()),
         }
@@ -127,7 +109,7 @@ impl GroupCredential {
     pub fn data_key(&self) -> Option<[u8; 32]> {
         match self {
             GroupCredential::Derived { name, password } => {
-                crate::group::derive_data_key(name, password).ok()
+                meshly_core_proto::group::derive_data_key(name, password).ok()
             }
             GroupCredential::Legacy { .. } => None,
         }

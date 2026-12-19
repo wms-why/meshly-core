@@ -22,16 +22,14 @@ use meshly_core_client::{
     run_with_address_lookup, run_with_auth_and_address_lookup,
     run_with_auth_discovery_options_and_address_lookup,
 };
-use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
-use meshly_core_common::config::{
-    AuthMode, ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, GroupsPolicyConfig,
-    ServerTargetConfig,
-};
-use meshly_core_common::group::{account_group_scope, derive_account_data_key};
-use meshly_core_common::handshake::{HandshakeError, client_hmac_handshake};
-use meshly_core_common::keyset::KeySet;
-use meshly_core_common::protocol::AUTH_ERR_BAD_PROOF;
+use meshly_core_proto::alpn::alpn_for_service;
+use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_server::server_config::{AuthMode, GroupsPolicyConfig};
+use meshly_core_config::config::{ClientConfig, CommonConfig, ConsumeConfig, ExposeConfig, ServerTargetConfig};
+use meshly_core_proto::group::{account_group_scope, derive_account_data_key};
+use meshly_core_proto::handshake::{HandshakeError, client_hmac_handshake};
+use meshly_core_proto::keyset::KeySet;
+use meshly_core_proto::protocol::AUTH_ERR_BAD_PROOF;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
@@ -160,7 +158,7 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
     let server_dir = tempdir().unwrap();
     let (server, router) = meshly_core_test_support::test_provider_in_lookup(
         server_dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         handler,
         lookup.clone(),
     )
@@ -288,7 +286,7 @@ async fn spawn_required_auth_server(
     });
     let (server, router) = meshly_core_test_support::test_provider_in_lookup(
         server_dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         handler,
         lookup,
     )

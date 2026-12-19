@@ -6,17 +6,17 @@
 
 use std::path::Path;
 
-use meshly_core_common::config_edit::{
+use meshly_core_proto::config_edit::{
     CAPABILITY_CONFIG_EDIT, CONFIG_EDIT_FORWARD_TIMEOUT_MS, CONFIG_EDIT_MAX_OPS,
     CONFIG_EDIT_MAX_PAYLOAD_BYTES, CONFIG_EDIT_MAX_REQUEST_ID_LEN, CONFIG_EDIT_RATE_LIMIT_REQUESTS,
     CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS, CONFIG_EDIT_SCHEMA_VERSION, ConfigEditErrorKind,
 };
-use meshly_core_common::keyset::{KeyId, MAX_KEY_ID_LEN, MIN_KEY_ID_LEN};
-use meshly_core_common::protocol::{
+use meshly_core_proto::keyset::{KeyId, MAX_KEY_ID_LEN, MIN_KEY_ID_LEN};
+use meshly_core_proto::protocol::{
     CONTROL_CONFIG_EDIT, CONTROL_CONFIG_EDIT_REQUEST, CONTROL_CONFIG_EDIT_RESPONSE,
     CONTROL_CONFIG_EDIT_RESULT, CONTROL_CONFIG_EDIT_STATE,
 };
-use meshly_core_common::{RESERVED_SERVICE_NAMES, normalize_node_id, validate_service_name};
+use meshly_core_proto::{RESERVED_SERVICE_NAMES, normalize_node_id, validate_service_name};
 use serde_json::Value;
 
 fn fixture(name: &str) -> Value {
@@ -140,8 +140,7 @@ fn key_rotation_contract_fixture() {
         "allowed-only-with-configured-legacy-key"
     );
     assert_eq!(doc["adminRequest"]["signedMessageUnchanged"], true);
-    #[cfg(feature = "admin")]
-    assert_eq!(meshly_core_common::admin::HEADER_KEY_ID, "x-meshly-key-id");
+    assert_eq!(meshly_core_server::admin_contract::HEADER_KEY_ID, "x-meshly-key-id");
 
     for ok in ["a", "0", "active-2025", "retiring.key_1"] {
         assert!(KeyId::new(ok).is_ok(), "{ok:?}");

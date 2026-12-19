@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use iroh::{EndpointId, SecretKey};
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::{Credential, GroupId};
-use meshly_core_common::identity::canonical_node_id;
-use meshly_core_common::policy::{CapabilitySet, DenyReason};
-use meshly_core_common::protocol::{ConfigEditState, PeerInfo};
+use crate::server_config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::group::{Credential, GroupId};
+use meshly_core_proto::identity::canonical_node_id;
+use crate::policy_model::{CapabilitySet, DenyReason};
+use meshly_core_proto::protocol::{ConfigEditState, PeerInfo};
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::clock::unix_now;
@@ -417,8 +417,8 @@ pub fn load_identity(
     identity_path: Option<&std::path::Path>,
 ) -> anyhow::Result<(SecretKey, String)> {
     let (key, paths) = match identity_path {
-        Some(p) => meshly_core_common::load_or_generate_at(p)?,
-        None => meshly_core_common::load_or_generate()?,
+        Some(p) => meshly_core_proto::load_or_generate_at(p)?,
+        None => meshly_core_proto::load_or_generate()?,
     };
     let node_id = canonical_node_id(&key.public());
     tracing::info!(node_id = %node_id, identity = %paths.key_file.display(),
@@ -434,7 +434,7 @@ mod tests {
     use crate::audit::AuditLog;
     use crate::clock::unix_now;
     use crate::revocations::MAX_REVOCATION_ENTRIES;
-    use meshly_core_common::config::GroupConfig;
+    use crate::server_config::GroupConfig;
 
     fn state_with_static_group() -> Arc<ServerState> {
         ServerState::new(

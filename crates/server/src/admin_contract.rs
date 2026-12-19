@@ -37,9 +37,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::PublishPolicyConfig;
-use crate::keyset::{KeyId, KeyIdError, KeySelectionError, KeySet};
-use crate::policy::Policy;
+use crate::server_config::PublishPolicyConfig;
+use meshly_core_proto::keyset::{KeyId, KeyIdError, KeySelectionError, KeySet};
+use crate::policy_model::Policy;
 
 /// Header carrying the request timestamp (decimal Unix seconds).
 pub const HEADER_TIMESTAMP: &str = "x-meshly-timestamp";
@@ -92,8 +92,8 @@ pub enum AdminAuthError {
 // Key parsing lives in the unconditional `auth` module (`server.toml`
 // validation needs it without the admin contract, so `admin` depends on
 // `server-config` and not the other way round). Re-exported here so
-// `meshly_core_common::admin::parse_*_key_hex` stays the import path.
-pub use crate::auth::{Ed25519KeyError, parse_signing_key_hex, parse_verifying_key_hex};
+// `crate::admin_contract::parse_*_key_hex` stays the import path.
+pub use meshly_core_proto::auth::{Ed25519KeyError, parse_signing_key_hex, parse_verifying_key_hex};
 
 /// Whether a nonce is acceptable: 1..=64 printable ASCII, no whitespace.
 pub fn validate_nonce(nonce: &str) -> Result<(), AdminAuthError> {
@@ -631,13 +631,13 @@ mod tests {
         keys.insert(
             kid("active-1"),
             active.verifying_key(),
-            crate::keyset::KeyStatus::Active,
+            meshly_core_proto::keyset::KeyStatus::Active,
         )
         .unwrap();
         keys.insert(
             kid("retiring-1"),
             retiring.verifying_key(),
-            crate::keyset::KeyStatus::Retiring,
+            meshly_core_proto::keyset::KeyStatus::Retiring,
         )
         .unwrap();
         (active, retiring, keys)

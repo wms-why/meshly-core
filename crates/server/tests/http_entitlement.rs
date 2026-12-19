@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use iroh::Endpoint;
 use iroh::endpoint::presets;
-use meshly_core_common::group::Credential;
-use meshly_core_common::config::{GroupsPolicyConfig, HttpConfig, ServerConfig};
+use meshly_core_proto::group::Credential;
+use meshly_core_server::server_config::{GroupsPolicyConfig, HttpConfig, ServerConfig};
 use meshly_core_server::http;
 use meshly_core_server::policy::{PolicyEngine, SessionAuth};
 use meshly_core_server::pool::ProviderConnPool;

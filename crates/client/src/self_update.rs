@@ -1,4 +1,4 @@
-//! `meshly-core-client update` — the CLI half of [`meshly_core_common::update`].
+//! `meshly-core-client update` — the CLI half of [`meshly_core_update`].
 //!
 //! All the mechanics (release resolution, verification, atomic replacement) live
 //! in the common crate; this module only decides *whether* to install and
@@ -11,7 +11,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use meshly_core_common::update::{self, Binary, Channel, InstallReport, UpdateOptions, UpdatePlan};
+use meshly_core_update as update;
+use meshly_core_update::{Binary, Channel, InstallReport, UpdateOptions, UpdatePlan};
 
 /// Version of the binary making the request. Embedded at compile time, so it
 /// always describes the code that is actually running.

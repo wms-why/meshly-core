@@ -1,7 +1,7 @@
 //! Shared test infrastructure for meshly-core integration tests.
 //!
 //! Every helper here binds an endpoint with an explicit `identity_path` inside a
-//! `tempfile::tempdir()`. Never call `meshly_core_common::load_or_generate()`
+//! `tempfile::tempdir()`. Never call `meshly_core_proto::load_or_generate()`
 //! (the no-arg variant) from a test: that touches the developer's real
 //! `<config_dir>/meshly/identity.key`.
 //!

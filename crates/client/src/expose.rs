@@ -18,8 +18,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
-use meshly_core_common::tunnel::{BiStream, bridge};
+use meshly_core_proto::handshake::{ServeContext, ServerHandshake, server_handshake};
+use meshly_core_proto::tunnel::{BiStream, bridge};
 
 use crate::provider::{AcceptedSecrets, dial_backend};
 

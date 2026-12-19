@@ -9,7 +9,7 @@
 //! Hygiene rules, enforced at record time rather than by convention:
 //!
 //! - a full `scope_key` never appears (it is replaced by
-//!   [`meshly_core_common::group::redact_scope_key`]),
+//!   [`meshly_core_proto::group::redact_scope_key`]),
 //! - a uuid never appears whole (only its first 8 characters),
 //! - passwords, `data_key`s and `shared_secret`s have no field here at all.
 
@@ -19,9 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use meshly_core_common::group::redact_scope_key;
-use meshly_core_common::policy::DenyReason;
-use meshly_core_common::uuid::redact_public_uuid;
+use meshly_core_proto::group::redact_scope_key;
+use crate::policy_model::DenyReason;
+use meshly_core_proto::uuid::redact_public_uuid;
 
 /// Default ring-buffer size. Enough for a busy hour of denials on a small
 /// server, and bounded so a hostile client cannot grow memory.
@@ -46,7 +46,7 @@ pub struct AuditEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_key_prefix: Option<String>,
     /// First eight characters of a public uuid
-    /// ([`meshly_core_common::uuid::REDACTED_PUBLIC_UUID_CHARS`]).
+    /// ([`meshly_core_proto::uuid::REDACTED_PUBLIC_UUID_CHARS`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid_prefix: Option<String>,
     /// Fixed, non-leaking explanation.
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn secrets_are_redacted_before_storage() {
         let log = AuditLog::new();
-        let derived = meshly_core_common::group::derive_scope_key("home", "pw").unwrap();
+        let derived = meshly_core_proto::group::derive_scope_key("home", "pw").unwrap();
         let legacy = "super-secret-legacy-token";
         let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
 

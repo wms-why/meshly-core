@@ -4,7 +4,7 @@
 //! `crates/client/src/expose.rs`) end-to-end over a real Iroh transport,
 //! built from the `meshly_core_client` library.
 //!
-//! Protocol summary (see `crates/common/src/protocol.rs` for full
+//! Protocol summary (see `crates/proto/src/protocol.rs` for full
 //! details): the consumer sends `AuthHello` first after `open_bi()` to
 //! unblock Quinn's bi-stream handshake (which only progresses on a
 //! write); the server reads the marker, then issues `AuthNonce`. The
@@ -25,8 +25,8 @@ use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_for_service;
+use meshly_core_proto::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame,
     compute_proof,
 };

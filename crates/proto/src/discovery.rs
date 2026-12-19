@@ -29,7 +29,7 @@
 //!
 //! # No HTTP here
 //!
-//! This module never opens a socket. `meshly-core-common` has to keep building
+//! This module never opens a socket. `meshly-core-proto` has to keep building
 //! with `--no-default-features` (no `reqwest`, no TLS), so the HTTP client
 //! lives in `meshly-core-client`'s discovery module; everything it needs to
 //! decide *whether* a fetched document may be used is here.

@@ -14,12 +14,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use meshly_core_client::discovery::DiscoveryOptions;
-use meshly_core_common::config::ClientConfig;
-use meshly_core_common::discovery::{
+use meshly_core_config::config::ClientConfig;
+use meshly_core_proto::discovery::{
     CacheTrustKind, DiscoveryDocument, DiscoveryServerEntry, ServerCache, ServerCacheEntry,
     TrustStatus, now_unix_secs,
 };
-use meshly_core_common::invite::{
+use meshly_core_proto::invite::{
     GroupInvite, INVITE_SCHEMA_VERSION, InvitePayload, ServerInvite, ServiceInvite, encode,
 };
 
@@ -548,7 +548,7 @@ fn server_set_status_and_reset_round_trip() {
     assert_eq!(parsed["mode"], "official");
     assert_eq!(
         parsed["url"],
-        meshly_core_common::defaults::default_server_url()
+        meshly_core_proto::defaults::default_server_url()
     );
     assert!(parsed["declared_node_id"].is_null(), "{parsed}");
 

@@ -7,7 +7,7 @@
 //! * `--group <name>` → `kind = "group"`: the same, plus a `[[join]]` group.
 //!
 //! The codec, the schema and every validation rule live in
-//! [`meshly_core_common::invite`]; this module only decides *what* to put in the
+//! [`meshly_core_proto::invite`]; this module only decides *what* to put in the
 //! payload and *how* to print it. `main.rs` prints the resulting string and
 //! nothing else, which is what makes the output assertable in a test.
 //!
@@ -29,9 +29,9 @@ use std::net::SocketAddr;
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 
-use meshly_core_common::canonical_node_id;
-use meshly_core_common::config::ServerConfig;
-use meshly_core_common::invite::{
+use meshly_core_proto::canonical_node_id;
+use crate::server_config::ServerConfig;
+use meshly_core_proto::invite::{
     self, GroupInvite, INVITE_SCHEMA_VERSION, InvitePayload, ServerInvite,
 };
 
@@ -225,8 +225,8 @@ fn qr_svg(text: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::ServerConfig;
-    use meshly_core_common::invite::decode_invite;
+    use crate::server_config::ServerConfig;
+    use meshly_core_proto::invite::decode_invite;
 
     const CONFIG: &str = r#"
 [common.logging]

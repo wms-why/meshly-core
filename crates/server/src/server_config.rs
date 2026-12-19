@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CommonConfig, ConfigError, REDACTED};
-use crate::uuid::{redact_public_uuid, validate_public_uuid};
+use meshly_core_config::config::{CommonConfig, ConfigError, REDACTED};
+use meshly_core_proto::uuid::{redact_public_uuid, validate_public_uuid};
 
 /// Server-side: a configured group.
 ///
@@ -53,7 +53,7 @@ impl GroupConfig {
     /// `validate` rejects those.
     pub fn scope_key(&self) -> Option<String> {
         match (&self.password, &self.group_token) {
-            (Some(password), _) => crate::group::derive_scope_key(&self.name, password).ok(),
+            (Some(password), _) => meshly_core_proto::group::derive_scope_key(&self.name, password).ok(),
             (None, Some(token)) => Some(token.clone()),
             (None, None) => None,
         }
@@ -83,7 +83,7 @@ pub struct GroupsPolicyConfig {
 
 /// Server-side: the local `[policy]` section.
 ///
-/// This is the on-disk form of [`crate::policy::Policy`]: the same shape a
+/// This is the on-disk form of [`crate::policy_model::Policy`]: the same shape a
 /// remote admin bundle carries, so a remote update swaps the data without
 /// changing any call site.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ pub struct VerifyingKeyConfig {
     pub public_key: String,
     /// Whether this key may still sign or only verifies retiring artifacts.
     #[serde(default)]
-    pub status: crate::keyset::KeyStatus,
+    pub status: meshly_core_proto::keyset::KeyStatus,
 }
 
 impl std::fmt::Debug for VerifyingKeyConfig {
@@ -142,7 +142,7 @@ impl std::fmt::Debug for VerifyingKeyConfig {
     }
 }
 
-/// Validate and build a [`crate::keyset::KeySet`] from config fields.
+/// Validate and build a [`meshly_core_proto::keyset::KeySet`] from config fields.
 ///
 /// The legacy single `public_key` becomes the explicit legacy key for objects
 /// without a `kid`; every `verifying_keys` entry is keyed by its `kid`. Errors
@@ -150,17 +150,17 @@ impl std::fmt::Debug for VerifyingKeyConfig {
 fn build_key_set(
     legacy_public_key: Option<&str>,
     entries: &[VerifyingKeyConfig],
-) -> Result<crate::keyset::KeySet, String> {
-    let mut set = crate::keyset::KeySet::new();
+) -> Result<meshly_core_proto::keyset::KeySet, String> {
+    let mut set = meshly_core_proto::keyset::KeySet::new();
     if let Some(hex) = legacy_public_key {
-        let key = crate::auth::parse_verifying_key_hex(hex)
+        let key = meshly_core_proto::auth::parse_verifying_key_hex(hex)
             .map_err(|err| format!("public_key: {err}"))?;
         set.set_legacy_key(key);
     }
     for (idx, entry) in entries.iter().enumerate() {
-        let kid = crate::keyset::KeyId::new(&entry.kid)
+        let kid = meshly_core_proto::keyset::KeyId::new(&entry.kid)
             .map_err(|err| format!("verifying_keys[{idx}].kid {:?}: {err}", entry.kid))?;
-        let key = crate::auth::parse_verifying_key_hex(&entry.public_key).map_err(|err| {
+        let key = meshly_core_proto::auth::parse_verifying_key_hex(&entry.public_key).map_err(|err| {
             format!(
                 "verifying_keys[{idx}].public_key (kid {:?}): {err}",
                 entry.kid
@@ -183,7 +183,7 @@ pub struct AuthConfig {
     /// `mode = "required"`; validated whenever present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
-    /// Accepted issuer; defaults to [`crate::defaults::DEFAULT_WEB_URL`].
+    /// Accepted issuer; defaults to [`meshly_core_proto::defaults::DEFAULT_WEB_URL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     /// Clock skew for `iat`/`exp`, in seconds (default 300).
@@ -212,7 +212,7 @@ impl AuthConfig {
     pub fn issuer(&self) -> &str {
         self.issuer
             .as_deref()
-            .unwrap_or(crate::auth::DEFAULT_ISSUER)
+            .unwrap_or(meshly_core_proto::auth::DEFAULT_ISSUER)
     }
 
     /// Clock skew clamped to a sane range.
@@ -221,7 +221,7 @@ impl AuthConfig {
     }
 
     /// Resolve and validate the trusted key set.
-    pub fn key_set(&self) -> Result<crate::keyset::KeySet, String> {
+    pub fn key_set(&self) -> Result<meshly_core_proto::keyset::KeySet, String> {
         build_key_set(self.public_key.as_deref(), &self.verifying_keys)
     }
 }
@@ -304,7 +304,7 @@ impl AdminConfig {
     }
 
     /// Resolve and validate the trusted key set.
-    pub fn key_set(&self) -> Result<crate::keyset::KeySet, String> {
+    pub fn key_set(&self) -> Result<meshly_core_proto::keyset::KeySet, String> {
         build_key_set(self.public_key.as_deref(), &self.verifying_keys)
     }
 
@@ -378,8 +378,8 @@ impl PolicyConfig {
     ///
     /// Always guarantees `Capability::Mesh`: a config that omits it (or that
     /// a future remote bundle omits it) still has a working data plane.
-    pub fn to_policy(&self) -> Result<crate::policy::Policy, crate::policy::PolicyError> {
-        use crate::policy::{
+    pub fn to_policy(&self) -> Result<crate::policy_model::Policy, crate::policy_model::PolicyError> {
+        use crate::policy_model::{
             Capability, CapabilitySet, POLICY_SCHEMA_VERSION, Policy, PolicySource,
             PublishAdmission,
         };
@@ -388,7 +388,7 @@ impl PolicyConfig {
             Some(names) => {
                 let mut set: CapabilitySet = names
                     .iter()
-                    .map(|n| Capability::parse(n))
+                    .map(|n| Capability::parse(n).map_err(crate::policy_model::PolicyError::from))
                     .collect::<Result<_, _>>()?;
                 // The data plane is never disableable, even if a config
                 // forgets to list it.
@@ -402,7 +402,7 @@ impl PolicyConfig {
             None | Some("open") => PublishAdmission::Open,
             Some("allowlist") => PublishAdmission::Allowlist,
             Some(other) => {
-                return Err(crate::policy::PolicyError::UnknownAdmission(
+                return Err(crate::policy_model::PolicyError::UnknownAdmission(
                     other.to_string(),
                 ));
             }
@@ -413,7 +413,7 @@ impl PolicyConfig {
             rev: 0,
             source: PolicySource::Local,
             capabilities,
-            quotas: crate::policy::QuotaTable {
+            quotas: crate::policy_model::QuotaTable {
                 max_sessions: self.quotas.max_sessions,
                 publish_max_endpoints: self.quotas.publish_max_endpoints,
                 publish_max_conns: self.quotas.publish_max_conns,
@@ -727,7 +727,7 @@ impl HttpConfig {
                 "{}://{}{}",
                 self.public_url_scheme(),
                 self.base_domain,
-                crate::discovery::WELL_KNOWN_CONTROL_PATH
+                meshly_core_proto::discovery::WELL_KNOWN_CONTROL_PATH
             )
         })
     }
@@ -844,7 +844,7 @@ pub struct ServerConfig {
     /// Offline licence file location (`[license]`).
     ///
     /// Absent means "look in the default location"
-    /// ([`crate::license::default_license_path`]). There is deliberately **no
+    /// ([`crate::license_file::default_license_path`]). There is deliberately **no
     /// `mode` key**: the server mode comes only from a verified licence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<LicenseConfig>,
@@ -953,9 +953,9 @@ impl ServerConfig {
                     )));
                 }
                 (Some(password), None) => {
-                    crate::group::validate_group_name(&g.name)
+                    meshly_core_proto::group::validate_group_name(&g.name)
                         .map_err(|err| v(format!("group {:?}: {err}", g.name)))?;
-                    crate::group::validate_group_password(password)
+                    meshly_core_proto::group::validate_group_password(password)
                         .map_err(|err| v(format!("group {:?}: {err}", g.name)))?;
                 }
                 (None, Some(token)) => {
@@ -965,7 +965,7 @@ impl ServerConfig {
                     if token.is_empty() {
                         return Err(v(format!("group {:?}: group_token is empty", g.name)));
                     }
-                    if crate::group::has_derived_scope_prefix(token) {
+                    if meshly_core_proto::group::has_derived_scope_prefix(token) {
                         return Err(v(format!(
                             "group {:?}: legacy group_token must not start with `g1:` \
                              (that prefix is reserved for derived scope keys)",
@@ -994,7 +994,7 @@ impl ServerConfig {
         if let Some(policy) = &self.policy {
             if let Some(names) = &policy.capabilities {
                 for name in names {
-                    crate::policy::Capability::parse(name)
+                    crate::policy_model::Capability::parse(name)
                         .map_err(|err| v(format!("policy.capabilities: {err}")))?;
                 }
             }
@@ -1110,7 +1110,7 @@ impl ServerConfig {
             .iter()
             .enumerate()
         {
-            let id = crate::endpoint::parse_endpoint_id(&ov.node_id).ok_or_else(|| {
+            let id = meshly_core_proto::endpoint::parse_endpoint_id(&ov.node_id).ok_or_else(|| {
                 v(format!(
                     "relay.rate_override[{}].node_id {:?} is not a valid EndpointID \
                      (expected 64-char hex or unpadded base32)",
@@ -1201,10 +1201,10 @@ impl ServerConfig {
             // `[server] url`-only client work, so a field that would not
             // reach the document (because a hosted payload is authoritative)
             // is rejected rather than ignored.
-            crate::discovery::validate_server_id(http.server_id())
+            meshly_core_proto::discovery::validate_server_id(http.server_id())
                 .map_err(|err| v(format!("[http].server_id: {err}")))?;
             if let Some(region) = &http.region {
-                crate::discovery::validate_region_tag(region)
+                meshly_core_proto::discovery::validate_region_tag(region)
                     .map_err(|reason| v(format!("[http].region {region:?}: {reason}")))?;
             }
             for addr in &http.public_addrs {
@@ -1221,7 +1221,7 @@ impl ServerConfig {
                 }
             }
             if let Some(relay) = &http.relay_url {
-                crate::discovery::validate_relay_url(relay)
+                meshly_core_proto::discovery::validate_relay_url(relay)
                     .map_err(|reason| v(format!("[http].relay_url: {reason}")))?;
             }
             if let Some(path) = &http.discovery_payload_path {
@@ -1257,7 +1257,7 @@ impl ServerConfig {
                         )));
                     }
                     Ok(bytes) => {
-                        crate::discovery::DiscoveryDocument::from_slice(&bytes).map_err(|err| {
+                        meshly_core_proto::discovery::DiscoveryDocument::from_slice(&bytes).map_err(|err| {
                             v(format!(
                                 "[http].discovery_payload_path {}: {err}",
                                 path.display()
@@ -1278,7 +1278,7 @@ impl ServerConfig {
                 return Err(v(format!("publish[{idx}]: duplicate uuid {:?}", row.uuid)));
             }
             if let Some(provider) = &row.provider
-                && crate::endpoint::parse_endpoint_id(provider).is_none()
+                && meshly_core_proto::endpoint::parse_endpoint_id(provider).is_none()
             {
                 return Err(v(format!(
                     "publish[{idx}].provider {:?} is not a valid EndpointID \
@@ -2123,7 +2123,7 @@ client_ca_pem = "{path}"
         let good = dir.path().join("ca.pem");
         std::fs::write(
             &good,
-            include_str!("../../../server/assets/cloudflare-origin-pull-ca.pem"),
+            include_str!("../assets/cloudflare-origin-pull-ca.pem"),
         )
         .unwrap();
         let cfg_str = server_with(&format!(
@@ -2260,15 +2260,15 @@ password = "work-pw"
         );
         assert_eq!(
             cfg.groups[0].scope_key().unwrap(),
-            meshly_core_common_group_derive("home", "home-pw")
+            group_derive_scope_key("home", "home-pw")
         );
         assert!(!cfg.groups[0].is_legacy());
     }
 
     /// Local copy of the expected derivation, to keep this test independent
     /// of the helper it is checking.
-    fn meshly_core_common_group_derive(name: &str, password: &str) -> String {
-        crate::group::derive_scope_key(name, password).unwrap()
+    fn group_derive_scope_key(name: &str, password: &str) -> String {
+        meshly_core_proto::group::derive_scope_key(name, password).unwrap()
     }
 
     #[test]
@@ -2373,7 +2373,7 @@ audit_retention_days = 30
 
     #[test]
     fn policy_section_parses_and_converts_to_a_policy_document() {
-        use crate::policy::{Capability, PublishAdmission};
+        use crate::policy_model::{Capability, PublishAdmission};
 
         let cfg = ServerConfig::load_from_str(POLICY_SERVER).unwrap();
         let policy = cfg
@@ -2382,9 +2382,9 @@ audit_retention_days = 30
             .expect("policy present")
             .to_policy()
             .unwrap();
-        assert_eq!(policy.schema_version, crate::policy::POLICY_SCHEMA_VERSION);
+        assert_eq!(policy.schema_version, crate::policy_model::POLICY_SCHEMA_VERSION);
         assert_eq!(policy.rev, 0);
-        assert_eq!(policy.source, crate::policy::PolicySource::Local);
+        assert_eq!(policy.source, crate::policy_model::PolicySource::Local);
         assert_eq!(policy.publish_admission, PublishAdmission::Allowlist);
         assert!(policy.capabilities.contains(Capability::Mesh));
         assert!(policy.capabilities.contains(Capability::Relay));
@@ -2413,13 +2413,13 @@ admission = "open"
         let policy = cfg.policy.as_ref().unwrap().to_policy().unwrap();
         assert_eq!(
             policy.capabilities,
-            crate::policy::CapabilitySet::free_defaults()
+            crate::policy_model::CapabilitySet::free_defaults()
         );
         assert_eq!(
             policy.publish_admission,
-            crate::policy::PublishAdmission::Open
+            crate::policy_model::PublishAdmission::Open
         );
-        assert_eq!(policy.quotas, crate::policy::QuotaTable::default());
+        assert_eq!(policy.quotas, crate::policy_model::QuotaTable::default());
     }
 
     #[test]
@@ -2439,13 +2439,13 @@ capabilities = ["publish"]
         assert!(
             policy
                 .capabilities
-                .contains(crate::policy::Capability::Mesh),
+                .contains(crate::policy_model::Capability::Mesh),
             "the data plane is never disableable"
         );
         assert!(
             !policy
                 .capabilities
-                .contains(crate::policy::Capability::Relay)
+                .contains(crate::policy_model::Capability::Relay)
         );
     }
 
@@ -2672,7 +2672,7 @@ mode = "managed"
     }
 
     fn verifying_key_hex(seed: u8) -> String {
-        let signing = crate::auth::parse_signing_key_hex(&hex::encode([seed; 32])).unwrap();
+        let signing = meshly_core_proto::auth::parse_signing_key_hex(&hex::encode([seed; 32])).unwrap();
         hex::encode(signing.verifying_key().to_bytes())
     }
 
@@ -2711,16 +2711,16 @@ status = "retiring"
         assert_eq!(keys.len(), 3);
         assert!(keys.has_legacy_key());
         assert_eq!(
-            keys.get(&crate::keyset::KeyId::new("active-1").unwrap())
+            keys.get(&meshly_core_proto::keyset::KeyId::new("active-1").unwrap())
                 .unwrap()
                 .status,
-            crate::keyset::KeyStatus::Active
+            meshly_core_proto::keyset::KeyStatus::Active
         );
         assert_eq!(
-            keys.get(&crate::keyset::KeyId::new("retiring-1").unwrap())
+            keys.get(&meshly_core_proto::keyset::KeyId::new("retiring-1").unwrap())
                 .unwrap()
                 .status,
-            crate::keyset::KeyStatus::Retiring
+            meshly_core_proto::keyset::KeyStatus::Retiring
         );
     }
 
@@ -2812,9 +2812,9 @@ status = "retiring"
         let keys = cfg.admin.as_ref().unwrap().key_set().unwrap();
         assert_eq!(keys.len(), 2);
         assert!(!keys.has_legacy_key());
-        assert!(keys.lookup(&crate::keyset::KeyId::new("active-1").unwrap()).is_some());
+        assert!(keys.lookup(&meshly_core_proto::keyset::KeyId::new("active-1").unwrap()).is_some());
         assert!(keys
-            .lookup(&crate::keyset::KeyId::new("retiring-1").unwrap())
+            .lookup(&meshly_core_proto::keyset::KeyId::new("retiring-1").unwrap())
             .is_some());
 
         let err = ServerConfig::load_from_str(&format!(

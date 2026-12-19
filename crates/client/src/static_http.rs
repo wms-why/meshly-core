@@ -26,7 +26,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
+use meshly_core_proto::handshake::{ServeContext, ServerHandshake, server_handshake};
 
 use crate::provider::AcceptedSecrets;
 
@@ -36,7 +36,7 @@ pub struct StaticSpec {
     pub name: String,
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
-    /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
+    /// Secrets a peer may prove; see [`meshly_core_proto::handshake::ServeContext`].
     pub accepted_secrets: AcceptedSecrets,
     /// NodeID of the server this client is configured with; the only peer
     /// allowed to use the relay (`AuthRelay`) path.

@@ -11,7 +11,7 @@
 //!
 //! ## What changed when the invite format was unified
 //!
-//! The codec itself now lives in [`meshly_core_common::invite`], because the
+//! The codec itself now lives in [`meshly_core_proto::invite`], because the
 //! server issues invite codes too and the Desktop app has to read them. This
 //! module keeps [`PairingPayload`] as the *service-shaped* face of that codec:
 //! the same six fields the engine and its embedders have always used, encoding
@@ -43,8 +43,8 @@ use std::net::SocketAddr;
 use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use meshly_core_common::config::ClientConfig;
-use meshly_core_common::invite::{
+use meshly_core_config::config::ClientConfig;
+use meshly_core_proto::invite::{
     self, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError, InvitePayload, ServiceInvite,
 };
 
@@ -66,7 +66,7 @@ pub const MAX_PAYLOAD_BYTES: usize = invite::MAX_PAYLOAD_BYTES;
 ///
 /// Re-exported from the invite codec so the rule has one implementation, but
 /// kept on this path for callers that only import this module.
-pub use meshly_core_common::invite::is_loopback_bind;
+pub use meshly_core_proto::invite::is_loopback_bind;
 
 /// Error correction level for generated codes.
 ///
@@ -460,7 +460,7 @@ fn too_large_invite_error(len: usize, max: usize) -> anyhow::Error {
 /// Reject an oversized invite now, with field-level advice, instead of letting
 /// a bare `TooLarge` surface when the caller encodes it.
 fn ensure_payload_fits(payload: &InvitePayload) -> anyhow::Result<()> {
-    meshly_core_common::invite::encode(payload).map_err(|err| match err {
+    meshly_core_proto::invite::encode(payload).map_err(|err| match err {
         InviteError::TooLarge { len, max } => too_large_invite_error(len, max),
         other => anyhow::Error::new(other).context("build pairing payload"),
     })?;
@@ -570,7 +570,7 @@ fn resolved_control_server_node_id(cfg: &ClientConfig) -> anyhow::Result<String>
 fn select_join<'a>(
     cfg: &'a ClientConfig,
     wanted: Option<&str>,
-) -> anyhow::Result<&'a meshly_core_common::config::JoinGroupConfig> {
+) -> anyhow::Result<&'a meshly_core_config::config::JoinGroupConfig> {
     if cfg.join.len() == 1 && wanted.is_none() {
         return Ok(&cfg.join[0]);
     }
@@ -814,8 +814,8 @@ mod tests {
 
     #[test]
     fn a_group_invite_is_not_a_pairing_payload() {
-        let invite = meshly_core_common::invite::InvitePayload::Group(
-            meshly_core_common::invite::GroupInvite {
+        let invite = meshly_core_proto::invite::InvitePayload::Group(
+            meshly_core_proto::invite::GroupInvite {
                 v: INVITE_SCHEMA_VERSION,
                 srv: SERVER.into(),
                 url: None,

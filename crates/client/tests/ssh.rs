@@ -22,8 +22,8 @@ use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
+use meshly_core_proto::alpn::alpn_for_service;
+use meshly_core_config::config::{ResolvedServerTarget, ServerTargetMode};
 
 use meshly_core_client::ServerAddrCell;
 use meshly_core_client::consume;
@@ -137,7 +137,7 @@ fn ssh_forward_state(
             ResolvedServerTarget {
                 mode: ServerTargetMode::SelfHosted,
                 url: None,
-                node_id: Some(meshly_core_common::canonical_node_id(&provider_id)),
+                node_id: Some(meshly_core_proto::canonical_node_id(&provider_id)),
                 region: None,
                 addrs: Vec::new(),
                 relay_url: None,

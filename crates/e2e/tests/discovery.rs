@@ -32,14 +32,12 @@ use meshly_core_client::discovery::DiscoveryOptions;
 use meshly_core_client::{
     CancellationToken, ClientEvent, ControlState, RuntimeSnapshot, run_with_discovery_options,
 };
-use meshly_core_common::config::{
-    ClientConfig, CommonConfig, ExposeConfig, GroupConfig, GroupsPolicyConfig, HttpConfig,
-    JoinGroupConfig, ServerConfig, ServerTargetConfig,
-};
-use meshly_core_common::discovery::{
+use meshly_core_config::config::{ClientConfig, CommonConfig, ExposeConfig, JoinGroupConfig, ServerTargetConfig};
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig, HttpConfig, ServerConfig};
+use meshly_core_proto::discovery::{
     ServerCache, WELL_KNOWN_CONTROL_PATH, normalize_node_id,
 };
-use meshly_core_common::invite::{InvitePayload, decode_invite};
+use meshly_core_proto::invite::{InvitePayload, decode_invite};
 use meshly_core_server::control::{ControlConfig, ControlHandler};
 use meshly_core_server::policy::PolicyEngine;
 use meshly_core_server::pool::ProviderConnPool;
@@ -97,13 +95,13 @@ async fn start_control(lookup: &Arc<MemoryLookup>) -> ControlServer {
     });
     let (endpoint, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         handler,
         lookup.clone(),
     )
     .await
     .expect("spawn the control plane");
-    let node_id = meshly_core_common::canonical_node_id(&endpoint.id());
+    let node_id = meshly_core_proto::canonical_node_id(&endpoint.id());
     ControlServer {
         endpoint,
         router,

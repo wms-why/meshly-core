@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use iroh::EndpointId;
-use meshly_core_common::config::PublishPolicyConfig;
-use meshly_core_common::group::GroupId;
-use meshly_core_common::policy::Decision;
-use meshly_core_common::uuid::{redact_public_uuid, validate_public_uuid};
+use crate::server_config::PublishPolicyConfig;
+use meshly_core_proto::group::GroupId;
+use crate::policy_model::Decision;
+use meshly_core_proto::uuid::{redact_public_uuid, validate_public_uuid};
 
 use crate::publish::{PublishError, PublishTable, PublishedEndpoint};
 use crate::registry::{Group, RegisterError, ServerState};

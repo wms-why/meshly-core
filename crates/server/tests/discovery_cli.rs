@@ -9,9 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use meshly_core_common::discovery::{WELL_KNOWN_CONTROL_PATH, normalize_node_id};
-use meshly_core_common::invite::{InvitePayload, decode_invite};
-use meshly_core_common::parse_endpoint_id;
+use meshly_core_proto::discovery::{WELL_KNOWN_CONTROL_PATH, normalize_node_id};
+use meshly_core_proto::invite::{InvitePayload, decode_invite};
+use meshly_core_proto::parse_endpoint_id;
 use serde_json::Value;
 
 fn binary(args: &[&str], cwd: &Path) -> std::process::Output {
@@ -86,9 +86,9 @@ fn id_quiet_prints_only_the_canonical_node_id() {
     assert!(stderr(&output).is_empty(), "stdout only: {}", stderr(&output));
 
     // It is the identity in the config, not a fresh key.
-    let (secret, _) = meshly_core_common::load_or_generate_at(&dir.path().join("identity.key"))
+    let (secret, _) = meshly_core_proto::load_or_generate_at(&dir.path().join("identity.key"))
         .expect("identity exists");
-    assert_eq!(node_id, meshly_core_common::canonical_node_id(&secret.public()));
+    assert_eq!(node_id, meshly_core_proto::canonical_node_id(&secret.public()));
 }
 
 #[test]

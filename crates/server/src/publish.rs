@@ -10,9 +10,9 @@ use std::collections::HashSet;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use iroh::EndpointId;
-use meshly_core_common::config::PublishPolicyConfig;
-use meshly_core_common::group::GroupId;
-use meshly_core_common::policy::DenyReason;
+use crate::server_config::PublishPolicyConfig;
+use meshly_core_proto::group::GroupId;
+use crate::policy_model::DenyReason;
 
 /// One published public endpoint. `provider_id` is redundant with the
 /// group's `ServiceRecord`; keeping it here lets a lookup answer without

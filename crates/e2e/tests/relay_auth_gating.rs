@@ -16,12 +16,10 @@ use meshly_core_client::{
     ServerAddrCell, dial_stream, is_non_retryable_relay_error,
 };
 use meshly_core_client::{GroupControl, Registration, ServiceRegistration, register_with_server};
-use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::config::{
-    AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig, ResolvedServerTarget,
-    ServerTargetMode,
-};
-use meshly_core_common::protocol::AUTH_ERR_AUTH_REQUIRED;
+use meshly_core_proto::alpn::{alpn_control, alpn_data};
+use meshly_core_server::server_config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
+use meshly_core_config::config::{ResolvedServerTarget, ServerTargetMode};
+use meshly_core_proto::protocol::AUTH_ERR_AUTH_REQUIRED;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
@@ -62,7 +60,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
     policy.set_publish_allowlist(Vec::<PublishPolicyConfig>::new());
     policy.set_auth_config(ServerAuthConfig {
         mode: AuthMode::Required,
-        key_set: meshly_core_common::keyset::KeySet::new(),
+        key_set: meshly_core_proto::keyset::KeySet::new(),
         issuer: "https://meshly.example".into(),
         clock_skew_secs: 300,
     });
@@ -145,7 +143,7 @@ async fn unauthenticated_relay_is_refused_without_retrying() {
             ResolvedServerTarget {
                 mode: ServerTargetMode::SelfHosted,
                 url: None,
-                node_id: Some(meshly_core_common::canonical_node_id(&server.id())),
+                node_id: Some(meshly_core_proto::canonical_node_id(&server.id())),
                 region: None,
                 addrs: Vec::new(),
                 relay_url: None,

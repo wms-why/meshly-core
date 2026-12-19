@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::{
+use crate::server_config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::group::{
     Credential, CredentialKind, GroupId, redact_scope_key,
 };
-use meshly_core_common::identity::canonical_node_id;
-use meshly_core_common::policy::{CapabilitySet, Decision, DenyReason};
-use meshly_core_common::protocol::{
+use meshly_core_proto::identity::canonical_node_id;
+use crate::policy_model::{CapabilitySet, Decision, DenyReason};
+use meshly_core_proto::protocol::{
     CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP,
     ConfigEditState, PeerInfo, PeerServiceInfo,
 };
@@ -750,7 +750,7 @@ impl Registry {
         self.discover_at(
             group,
             unix_now(),
-            meshly_core_common::auth::DEFAULT_CLOCK_SKEW_SECS,
+            meshly_core_proto::auth::DEFAULT_CLOCK_SKEW_SECS,
             revocations,
         )
     }
@@ -936,7 +936,7 @@ impl Group {
         kind: Option<&str>,
         requires_service_secret: bool,
     ) -> Result<Option<ServiceRecord>, RegisterError> {
-        meshly_core_common::alpn::validate_service_name(service)
+        meshly_core_proto::alpn::validate_service_name(service)
             .map_err(|_| RegisterError::BadName)?;
         if !self.services.contains_key(service) && self.services.len() >= MAX_SERVICES_PER_GROUP {
             return Err(RegisterError::Full);

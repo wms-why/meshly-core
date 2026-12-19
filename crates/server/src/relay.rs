@@ -20,7 +20,7 @@
 //! 6. Server performs a bidirectional byte relay between the two
 //!    bi-streams, throttling the **reply** direction
 //!    (provider → consumer) according to
-//!    [`meshly_core_common::tunnel::RateLimitHandle`].
+//!    [`meshly_core_proto::tunnel::RateLimitHandle`].
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,12 +36,12 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::identity::canonical_node_id;
-use meshly_core_common::io::{FRAME_READ_TIMEOUT, read_frame_bounded};
-use meshly_core_common::parse_endpoint_id;
-use meshly_core_common::policy::{Decision, DenyReason};
-use meshly_core_common::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr, Frame};
-use meshly_core_common::tunnel::{RateLimitHandle, bridge_split, new_handle};
+use meshly_core_proto::identity::canonical_node_id;
+use meshly_core_proto::io::{FRAME_READ_TIMEOUT, read_frame_bounded};
+use meshly_core_proto::parse_endpoint_id;
+use crate::policy_model::{Decision, DenyReason};
+use meshly_core_proto::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr, Frame};
+use meshly_core_proto::tunnel::{RateLimitHandle, bridge_split, new_handle};
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{Action, PolicyEngine, deny_reason_to_auth_code};
@@ -260,8 +260,8 @@ impl RelayHandler {
                 // The connection stays open in this loop, so the frame is
                 // delivered cleanly before the stream shuts down.
                 let reason_text = match reason {
-                    meshly_core_common::policy::DenyReason::NotAuthenticated => "sign-in required",
-                    meshly_core_common::policy::DenyReason::NotEntitled => {
+                    crate::policy_model::DenyReason::NotAuthenticated => "sign-in required",
+                    crate::policy_model::DenyReason::NotEntitled => {
                         "account plan does not entitle this capability"
                     }
                     _ => "relay not permitted by server policy",

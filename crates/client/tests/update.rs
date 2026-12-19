@@ -19,7 +19,8 @@ use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use meshly_core_common::update::{self, Binary, Channel, PUBKEY_ENV, UpdateOptions};
+use meshly_core_update as update;
+use meshly_core_update::{Binary, Channel, PUBKEY_ENV, UpdateOptions};
 
 /// Env vars are process-global and several tests here set `MESHLY_UPDATE_PUBKEY`
 /// or `MESHLY_API_BASE_URL`. Serialising this file's tests is far cheaper than

@@ -11,11 +11,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use meshly_core_common::admin::{
+use crate::admin_contract::{
     AdminPolicyBundle, MAX_REVOKED_JTI_HORIZON_SECS, MAX_REVOKED_JTI_LEN, MAX_REVOKED_JTIS,
 };
-use meshly_core_common::policy::PolicySource;
-use meshly_core_common::uuid::validate_public_uuid;
+use crate::policy_model::PolicySource;
+use meshly_core_proto::uuid::validate_public_uuid;
 
 use crate::policy::PolicyEngine;
 use crate::registry::ServerState;
@@ -206,7 +206,7 @@ pub fn validate_bundle(_state: &ServerState, bundle: &AdminPolicyBundle) -> Resu
                 ));
             }
             if let Some(provider) = &row.provider
-                && meshly_core_common::parse_endpoint_id(provider).is_none()
+                && meshly_core_proto::parse_endpoint_id(provider).is_none()
             {
                 return Err(format!(
                     "publish_allowlist[{idx}].provider {:?} is not a valid EndpointID",
@@ -230,7 +230,7 @@ pub fn validate_bundle(_state: &ServerState, bundle: &AdminPolicyBundle) -> Resu
             bundle.revoked_jtis.len()
         ));
     }
-    let now = meshly_core_common::admin::now_secs();
+    let now = crate::admin_contract::now_secs();
     let horizon = now.saturating_add(MAX_REVOKED_JTI_HORIZON_SECS);
     let mut seen_jtis = std::collections::HashSet::new();
     for (idx, entry) in bundle.revoked_jtis.iter().enumerate() {
@@ -292,7 +292,7 @@ pub fn apply_bundle(
     policy.replace(document);
 
     if !bundle.revoked_jtis.is_empty() {
-        let now = meshly_core_common::admin::now_secs();
+        let now = crate::admin_contract::now_secs();
         let mut jtis: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for entry in &bundle.revoked_jtis {
             // Already-expired tokens are not recorded: there is nothing left
@@ -318,10 +318,10 @@ pub fn apply_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::admin::{
+    use crate::admin_contract::{
         AdminCommandRequest, RevocationKind, RevocationRequest, RevokedJtiEntry,
     };
-    use meshly_core_common::policy::Policy;
+    use crate::policy_model::Policy;
 
     fn bundle(rev: u64) -> AdminPolicyBundle {
         let mut policy = Policy::default_free();
@@ -370,7 +370,7 @@ mod tests {
 
         let state = ServerState::new(
             &[],
-            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &crate::server_config::GroupsPolicyConfig::default(),
             &[],
         );
         let policy = PolicyEngine::default_free();
@@ -394,7 +394,7 @@ mod tests {
     fn bundle_validation_rejects_bad_revoked_jtis() {
         let state = ServerState::new(
             &[],
-            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &crate::server_config::GroupsPolicyConfig::default(),
             &[],
         );
         let mut b = bundle(1);
@@ -418,7 +418,7 @@ mod tests {
         }];
         validate_bundle(&state, &b).unwrap();
 
-        let now = meshly_core_common::admin::now_secs();
+        let now = crate::admin_contract::now_secs();
 
         // Duplicate jtis are rejected.
         let mut b = bundle(1);
@@ -481,7 +481,7 @@ mod tests {
         std::fs::write(store.path(), legacy).unwrap();
         let state = ServerState::new(
             &[],
-            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &crate::server_config::GroupsPolicyConfig::default(),
             &[],
         );
         let policy = PolicyEngine::default_free();

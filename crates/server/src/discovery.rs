@@ -31,9 +31,9 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use iroh::EndpointId;
 
-use meshly_core_common::canonical_node_id;
-use meshly_core_common::config::HttpConfig;
-use meshly_core_common::discovery::{
+use meshly_core_proto::canonical_node_id;
+use crate::server_config::HttpConfig;
+use meshly_core_proto::discovery::{
     DISCOVERY_SCHEMA_VERSION, DiscoveryDocument, DiscoveryServerEntry, document_etag, now_unix_secs,
 };
 

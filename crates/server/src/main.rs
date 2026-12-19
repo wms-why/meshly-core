@@ -16,10 +16,11 @@ use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::config::{ConfigError, EXIT_NOT_READY, ServerConfig};
-use meshly_core_common::license::{LicenseState, ServerMode};
-use meshly_core_common::policy::Capability;
+use meshly_core_proto::alpn::{alpn_control, alpn_data};
+use meshly_core_config::config::{ConfigError, EXIT_NOT_READY};
+use meshly_core_server::server_config::{ServerConfig};
+use meshly_core_server::license_file::{LicenseState, ServerMode};
+use meshly_core_server::policy_model::Capability;
 use meshly_core_server::cli::{Cli, Command, CtlAction, LicenseAction, PolicyAction};
 
 #[tokio::main]
@@ -115,7 +116,7 @@ async fn real_main() -> Result<ExitCode> {
     }
 
     // Load config first so we can configure logging + identity in one place.
-    let cfg = meshly_core_common::config::ServerConfig::load(&cli.config)
+    let cfg = meshly_core_server::server_config::ServerConfig::load(&cli.config)
         .with_context(|| format!("load config {}", cli.config.display()))?;
 
     // Logging.
@@ -157,7 +158,7 @@ async fn real_main() -> Result<ExitCode> {
         }
         Some(listeners)
     } else {
-        match admin::AdminListeners::resolve(&meshly_core_common::config::AdminConfig::default()) {
+        match admin::AdminListeners::resolve(&meshly_core_server::server_config::AdminConfig::default()) {
             Ok(listeners) => Some(listeners),
             Err(e) => {
                 warn!(err = %e, "no default admin state directory; local admin disabled");
@@ -217,7 +218,7 @@ async fn real_main() -> Result<ExitCode> {
             relay_overrides = state.relay_rate_overrides_snapshot().len(),
             "relay: rate limiting ENABLED"
         );
-        Some(meshly_core_common::tunnel::new_handle(default_bps))
+        Some(meshly_core_proto::tunnel::new_handle(default_bps))
     } else {
         info!("relay: rate limiting DISABLED at master switch");
         None
@@ -422,7 +423,7 @@ fn resolve_state(cfg: &ServerConfig) -> Arc<registry::ServerState> {
             r.rate_overrides
                 .iter()
                 .filter_map(|o| {
-                    meshly_core_common::parse_endpoint_id(&o.node_id)
+                    meshly_core_proto::parse_endpoint_id(&o.node_id)
                         .map(|id| (id, o.bytes_per_sec))
                 })
                 .collect()
@@ -444,7 +445,7 @@ fn resolve_policy(
     // Local policy: `[policy]` when present, Free standalone otherwise.
     let policy_doc = match cfg.policy.as_ref() {
         Some(local) => local.to_policy().context("resolve [policy]")?,
-        None => meshly_core_common::policy::Policy::default_free(),
+        None => meshly_core_server::policy_model::Policy::default_free(),
     };
     info!(
         rev = policy_doc.rev,
@@ -706,7 +707,7 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
             "POST",
             "/admin/v1/command".into(),
             Some(ctl::command_body(
-                &meshly_core_common::admin::AdminCommandRequest::Kick {
+                &meshly_core_server::admin_contract::AdminCommandRequest::Kick {
                     node_id: node_id.clone(),
                     scope_key: scope_key.clone(),
                 },
@@ -716,7 +717,7 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
             "POST",
             "/admin/v1/command".into(),
             Some(ctl::command_body(
-                &meshly_core_common::admin::AdminCommandRequest::Unpublish { uuid: uuid.clone() },
+                &meshly_core_server::admin_contract::AdminCommandRequest::Unpublish { uuid: uuid.clone() },
             )),
         ),
         CtlAction::SetRelayRate {
@@ -727,7 +728,7 @@ async fn run_ctl(args: &cli::CtlArgs, config_path: &Path) -> Result<ExitCode> {
             "POST",
             "/admin/v1/command".into(),
             Some(ctl::command_body(
-                &meshly_core_common::admin::AdminCommandRequest::SetRelayRate {
+                &meshly_core_server::admin_contract::AdminCommandRequest::SetRelayRate {
                     stream_id: *stream_id,
                     node_id: node_id.clone(),
                     bytes_per_sec: *bytes_per_sec,
@@ -776,7 +777,7 @@ fn resolve_target(
     let admin = cfg.as_ref().and_then(|c| c.admin.clone());
     let socket = socket
         .or_else(|| admin.as_ref().and_then(|a| a.local_socket()))
-        .or_else(|| meshly_core_common::config::AdminConfig::default().local_socket());
+        .or_else(|| meshly_core_server::server_config::AdminConfig::default().local_socket());
     Ok(ctl::CtlTarget {
         socket,
         url,
@@ -787,12 +788,12 @@ fn resolve_target(
     })
 }
 
-fn optional_config(path: &Path) -> Result<Option<meshly_core_common::config::ServerConfig>> {
+fn optional_config(path: &Path) -> Result<Option<meshly_core_server::server_config::ServerConfig>> {
     let is_default = path == Path::new("server.toml");
     if is_default && !path.exists() {
         return Ok(None);
     }
-    let cfg = meshly_core_common::config::ServerConfig::load(path)
+    let cfg = meshly_core_server::server_config::ServerConfig::load(path)
         .with_context(|| format!("load config {}", path.display()))?;
     Ok(Some(cfg))
 }
@@ -814,7 +815,7 @@ fn run_license_command(action: &LicenseAction, config_path: &Path) -> Result<Exi
         override_path
             .cloned()
             .or_else(|| configured_path.clone())
-            .or_else(|| meshly_core_common::default_license_path().ok())
+            .or_else(|| meshly_core_server::license_file::default_license_path().ok())
             .context("no license path: pass --path or set [license].path")
     };
 

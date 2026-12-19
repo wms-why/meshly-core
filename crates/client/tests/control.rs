@@ -12,7 +12,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::protocol::{Frame, HelloOk, RegisterOk, SubscribeOk};
+use meshly_core_proto::protocol::{Frame, HelloOk, RegisterOk, SubscribeOk};
 
 use meshly_core_client::control_client::{
     Registration, ServiceRegistration, register_with_server, subscribe_on,
@@ -48,12 +48,12 @@ async fn subscribe(
     group_token: &str,
     service: &str,
 ) -> anyhow::Result<iroh::EndpointId> {
-    use meshly_core_common::protocol::Hello;
+    use meshly_core_proto::protocol::Hello;
 
     let conn = endpoint
         .connect(
             iroh::EndpointAddr::new(server_node_id),
-            &meshly_core_common::alpn::alpn_control(),
+            &meshly_core_proto::alpn::alpn_control(),
         )
         .await?;
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -214,7 +214,7 @@ async fn spawn_fake_server(
     let dir = tempdir().unwrap();
     let (ep, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         handler.clone(),
         lookup,
     )
@@ -471,7 +471,7 @@ async fn register_with_server_errors_on_server_rejecting_one_service() {
 // ----------------------------------------------------------------------
 #[tokio::test]
 async fn an_old_server_does_not_advertise_discovery() {
-    use meshly_core_common::protocol::CAPABILITY_DISCOVER;
+    use meshly_core_proto::protocol::CAPABILITY_DISCOVER;
 
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, handler) = spawn_fake_server(
@@ -503,7 +503,7 @@ async fn an_old_server_does_not_advertise_discovery() {
 
 #[tokio::test]
 async fn a_group_aware_server_advertises_discovery() {
-    use meshly_core_common::protocol::CAPABILITY_DISCOVER;
+    use meshly_core_proto::protocol::CAPABILITY_DISCOVER;
 
     let lookup = Arc::new(MemoryLookup::new());
     let (server_ep, router, _handler) = spawn_fake_server(

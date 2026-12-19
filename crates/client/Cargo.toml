@@ -76,7 +76,7 @@ cli = [
     # An embedder that only runs the engine never writes a profile, so the
     # serializer stays behind the feature.
     "dep:toml",
-    "meshly-core-common/update",
+    "dep:meshly-core-update",
     "pair-image",
     "discovery",
 ]
@@ -84,7 +84,9 @@ cli = [
 pair-image = ["dep:qrcode", "dep:rqrr", "dep:image"]
 
 [dependencies]
-meshly-core-common = { workspace = true, default-features = false }
+meshly-core-proto.workspace = true
+meshly-core-config.workspace = true
+meshly-core-update = { workspace = true, optional = true }
 iroh.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

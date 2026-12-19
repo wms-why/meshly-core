@@ -20,17 +20,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "cli")]
 use tracing::info;
 
-use meshly_core_common::auth::{EntitlementClaims, decode_unverified_claims};
+use meshly_core_proto::auth::{EntitlementClaims, decode_unverified_claims};
 
 /// Override token env var. `main` checks it before falling back to the file.
 pub const AUTH_TOKEN_ENV: &str = "MESHLY_AUTH_TOKEN";
-/// Default web control plane: the domain lives in [`meshly_core_common::defaults`]
+/// Default web control plane: the domain lives in [`meshly_core_proto::defaults`]
 /// so `meshly-web` and every client move together.
 ///
-/// `login --web-url` uses [`meshly_core_common::defaults::default_web_url`], which
+/// `login --web-url` uses [`meshly_core_proto::defaults::default_web_url`], which
 /// additionally honours `MESHLY_DEFAULT_WEB_URL`; this constant is the built-in
 /// value and stays available for callers that need a compile-time string.
-pub use meshly_core_common::defaults::DEFAULT_WEB_URL;
+pub use meshly_core_proto::defaults::DEFAULT_WEB_URL;
 
 /// Where a control loop should get its token from.
 #[derive(Clone)]
@@ -147,7 +147,7 @@ impl StoredAuth {
 /// user out.
 pub fn default_auth_path() -> Result<PathBuf> {
     let base = dirs::config_dir().context("could not determine the user config directory")?;
-    Ok(meshly_core_common::adopt_legacy_file(&base, "auth.json"))
+    Ok(meshly_core_proto::adopt_legacy_file(&base, "auth.json"))
 }
 
 /// Atomically write `auth.json` with `0600` permissions.

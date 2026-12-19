@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use iroh::EndpointId;
-use meshly_core_common::group::GroupId;
-use meshly_core_common::identity::canonical_node_id;
+use meshly_core_proto::group::GroupId;
+use meshly_core_proto::identity::canonical_node_id;
 
 use crate::registry::ServerState;
 use crate::registry_core::{Group, scope_key_prefix};

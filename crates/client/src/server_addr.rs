@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use iroh::EndpointAddr;
-use meshly_core_common::config::ResolvedServerTarget;
+use meshly_core_config::config::ResolvedServerTarget;
 use tokio::sync::RwLock;
 
 use crate::discovery::DiscoveryOptions;
@@ -78,7 +78,7 @@ impl ServerAddrCell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::ServerTargetMode;
+    use meshly_core_config::config::ServerTargetMode;
 
     fn static_target(node_id: Option<String>) -> ResolvedServerTarget {
         ResolvedServerTarget {
@@ -96,7 +96,7 @@ mod tests {
         let old = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
         let new = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
         let cell = ServerAddrCell::new(
-            static_target(Some(meshly_core_common::canonical_node_id(&old))),
+            static_target(Some(meshly_core_proto::canonical_node_id(&old))),
             None,
             Some(EndpointAddr::new(old)),
         );
@@ -109,7 +109,7 @@ mod tests {
     async fn resolve_populates_empty_cell_static() {
         let id = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
         let cell = ServerAddrCell::new(
-            static_target(Some(meshly_core_common::canonical_node_id(&id))),
+            static_target(Some(meshly_core_proto::canonical_node_id(&id))),
             None,
             None,
         );
@@ -122,7 +122,7 @@ mod tests {
             .expect("resolution cached its control-plane metadata");
         assert_eq!(
             control_plane.node_id.as_deref(),
-            Some(meshly_core_common::canonical_node_id(&id).as_str())
+            Some(meshly_core_proto::canonical_node_id(&id).as_str())
         );
         assert_eq!(control_plane.mode, "self_hosted");
         assert_eq!(control_plane.source, "static");

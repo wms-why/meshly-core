@@ -17,7 +17,7 @@
 //!   running binary against. Both binary crates declare it explicitly, so
 //!   `env!("CARGO_PKG_VERSION")` inside them *is* the release line.
 //! - The **library line** is the version of the crates an embedder links
-//!   against (`meshly-core-common` and friends). It moves on its own
+//!   against (`meshly-core-proto`, `meshly-core-config`, `meshly-core-update` and the internal test crates). It moves on its own
 //!   schedule and is deliberately *not* what a release tag names.
 //!
 //! So the User-Agent below carries the caller's release line, and the

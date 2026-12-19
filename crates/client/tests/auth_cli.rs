@@ -11,7 +11,7 @@ use std::process::Command;
 use ed25519_dalek::SigningKey;
 use tempfile::tempdir;
 
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
 
 const ISSUER: &str = "https://meshly.example";
 const JTI: &str = "11111111-1111-4111-8111-111111111111";

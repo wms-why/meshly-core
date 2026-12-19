@@ -1,6 +1,6 @@
 //! Startup, CLI and monitor glue for the offline licence.
 //!
-//! [`meshly_core_common::license`] owns the format and the verification rules;
+//! [`crate::license_file`] owns the format and the verification rules;
 //! this module is only the server's plumbing: where the file lives, how it is
 //! loaded at boot, how `license install` reaches it, and the periodic
 //! re-classification that downgrades a running server at expiry.
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use meshly_core_common::config::LicenseConfig;
-use meshly_core_common::license::{
+use crate::server_config::LicenseConfig;
+use crate::license_file::{
     LicenseError, LicenseState, days_remaining, default_license_path, default_sig_path,
     install_license_with_keys, load_license_with_resolved_keys, now_secs,
     resolve_license_pubkeys,
@@ -30,7 +30,7 @@ pub const LICENSE_MONITOR_INTERVAL_SECS: u64 = 3_600;
 /// `--identity` is omitted. The licence file itself stays next to the server
 /// state at `<config_dir>/meshly-core/license.json`.
 pub fn default_identity_path() -> Result<PathBuf, LicenseError> {
-    meshly_core_common::default_key_file_path()
+    meshly_core_proto::default_key_file_path()
         .map_err(|e| LicenseError::Io(e.to_string()))
 }
 
@@ -45,12 +45,12 @@ pub fn load_existing_node_id(identity_path: Option<&Path>) -> Option<iroh::Endpo
         Some(_) => return None,
         // Read-only: a pre-0.1.4 key still in `meshly-core/` is used where it is
         // rather than moved.
-        None => meshly_core_common::key_file_candidates()
+        None => meshly_core_proto::key_file_candidates()
             .ok()?
             .into_iter()
             .find(|path| path.is_file())?,
     };
-    meshly_core_common::load_or_generate_at(&path)
+    meshly_core_proto::load_or_generate_at(&path)
         .ok()
         .map(|(key, _)| key.public())
 }
@@ -188,7 +188,7 @@ pub async fn monitor_license(engine: Arc<PolicyEngine>, interval: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::license::ServerMode;
+    use crate::license_file::ServerMode;
 
     #[test]
     fn configured_path_wins_over_the_default() {

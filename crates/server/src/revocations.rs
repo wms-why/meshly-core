@@ -18,9 +18,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 use dashmap::DashMap;
 use iroh::EndpointId;
-use meshly_core_common::admin::{AdminPolicyBundle, RevocationKind, now_secs};
-use meshly_core_common::group::redact_scope_key;
-use meshly_core_common::identity::canonical_node_id;
+use crate::admin_contract::{AdminPolicyBundle, RevocationKind, now_secs};
+use meshly_core_proto::group::redact_scope_key;
+use meshly_core_proto::identity::canonical_node_id;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
@@ -409,7 +409,7 @@ impl RevocationStore {
                 }
                 RevocationKind::Node => {
                     let node =
-                        meshly_core_common::parse_endpoint_id(&entry.target).ok_or_else(|| {
+                        meshly_core_proto::parse_endpoint_id(&entry.target).ok_or_else(|| {
                             anyhow!(
                                 "revocations file {} has invalid node target {:?}",
                                 self.path.display(),
@@ -692,17 +692,17 @@ mod tests {
 
     #[test]
     fn entries_from_bundle_skips_expired_and_fills_default_reason() {
-        let mut policy = meshly_core_common::policy::Policy::default_free();
+        let mut policy = crate::policy_model::Policy::default_free();
         policy.rev = 1;
         let bundle = AdminPolicyBundle {
             policy,
             publish_allowlist: None,
             revoked_jtis: vec![
-                meshly_core_common::admin::RevokedJtiEntry {
+                crate::admin_contract::RevokedJtiEntry {
                     jti: "expired".into(),
                     expires_at: 1,
                 },
-                meshly_core_common::admin::RevokedJtiEntry {
+                crate::admin_contract::RevokedJtiEntry {
                     jti: "live".into(),
                     expires_at: 2000,
                 },

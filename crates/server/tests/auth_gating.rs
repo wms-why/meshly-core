@@ -16,14 +16,14 @@ use iroh::{Endpoint, EndpointId};
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::alpn::{alpn_control, alpn_data};
-use meshly_core_common::auth::{
+use meshly_core_proto::alpn::{alpn_control, alpn_data};
+use meshly_core_proto::auth::{
     EntitlementClaims, sign_entitlement_token, sign_entitlement_token_with_kid,
 };
-use meshly_core_common::keyset::{KeyId, KeySet, KeyStatus};
-use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
-use meshly_core_common::group::account_group_scope;
-use meshly_core_common::protocol::{
+use meshly_core_proto::keyset::{KeyId, KeySet, KeyStatus};
+use meshly_core_server::server_config::{AuthMode, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
+use meshly_core_proto::group::account_group_scope;
+use meshly_core_proto::protocol::{
     AUTH_ERR_AUTH_REQUIRED, AuthErr, CONTROL_ERR_AUTH_REQUIRED, CONTROL_ERR_CAPABILITY_DENIED,
     CONTROL_ERR_UNKNOWN_GROUP, Discover, DiscoverOk, Frame, Hello, HelloOk, Publish, PublishOk,
     Register, RegisterOk,
@@ -206,7 +206,7 @@ async fn hello_with(
     (conn, answer)
 }
 
-async fn discover(conn: &Connection) -> Vec<meshly_core_common::protocol::PeerInfo> {
+async fn discover(conn: &Connection) -> Vec<meshly_core_proto::protocol::PeerInfo> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     Frame::Discover(Discover {})
         .write_to(&mut send)

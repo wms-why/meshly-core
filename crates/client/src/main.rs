@@ -26,7 +26,7 @@ use meshly_core_client::{
     ClientEvent, ClientPhase, ControlState, RuntimeSnapshot, control_plane, decode, decode_image,
     import,
 };
-use meshly_core_common::config::{ClientConfig, ConfigError, EXIT_CONFIG_INVALID, EXIT_NOT_READY};
+use meshly_core_config::config::{ClientConfig, ConfigError, EXIT_CONFIG_INVALID, EXIT_NOT_READY};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -165,8 +165,8 @@ fn run_pair_show(args: PairShowArgs) -> Result<()> {
         args.addr,
         args.relay_url,
     )?;
-    let text = meshly_core_common::invite::encode(&payload).map_err(|err| match err {
-        meshly_core_common::invite::InviteError::TooLarge { len, max } => anyhow!(
+    let text = meshly_core_proto::invite::encode(&payload).map_err(|err| match err {
+        meshly_core_proto::invite::InviteError::TooLarge { len, max } => anyhow!(
             "pairing payload is {len} bytes, over the {max}-byte JSON budget for a scannable QR \
              code; shorten `shared_secret`, the `label`, the group password, or pass fewer `addrs`"
         ),
@@ -232,9 +232,9 @@ fn run_pair_decode(args: PairDecodeArgs) -> Result<()> {
 async fn run_id(args: IdArgs) -> Result<()> {
     let (key, paths) = match &args.identity {
         Some(p) => {
-            meshly_core_common::load_or_generate_at(p).context("load identity at explicit path")?
+            meshly_core_proto::load_or_generate_at(p).context("load identity at explicit path")?
         }
-        None => meshly_core_common::load_or_generate().context("load or generate identity")?,
+        None => meshly_core_proto::load_or_generate().context("load or generate identity")?,
     };
     let node_id = key.public();
     let s = if args.base32 {
@@ -242,7 +242,7 @@ async fn run_id(args: IdArgs) -> Result<()> {
         // second form, and `PublicKey: FromStr` parses it back.
         meshly_core_client::node_id_to_base32(&node_id)
     } else {
-        meshly_core_common::canonical_node_id(&node_id)
+        meshly_core_proto::canonical_node_id(&node_id)
     };
     if args.quiet {
         println!("{s}");
@@ -688,7 +688,7 @@ async fn run_auth_status(args: AuthArgs) -> Result<()> {
 
             if let Some(token) = env_token {
                 source = Some("env");
-                match meshly_core_common::auth::decode_unverified_claims(&token) {
+                match meshly_core_proto::auth::decode_unverified_claims(&token) {
                     Ok(claims) => {
                         credential_node_id = Some(claims.node.clone());
                         user_id = Some(claims.sub.clone());
@@ -713,7 +713,7 @@ async fn run_auth_status(args: AuthArgs) -> Result<()> {
                 plan = s.plan.clone();
                 scopes = s.scopes.clone();
                 expires_at = s.expires_at;
-                if let Ok(claims) = meshly_core_common::auth::decode_unverified_claims(&s.token) {
+                if let Ok(claims) = meshly_core_proto::auth::decode_unverified_claims(&s.token) {
                     credential_node_id = Some(claims.node.clone());
                     user_id = Some(claims.sub.clone());
                     plan = Some(claims.plan.clone());

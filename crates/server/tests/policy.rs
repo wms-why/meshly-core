@@ -11,15 +11,15 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::alpn::{alpn_control, alpn_data, alpn_for_service};
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
-use meshly_core_common::policy::{Capability, CapabilitySet, Policy, PublishAdmission, QuotaTable};
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::{alpn_control, alpn_data, alpn_for_service};
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
+use meshly_core_server::policy_model::{Capability, CapabilitySet, Policy, PublishAdmission, QuotaTable};
+use meshly_core_proto::protocol::{
     AUTH_ERR_CAPABILITY_DENIED, CONTROL_ERR_CAPABILITY_DENIED, CONTROL_ERR_QUOTA_EXCEEDED,
     Discover, DiscoverOk, Frame, Hello, HelloOk, Publish, PublishOk, Register, RegisterOk,
     Subscribe, SubscribeOk,
 };
-use meshly_core_common::tunnel::RateLimitHandle;
+use meshly_core_proto::tunnel::RateLimitHandle;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
@@ -237,7 +237,7 @@ async fn subscribe(conn: &Connection, service: &str) -> Option<EndpointId> {
     provider.map(|id| id.parse().expect("canonical node id"))
 }
 
-async fn discover(conn: &Connection) -> Vec<meshly_core_common::protocol::PeerInfo> {
+async fn discover(conn: &Connection) -> Vec<meshly_core_proto::protocol::PeerInfo> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     Frame::Discover(Discover {})
         .write_to(&mut send)
@@ -663,7 +663,7 @@ async fn relay_bytes_per_sec_clamps_a_local_unlimited_override() {
         policy,
         audit,
         Vec::new(),
-        Some(meshly_core_common::tunnel::new_handle(10_000)),
+        Some(meshly_core_proto::tunnel::new_handle(10_000)),
         lookup.clone(),
     )
     .await;
@@ -831,7 +831,7 @@ fn concurrent_publishes_cannot_exceed_publish_max_endpoints() {
                 state
                     .register_service(group.as_ref(), &service, provider, Some("tcp"), false)
                     .expect("register");
-                let uuid = meshly_core_common::new_public_uuid();
+                let uuid = meshly_core_proto::new_public_uuid();
                 let caps = policy.session_caps();
                 let group_id = group.id.clone();
                 let outcome =
@@ -881,7 +881,7 @@ async fn kicking_a_consumer_cancels_its_live_relay_task() {
         policy,
         audit,
         Vec::new(),
-        Some(meshly_core_common::tunnel::new_handle(10_000)),
+        Some(meshly_core_proto::tunnel::new_handle(10_000)),
         lookup.clone(),
     )
     .await;
@@ -914,7 +914,7 @@ async fn kicking_a_consumer_cancels_its_live_relay_task() {
 
 #[tokio::test]
 async fn relay_concurrency_limit_fails_closed_and_audits() {
-    use meshly_core_common::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr};
+    use meshly_core_proto::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr};
 
     let lookup = Arc::new(MemoryLookup::new());
     let consumer = make_client(lookup.clone()).await;

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{CommonConfig, ConfigError, GroupCredential, LEGACY_GROUP_NAME, REDACTED};
-use crate::alpn::{alpn_for_service, validate_service_name};
-use crate::discovery::{normalize_node_id, normalize_server_url, validate_relay_url};
+use meshly_core_proto::alpn::{alpn_for_service, validate_service_name};
+use meshly_core_proto::discovery::{normalize_node_id, normalize_server_url, validate_relay_url};
 
 /// Client-side: one node group this client joins.
 ///
@@ -1269,7 +1269,7 @@ impl ClientConfig {
             if token.is_empty() {
                 return Err(v("group_token is empty".into()));
             }
-            if crate::group::has_derived_scope_prefix(token) {
+            if meshly_core_proto::group::has_derived_scope_prefix(token) {
                 return Err(v(format!(
                     "legacy group_token {token:?} uses the reserved `g1:` derived-scope \
                      prefix; use [[join]] with name + password for a derived group"
@@ -1278,9 +1278,9 @@ impl ClientConfig {
         }
         let mut seen_join: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (idx, j) in self.join.iter().enumerate() {
-            crate::group::validate_group_name(&j.name)
+            meshly_core_proto::group::validate_group_name(&j.name)
                 .map_err(|err| v(format!("join[{idx}]: {err}")))?;
-            crate::group::validate_group_password(&j.password)
+            meshly_core_proto::group::validate_group_password(&j.password)
                 .map_err(|err| v(format!("join[{idx}] ({:?}): {err}", j.name)))?;
             if !seen_join.insert(j.name.as_str()) {
                 return Err(v(format!(
@@ -1588,7 +1588,7 @@ impl ClientConfig {
             .and_then(normalize_node_id);
         let node_id = legacy_pin.or(server_pin);
 
-        let official = crate::defaults::default_server_url();
+        let official = meshly_core_proto::defaults::default_server_url();
         let url = match server.and_then(|s| s.url.as_deref()) {
             Some(raw) => Some(
                 normalize_server_url(raw)
@@ -2040,7 +2040,7 @@ shared_secret = "a"
         assert_eq!(target.mode, ServerTargetMode::Official);
         assert_eq!(
             target.url.as_deref(),
-            Some(crate::defaults::DEFAULT_SERVER_URL)
+            Some(meshly_core_proto::defaults::DEFAULT_SERVER_URL)
         );
         assert_eq!(target.node_id, None);
     }
@@ -2961,7 +2961,7 @@ password = "client-pw"
 name = "nas"
 local_addr = "127.0.0.1:8080"
 "#,
-            crate::defaults::DEFAULT_SERVER_URL
+            meshly_core_proto::defaults::DEFAULT_SERVER_URL
         ))
         .expect("valid config");
         assert_eq!(
@@ -2997,7 +2997,7 @@ local_addr = "127.0.0.1:8080"
         assert_eq!(target.region.as_deref(), Some("ap"));
         assert_eq!(
             target.url.as_deref(),
-            Some(crate::defaults::DEFAULT_SERVER_URL)
+            Some(meshly_core_proto::defaults::DEFAULT_SERVER_URL)
         );
         assert_eq!(target.node_id, None);
         assert!(target.uses_discovery());

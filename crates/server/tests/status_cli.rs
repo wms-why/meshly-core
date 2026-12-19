@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use clap::Parser;
 #[cfg(unix)]
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig};
 #[cfg(unix)]
-use meshly_core_common::license::LicenseState;
+use meshly_core_server::license_file::LicenseState;
 #[cfg(unix)]
-use meshly_core_common::policy::Policy;
+use meshly_core_server::policy_model::Policy;
 #[cfg(unix)]
 use meshly_core_server::admin::AdminServer;
 use meshly_core_server::cli::{Cli, Command};

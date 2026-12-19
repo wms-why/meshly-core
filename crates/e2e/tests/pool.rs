@@ -29,10 +29,10 @@ use tokio::task::JoinSet;
 
 use meshly_core_client::provider::accept_streams;
 use meshly_core_client::{Registration, ServiceRegistration, register_with_server};
-use meshly_core_common::alpn::{alpn_control, alpn_data, alpn_for_service};
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
-use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::{alpn_control, alpn_data, alpn_for_service};
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig, PublishPolicyConfig};
+use meshly_core_proto::handshake::{ServeContext, ServerHandshake, server_handshake};
+use meshly_core_proto::protocol::{
     AUTH_ERR_BAD_PROOF, AUTH_ERR_RELAY_DENIED, AuthErr, AuthNonce, AuthOk, AuthProof, Frame, Hello,
     Register, RegisterOk, compute_proof,
 };

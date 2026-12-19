@@ -11,10 +11,10 @@ use iroh::{Endpoint, EndpointId, SecretKey};
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::{Credential, derive_scope_key};
-use meshly_core_common::policy::CapabilitySet;
-use meshly_core_common::protocol::{
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::group::{Credential, derive_scope_key};
+use meshly_core_server::policy_model::CapabilitySet;
+use meshly_core_proto::protocol::{
     CAPABILITY_DISCOVER, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_UNKNOWN_GROUP, DiscoverOk, Frame,
     Hello, HelloOk, PeerInfo, Register, RegisterOk, SubscribeOk,
 };
@@ -61,7 +61,7 @@ async fn spawn_server(state: Arc<ServerState>) -> (Endpoint, Router) {
     let dir = tempdir().unwrap();
     meshly_core_test_support::test_provider(
         dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         make_handler(state),
     )
     .await
@@ -85,7 +85,7 @@ async fn hello(
     label: &str,
 ) -> (Connection, Result<HelloOk, (u16, String)>) {
     let conn = endpoint
-        .connect(server.addr(), &meshly_core_common::alpn::alpn_control())
+        .connect(server.addr(), &meshly_core_proto::alpn::alpn_control())
         .await
         .expect("connect control plane");
     let (mut send, mut recv) = conn.open_bi().await.expect("open hello stream");
@@ -146,7 +146,7 @@ async fn register(conn: &Connection, service: &str, kind: &str, requires_service
 
 async fn discover(conn: &Connection) -> Vec<PeerInfo> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    Frame::Discover(meshly_core_common::protocol::Discover {})
+    Frame::Discover(meshly_core_proto::protocol::Discover {})
         .write_to(&mut send)
         .await
         .unwrap();
@@ -160,7 +160,7 @@ async fn discover(conn: &Connection) -> Vec<PeerInfo> {
 
 async fn subscribe(conn: &Connection, service: &str) -> Option<EndpointId> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    Frame::Subscribe(meshly_core_common::protocol::Subscribe {
+    Frame::Subscribe(meshly_core_proto::protocol::Subscribe {
         service: service.to_string(),
     })
     .write_to(&mut send)
@@ -623,7 +623,7 @@ async fn server_registry_never_holds_the_plaintext_password() {
         "registry Debug leaked the password"
     );
     // The scope key is not the data key and cannot stand in for it.
-    let data_key = meshly_core_common::group::derive_data_key("home", password).unwrap();
+    let data_key = meshly_core_proto::group::derive_data_key("home", password).unwrap();
     assert_ne!(
         expected.trim_start_matches("g1:"),
         hex::encode(data_key)

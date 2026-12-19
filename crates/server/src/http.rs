@@ -14,7 +14,7 @@
 //!    → 404; anything that goes wrong on the provider side → 502. Error
 //!    bodies are fixed strings and never mention a service name or NodeID.
 //! 3. The server dials the provider on `meshly-core/<service>`, runs
-//!    [`meshly_core_common::handshake::relay_open_handshake`] (it writes the
+//!    [`meshly_core_proto::handshake::relay_open_handshake`] (it writes the
 //!    `AuthRelay` frame first and waits for `AuthOk`), and only then hands the
 //!    bi-stream over. The provider only accepts this from the NodeID configured
 //!    as its `server_node_id`, and only when its service carries a `uuid`.
@@ -108,14 +108,14 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::config::{HttpConfig, PublishPolicyConfig};
-use meshly_core_common::discovery::{WELL_KNOWN_CONTROL_PATH, etag_matches};
-use meshly_core_common::handshake::{HandshakeError, relay_open_handshake};
-use meshly_core_common::io::BodyDeadlines;
-use meshly_core_common::net::IpCidr;
-use meshly_core_common::policy::DenyReason;
-use meshly_core_common::tunnel::BiStream;
-use meshly_core_common::uuid::validate_public_uuid;
+use crate::server_config::{HttpConfig, PublishPolicyConfig};
+use meshly_core_proto::discovery::{WELL_KNOWN_CONTROL_PATH, etag_matches};
+use meshly_core_proto::handshake::{HandshakeError, relay_open_handshake};
+use meshly_core_proto::io::BodyDeadlines;
+use crate::net::IpCidr;
+use crate::policy_model::DenyReason;
+use meshly_core_proto::tunnel::BiStream;
+use meshly_core_proto::uuid::validate_public_uuid;
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::discovery::DiscoveryPayload;
@@ -806,7 +806,7 @@ impl HttpIngress {
                 return fixed_error(status);
             }
         };
-        let uuid_prefix = meshly_core_common::uuid::redact_public_uuid(&route.uuid);
+        let uuid_prefix = meshly_core_proto::uuid::redact_public_uuid(&route.uuid);
 
         if content_length(&req) > MAX_REQUEST_BODY_BYTES {
             warn!(
@@ -2269,7 +2269,7 @@ mod tests {
 
     #[test]
     fn live_policy_max_conns_cap_clamps_rows_and_the_default() {
-        let mut document = meshly_core_common::policy::Policy::default_free();
+        let mut document = crate::policy_model::Policy::default_free();
         document.quotas.publish_max_conns = Some(4);
         let policy = crate::policy::PolicyEngine::from_local(document);
         policy.set_publish_allowlist(vec![PublishPolicyConfig {
@@ -2300,7 +2300,7 @@ mod tests {
         );
 
         // A live policy update is observed by the next request.
-        let mut relaxed = meshly_core_common::policy::Policy::default_free();
+        let mut relaxed = crate::policy_model::Policy::default_free();
         relaxed.quotas.publish_max_conns = Some(12);
         policy.replace(relaxed);
         assert_eq!(

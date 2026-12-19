@@ -24,10 +24,9 @@ use tokio::sync::mpsc;
 use meshly_core_client::{
     CancellationToken, ClientEvent, GroupStatus, RuntimeSnapshot, run_with_address_lookup,
 };
-use meshly_core_common::config::{
-    ClientConfig, CommonConfig, ExposeConfig, GroupConfig, GroupsPolicyConfig, JoinGroupConfig,
-};
-use meshly_core_common::protocol::{CONTROL_DISCOVER, CONTROL_HELLO, Frame, HelloOk, RegisterOk};
+use meshly_core_config::config::{ClientConfig, CommonConfig, ExposeConfig, JoinGroupConfig};
+use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::protocol::{CONTROL_DISCOVER, CONTROL_HELLO, Frame, HelloOk, RegisterOk};
 
 use meshly_core_server::control::{ControlConfig, ControlHandler};
 use meshly_core_server::registry::ServerState;
@@ -70,7 +69,7 @@ async fn spawn_control_server(
     let dir = tempdir().unwrap();
     meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         make_handler(state),
         lookup,
     )
@@ -300,7 +299,7 @@ async fn old_server_never_receives_a_discover_frame() {
     let dir = tempdir().unwrap();
     let (server, router) = meshly_core_test_support::test_provider_in_lookup(
         dir.path(),
-        meshly_core_common::alpn::alpn_control(),
+        meshly_core_proto::alpn::alpn_control(),
         handler.clone(),
         lookup.clone(),
     )

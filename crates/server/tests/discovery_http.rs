@@ -20,8 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use meshly_core_common::config::{GroupsPolicyConfig, HttpConfig, ServerConfig};
-use meshly_core_common::discovery::{DiscoveryDocument, WELL_KNOWN_CONTROL_PATH};
+use meshly_core_server::server_config::{GroupsPolicyConfig, HttpConfig, ServerConfig};
+use meshly_core_proto::discovery::{DiscoveryDocument, WELL_KNOWN_CONTROL_PATH};
 use meshly_core_server::http;
 use meshly_core_server::policy::PolicyEngine;
 use meshly_core_server::pool::ProviderConnPool;
@@ -213,7 +213,7 @@ async fn the_apex_serves_a_valid_discovery_document() {
     let entry = &document.servers[0];
     assert_eq!(
         entry.node_id,
-        meshly_core_common::canonical_node_id(&ingress.node_id),
+        meshly_core_proto::canonical_node_id(&ingress.node_id),
         "the document names this server's identity"
     );
     assert_eq!(entry.public_base_domain.as_deref(), Some(BASE));

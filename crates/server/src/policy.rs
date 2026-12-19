@@ -17,17 +17,15 @@ use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
 
-use meshly_core_common::config::{AuthMode, PublishPolicyConfig};
-use meshly_core_common::group::GroupId;
-use meshly_core_common::keyset::KeySet;
-use meshly_core_common::license::{
+use crate::server_config::{AuthMode, PublishPolicyConfig};
+use meshly_core_proto::group::GroupId;
+use meshly_core_proto::keyset::KeySet;
+use crate::license_file::{
     LicenseSnapshot, LicenseState, ServerMode, license_ceiling, licensed_only_capabilities,
 };
-use meshly_core_common::parse_endpoint_id;
-use meshly_core_common::policy::{
-    Capability, CapabilitySet, Decision, DenyReason, Policy, PolicySource, QuotaTable, clamp_u64,
-};
-use meshly_core_common::protocol::{
+use meshly_core_proto::parse_endpoint_id;
+use crate::policy_model::{Capability, CapabilitySet, Decision, DenyReason, Policy, PolicySource, QuotaTable, clamp_u64};
+use meshly_core_proto::protocol::{
     AUTH_ERR_AUTH_REQUIRED, AUTH_ERR_CAPABILITY_DENIED, AUTH_ERR_QUOTA_EXCEEDED,
     CONTROL_ERR_AUTH_REQUIRED, CONTROL_ERR_CAPABILITY_DENIED, CONTROL_ERR_QUOTA_EXCEEDED,
 };
@@ -79,8 +77,8 @@ impl Default for ServerAuthConfig {
         Self {
             mode: AuthMode::Off,
             key_set: KeySet::new(),
-            issuer: meshly_core_common::auth::DEFAULT_ISSUER.to_string(),
-            clock_skew_secs: meshly_core_common::auth::DEFAULT_CLOCK_SKEW_SECS,
+            issuer: meshly_core_proto::auth::DEFAULT_ISSUER.to_string(),
+            clock_skew_secs: meshly_core_proto::auth::DEFAULT_CLOCK_SKEW_SECS,
         }
     }
 }
@@ -575,7 +573,7 @@ impl PolicyEngine {
         provider: EndpointId,
         allowlist: &[PublishPolicyConfig],
     ) -> Decision {
-        use meshly_core_common::policy::PublishAdmission;
+        use crate::policy_model::PublishAdmission;
 
         match self.current().publish_admission {
             PublishAdmission::Open => Decision::Allow,
@@ -660,7 +658,7 @@ pub fn deny_reason_to_auth_code(reason: DenyReason) -> u8 {
 
 /// The clock a production engine uses.
 fn default_clock() -> ClockFn {
-    Arc::new(meshly_core_common::license::now_secs)
+    Arc::new(crate::license_file::now_secs)
 }
 
 fn effective_capabilities(
@@ -741,7 +739,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use meshly_core_common::policy::{PolicySource, PublishAdmission};
+    use crate::policy_model::{PolicySource, PublishAdmission};
 
     /// A clock the test moves by hand; the engine reads it on every access.
     fn clock_at(start: i64) -> (Arc<AtomicI64>, ClockFn) {
@@ -1031,17 +1029,17 @@ mod tests {
         mode: ServerMode,
         capabilities: CapabilitySet,
         quotas: QuotaTable,
-    ) -> meshly_core_common::license::LicensePayload {
-        meshly_core_common::license::LicensePayload {
-            schema_version: meshly_core_common::license::LICENSE_SCHEMA_VERSION,
+    ) -> crate::license_file::LicensePayload {
+        crate::license_file::LicensePayload {
+            schema_version: crate::license_file::LICENSE_SCHEMA_VERSION,
             license_id: "lic-test".into(),
             subject: "acme".into(),
             plan: "pro".into(),
             mode,
             capabilities,
             quotas,
-            issued_at: meshly_core_common::license::now_secs() - 60,
-            expires_at: meshly_core_common::license::now_secs() + 365 * 86_400,
+            issued_at: crate::license_file::now_secs() - 60,
+            expires_at: crate::license_file::now_secs() + 365 * 86_400,
             node_ids: Vec::new(),
         }
     }
@@ -1052,7 +1050,7 @@ mod tests {
         quotas: QuotaTable,
     ) -> LicenseState {
         let payload = license_payload(mode, capabilities, quotas);
-        let remaining_secs = payload.expires_at - meshly_core_common::license::now_secs();
+        let remaining_secs = payload.expires_at - crate::license_file::now_secs();
         LicenseState::Valid {
             payload,
             remaining_secs,

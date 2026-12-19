@@ -27,16 +27,16 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use iroh::EndpointId;
-use meshly_core_common::admin::{
+use crate::admin_contract::{
     ADMIN_REPLAY_WINDOW_SECS, AdminAuthError, AdminCommandRequest, AdminPolicyBundle,
     HEADER_KEY_ID, RevocationKind, RevocationRequest, now_secs,
     verify_request_signature_with_keys,
 };
-use meshly_core_common::canonical_node_id;
-use meshly_core_common::config::HttpConfig;
-use meshly_core_common::keyset::KeySet;
-use meshly_core_common::io::{ReadAbort, timed_read};
-use meshly_core_common::policy::{Capability, Decision, DenyReason};
+use meshly_core_proto::canonical_node_id;
+use crate::server_config::HttpConfig;
+use meshly_core_proto::keyset::KeySet;
+use meshly_core_proto::io::{ReadAbort, timed_read};
+use crate::policy_model::{Capability, Decision, DenyReason};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -81,7 +81,7 @@ pub struct AdminListeners {
     pub local_listen: Option<SocketAddr>,
     pub remote: Option<SocketAddr>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+    pub trusted_proxies: Vec<crate::net::IpCidr>,
     /// Full trusted key set for the remote binding.
     pub key_set: KeySet,
     /// Legacy single key (the set's no-kid key), kept for callers of the
@@ -91,7 +91,7 @@ pub struct AdminListeners {
 
 impl AdminListeners {
     /// Resolve from the config, loading the remote TLS material.
-    pub fn resolve(cfg: &meshly_core_common::config::AdminConfig) -> Result<Self> {
+    pub fn resolve(cfg: &crate::server_config::AdminConfig) -> Result<Self> {
         let state_dir = cfg
             .state_dir()
             .context("could not resolve [admin].state_dir")?;
@@ -130,7 +130,7 @@ pub struct AdminServer {
     /// Durable, add-only revocation table parallel to the policy store.
     pub revocations: Arc<RevocationStore>,
     pub http: Option<HttpConfig>,
-    pub trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+    pub trusted_proxies: Vec<crate::net::IpCidr>,
     /// Trusted verifying keys for the managed remote binding.
     pub remote_keys: KeySet,
     /// Public for tooling/tests (the audit surface historically exposed it).
@@ -172,7 +172,7 @@ impl AdminServer {
         audit: Arc<AuditLog>,
         store: Arc<PolicyStore>,
         http: Option<HttpConfig>,
-        trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+        trusted_proxies: Vec<crate::net::IpCidr>,
         remote_key: Option<ed25519_dalek::VerifyingKey>,
     ) -> Arc<Self> {
         let remote_keys = remote_key.map_or_else(KeySet::new, |key| {
@@ -198,7 +198,7 @@ impl AdminServer {
         audit: Arc<AuditLog>,
         store: Arc<PolicyStore>,
         http: Option<HttpConfig>,
-        trusted_proxies: Vec<meshly_core_common::net::IpCidr>,
+        trusted_proxies: Vec<crate::net::IpCidr>,
         remote_keys: KeySet,
     ) -> Arc<Self> {
         let revocations = Arc::new(RevocationStore::new(store.state_dir()));
@@ -495,7 +495,7 @@ impl AdminServer {
         // Capability gates run before parsing/auth so an expired managed
         // licence answers 403 immediately, even to a signed request.
         if remote {
-            if !(self.policy.effective_mode() == meshly_core_common::license::ServerMode::Managed
+            if !(self.policy.effective_mode() == crate::license_file::ServerMode::Managed
                 && self.policy.current().allows(Capability::AdminRemote))
             {
                 return err(StatusCode::FORBIDDEN, "not_licensed");
@@ -603,14 +603,14 @@ impl AdminServer {
             None => None,
         };
         let Some(ts) =
-            header(meshly_core_common::admin::HEADER_TIMESTAMP).and_then(|s| s.parse::<i64>().ok())
+            header(crate::admin_contract::HEADER_TIMESTAMP).and_then(|s| s.parse::<i64>().ok())
         else {
             return Err(missing("missing_timestamp"));
         };
-        let Some(nonce) = header(meshly_core_common::admin::HEADER_NONCE) else {
+        let Some(nonce) = header(crate::admin_contract::HEADER_NONCE) else {
             return Err(missing("missing_nonce"));
         };
-        let Some(sig) = header(meshly_core_common::admin::HEADER_SIGNATURE) else {
+        let Some(sig) = header(crate::admin_contract::HEADER_SIGNATURE) else {
             return Err(missing("missing_signature"));
         };
         let method = parts.method.as_str();
@@ -624,7 +624,7 @@ impl AdminServer {
             body,
             &self.node_id_hex(),
             &sig,
-            meshly_core_common::admin::now_secs(),
+            crate::admin_contract::now_secs(),
         ) {
             Ok(()) => {}
             Err(AdminAuthError::MissingKeyId) => return Err(missing("missing_key_id")),
@@ -810,7 +810,7 @@ impl AdminServer {
             caps: &caps,
         }) {
             let code = match reason {
-                meshly_core_common::policy::DenyReason::NotLicensed => "not_licensed",
+                crate::policy_model::DenyReason::NotLicensed => "not_licensed",
                 _ => "policy_denied",
             };
             return Err(ApiError::forbidden(code));
@@ -837,7 +837,7 @@ impl AdminServer {
             .map_err(|e| ApiError::bad_request(format!("invalid json: {e}")))?;
         match cmd {
             AdminCommandRequest::Kick { node_id, scope_key } => {
-                let node = meshly_core_common::parse_endpoint_id(&node_id)
+                let node = meshly_core_proto::parse_endpoint_id(&node_id)
                     .ok_or_else(|| ApiError::bad_request("invalid node_id"))?;
                 if let Some(scope) = &scope_key
                     && self.state.group_by_scope_key(scope).is_none()
@@ -867,7 +867,7 @@ impl AdminServer {
                 }
                 let node = match node_id.as_deref() {
                     Some(id) => Some(
-                        meshly_core_common::parse_endpoint_id(id)
+                        meshly_core_proto::parse_endpoint_id(id)
                             .ok_or_else(|| ApiError::bad_request("invalid node_id"))?,
                     ),
                     None => None,
@@ -890,7 +890,7 @@ impl AdminServer {
         // Validate node targets before writing anything durable.
         let node = if req.kind == RevocationKind::Node {
             Some(
-                meshly_core_common::parse_endpoint_id(&req.target)
+                meshly_core_proto::parse_endpoint_id(&req.target)
                     .ok_or_else(|| ApiError::bad_request("invalid node_id"))?,
             )
         } else {
@@ -898,7 +898,7 @@ impl AdminServer {
         };
         let target = match req.kind {
             RevocationKind::Node => {
-                meshly_core_common::canonical_node_id(node.as_ref().expect("validated node target"))
+                meshly_core_proto::canonical_node_id(node.as_ref().expect("validated node target"))
             }
             RevocationKind::Token => req.target.clone(),
         };
@@ -1094,7 +1094,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = ServerState::new(
             &[],
-            &meshly_core_common::config::GroupsPolicyConfig::default(),
+            &crate::server_config::GroupsPolicyConfig::default(),
             &[],
         );
         let policy = PolicyEngine::default_free();

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
-use meshly_core_common::admin::RevocationKind;
+use crate::admin_contract::RevocationKind;
 
 /// Global target/signing flags for `ctl`.
 #[derive(Args, Debug)]

@@ -235,7 +235,7 @@ pub struct LoginArgs {
     ///
     /// Resolved at startup so `MESHLY_DEFAULT_WEB_URL` (and the build-time
     /// equivalent) move the default too, not just a hardcoded string.
-    #[arg(long, default_value_t = meshly_core_common::defaults::default_web_url())]
+    #[arg(long, default_value_t = meshly_core_proto::defaults::default_web_url())]
     pub web_url: String,
     /// Identity key file; defaults to `<config_dir>/meshly/identity.key`.
     #[arg(long)]

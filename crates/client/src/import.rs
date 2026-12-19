@@ -33,12 +33,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use meshly_core_common::config::{
-    ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, ServerTargetMode,
-    SshForwardConfig,
-};
-use meshly_core_common::discovery::{normalize_node_id, normalize_server_url};
-use meshly_core_common::invite::{self, InviteKind, InvitePayload, ServiceInvite};
+use meshly_core_config::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, ServerTargetMode, SshForwardConfig};
+use meshly_core_proto::discovery::{normalize_node_id, normalize_server_url};
+use meshly_core_proto::invite::{self, InviteKind, InvitePayload, ServiceInvite};
 
 use crate::profile::{Profile, confirm};
 
@@ -121,7 +118,7 @@ impl ImportOutcome {
 
 /// Decode whatever the operator handed us.
 ///
-/// Codes are decoded by [`meshly_core_common::invite`] — this function only
+/// Codes are decoded by [`meshly_core_proto::invite`] — this function only
 /// decides *where the text comes from*: the argument itself, stdin (`-`), a
 /// text file, or the QR code inside an image.
 pub fn decode_input(input: &str) -> Result<InvitePayload> {
@@ -722,8 +719,8 @@ fn resolve_bind(override_bind: Option<&str>, suggested: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::canonical_node_id;
-    use meshly_core_common::invite::{GroupInvite, ServerInvite, ServiceInvite, encode};
+    use meshly_core_proto::canonical_node_id;
+    use meshly_core_proto::invite::{GroupInvite, ServerInvite, ServiceInvite, encode};
 
     const SERVER: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
     const OTHER: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
@@ -1132,7 +1129,7 @@ mod tests {
         profile
             .config_mut()
             .expose
-            .push(meshly_core_common::config::ExposeConfig {
+            .push(meshly_core_config::config::ExposeConfig {
                 name: "nas-web".into(),
                 local_addr: "127.0.0.1:8080".parse().unwrap(),
                 shared_secret: None,
@@ -1327,7 +1324,7 @@ mod tests {
     #[test]
     fn the_node_id_is_canonical_after_a_base32_code() {
         let base32 =
-            crate::node_id_to_base32(&meshly_core_common::parse_endpoint_id(SERVER).unwrap());
+            crate::node_id_to_base32(&meshly_core_proto::parse_endpoint_id(SERVER).unwrap());
         let (_dir, mut profile) = temp_profile();
         let outcome = run(&mut profile, &options(server_code(None, &base32))).expect("import");
         assert_eq!(outcome.server_node_id, SERVER);
@@ -1357,7 +1354,7 @@ mod tests {
             Some("home")
         );
         assert_eq!(
-            canonical_node_id(&meshly_core_common::parse_endpoint_id(SERVER).unwrap()),
+            canonical_node_id(&meshly_core_proto::parse_endpoint_id(SERVER).unwrap()),
             SERVER
         );
     }

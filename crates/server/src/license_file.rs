@@ -14,7 +14,7 @@
 //! signatures carry their own 8-byte key id, so verification selects the
 //! trusted key with the matching key id and never tries unrelated keys as a
 //! fallback. Licence keys are **independent** of the release-signing key in
-//! [`crate::update`]; rotating one must never rotate the other.
+//! [`meshly_core_update`]; rotating one must never rotate the other.
 //!
 //! ## Key rotation
 //!
@@ -50,7 +50,7 @@
 //!
 //! The effective policy only needs to *use* these states: a server whose
 //! licence expires keeps every established session up and downgrades new
-//! sessions to Free standalone (see `crate::server`'s policy engine).
+//! sessions to Free standalone (see `meshly_core_server::policy`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -65,8 +65,8 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::endpoint::parse_endpoint_id;
-use crate::policy::{Capability, CapabilitySet, QuotaTable};
+use meshly_core_proto::endpoint::parse_endpoint_id;
+use crate::policy_model::{Capability, CapabilitySet, QuotaTable};
 
 /// Version of the licence payload shape this build understands.
 pub const LICENSE_SCHEMA_VERSION: u32 = 1;
@@ -80,8 +80,8 @@ pub const CLOCK_SKEW_SECS: i64 = 300;
 /// Embedded minisign public key for licences.
 ///
 /// **Empty until an offline licence keypair is generated.** This is
-/// deliberately *not* [`crate::update::MINISIGN_PUBLIC_KEYS`] /
-/// [`crate::update::MINISIGN_PUBLIC_KEY`]: the release key signs binaries, the
+/// deliberately *not* [`meshly_core_update::MINISIGN_PUBLIC_KEYS`] /
+/// [`meshly_core_update::MINISIGN_PUBLIC_KEY`]: the release key signs binaries, the
 /// licence key signs entitlements, and neither may authorise the other's
 /// documents. Paste the base64 body of `license.pub` here when the key exists.
 pub const LICENSE_PUBLIC_KEY: &str = "";
@@ -696,7 +696,7 @@ fn validate_payload(
             .any(|id| parse_endpoint_id(id) == Some(server))
     {
         return Err(LicenseError::NodeNotBound {
-            node_id: crate::identity::canonical_node_id(&server),
+            node_id: meshly_core_proto::identity::canonical_node_id(&server),
         });
     }
     Ok(())
@@ -995,9 +995,7 @@ mod tests {
         );
     }
 
-    // Compares against `common::update`, so it only builds when that feature is
-    // on: `license` alone must compile.
-    #[cfg(feature = "update")]
+    // Compares against the update crate's release key.
     #[test]
     fn a_different_key_does_not_verify() {
         let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
@@ -1012,7 +1010,7 @@ mod tests {
             verify_license(
                 &bytes,
                 &sig,
-                crate::update::MINISIGN_PUBLIC_KEY,
+                meshly_core_update::MINISIGN_PUBLIC_KEY,
                 None,
                 NOW
             ),
@@ -1051,7 +1049,7 @@ mod tests {
 
         // Bound to this server: accepted, including the base32 spelling.
         let mut bound = payload(far);
-        bound.node_ids = vec![crate::identity::canonical_node_id(&server)];
+        bound.node_ids = vec![meshly_core_proto::identity::canonical_node_id(&server)];
         assert!(matches!(
             verify(&bound, &test_pubkey(), Some(server)),
             Ok(LicenseState::Valid { .. })
@@ -1067,7 +1065,7 @@ mod tests {
 
         // Bound to a different server: refused.
         let mut wrong = payload(far);
-        wrong.node_ids = vec![crate::identity::canonical_node_id(&other)];
+        wrong.node_ids = vec![meshly_core_proto::identity::canonical_node_id(&other)];
         assert!(matches!(
             verify(&wrong, &test_pubkey(), Some(server)),
             Err(LicenseError::NodeNotBound { .. })

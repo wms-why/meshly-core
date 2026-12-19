@@ -18,10 +18,8 @@ use meshly_core_client::{
     RuntimeSnapshot, is_config_invalid, is_server_unreachable, is_startup_not_ready,
     run_with_address_lookup, run_with_auth_and_address_lookup,
 };
-use meshly_core_common::alpn::{alpn_control, alpn_for_service};
-use meshly_core_common::config::{
-    ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, StaticConfig,
-};
+use meshly_core_proto::alpn::{alpn_control, alpn_for_service};
+use meshly_core_config::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, StaticConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -59,7 +57,7 @@ fn test_config(dir: &tempfile::TempDir, server_node_id: &str) -> ClientConfig {
     ClientConfig {
         server_node_id: Some(server_node_id.to_string()),
         group_token: Some("test-group-token".to_string()),
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(identity_path),
             ..Default::default()
         },
@@ -161,7 +159,7 @@ async fn direct_consumer_starts_when_the_control_plane_is_unreachable() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -226,7 +224,7 @@ async fn group_less_signed_out_config_starts_without_a_reachable_control_plane()
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -288,7 +286,7 @@ async fn self_hosted_url_without_relay_fails_startup_when_discovery_is_unreachab
             url: Some("http://127.0.0.1:1".into()),
             ..Default::default()
         }),
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -318,7 +316,7 @@ async fn join_group_still_fails_when_the_control_plane_is_unreachable() {
             name: "home".into(),
             password: "home-password".into(),
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -341,7 +339,7 @@ async fn signed_in_group_less_client_still_fails_when_the_control_plane_is_unrea
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = ClientConfig {
         server_node_id: Some(iroh::SecretKey::generate().public().to_string()),
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -434,7 +432,7 @@ async fn engine_rejects_unvalidated_multi_group_config_with_unknown_group() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -486,7 +484,7 @@ async fn engine_accepts_unvalidated_multi_group_consumer_with_valid_group() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -546,7 +544,7 @@ async fn missing_static_root_dir_starts_and_is_reported_unavailable() {
             shared_secret: Some("service-secret".into()),
             groups: Vec::new(),
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -614,7 +612,7 @@ async fn group_less_config_starts_and_defers_consumers() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -682,7 +680,7 @@ async fn direct_consumer_starts_without_a_group_or_session() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },
@@ -731,7 +729,7 @@ async fn direct_consumer_starts_without_a_group_or_session() {
 /// leaks a password or a full scope key.
 #[tokio::test]
 async fn multi_group_config_reports_every_group_without_secrets() {
-    use meshly_core_common::config::{CommonConfig, JoinGroupConfig};
+    use meshly_core_config::config::{CommonConfig, JoinGroupConfig};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let lookup = Arc::new(MemoryLookup::new());
@@ -892,7 +890,7 @@ async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
             addrs: Vec::new(),
             relay_url: None,
         }],
-        common: meshly_core_common::config::CommonConfig {
+        common: meshly_core_config::config::CommonConfig {
             identity_path: Some(dir.path().join("identity.key")),
             ..Default::default()
         },

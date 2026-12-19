@@ -13,11 +13,11 @@
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use meshly_core_common::admin::BUNDLE_FEATURES;
-use meshly_core_common::canonical_node_id;
-use meshly_core_common::config::HttpConfig;
-use meshly_core_common::license::LicenseState;
-use meshly_core_common::policy::Capability;
+use crate::admin_contract::BUNDLE_FEATURES;
+use meshly_core_proto::canonical_node_id;
+use crate::server_config::HttpConfig;
+use crate::license_file::LicenseState;
+use crate::policy_model::Capability;
 use serde_json::{Value, json};
 
 use crate::audit::AuditLog;
@@ -187,8 +187,8 @@ pub fn build(
         "license": policy.license_snapshot(),
         "auth": {
             "mode": match policy.auth_config().mode {
-                meshly_core_common::config::AuthMode::Off => "off",
-                meshly_core_common::config::AuthMode::Required => "required",
+                crate::server_config::AuthMode::Off => "off",
+                crate::server_config::AuthMode::Required => "required",
             },
             "issuer": policy.auth_config().issuer,
             "configured": policy.auth_config().key_set.has_any_key(),
@@ -251,9 +251,9 @@ pub fn admin_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::GroupsPolicyConfig;
-    use meshly_core_common::license::LicenseState;
-    use meshly_core_common::policy::Policy;
+    use crate::server_config::GroupsPolicyConfig;
+    use crate::license_file::LicenseState;
+    use crate::policy_model::Policy;
 
     #[test]
     fn admin_snapshot_advertises_bundle_features() {

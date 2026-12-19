@@ -16,11 +16,11 @@ use iroh::Endpoint;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::alpn::{alpn_control, alpn_data, alpn_for_service};
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
-use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::derive_scope_key;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::{alpn_control, alpn_data, alpn_for_service};
+use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_server::server_config::{AuthMode, GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::group::derive_scope_key;
+use meshly_core_proto::protocol::{
     Discover, DiscoverOk, Frame, Hello, HelloOk, Register, RegisterOk, Subscribe, SubscribeOk,
 };
 
@@ -226,7 +226,7 @@ async fn subscribe(conn: &Connection, service: &str) -> Option<iroh::EndpointId>
     provider.map(|id| id.parse().expect("canonical node id"))
 }
 
-async fn discover(conn: &Connection) -> Vec<meshly_core_common::protocol::PeerInfo> {
+async fn discover(conn: &Connection) -> Vec<meshly_core_proto::protocol::PeerInfo> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     Frame::Discover(Discover {})
         .write_to(&mut send)
@@ -402,7 +402,7 @@ async fn account_group_and_manual_group_exposures_are_mutually_reachable() {
     let policy = PolicyEngine::default_free();
     policy.set_auth_config(ServerAuthConfig {
         mode: AuthMode::Off,
-        key_set: meshly_core_common::keyset::KeySet::new()
+        key_set: meshly_core_proto::keyset::KeySet::new()
             .with_legacy_key(signing_key().verifying_key()),
         issuer: ISSUER.into(),
         clock_skew_secs: 300,

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use meshly_core_common::config::ClientConfig;
-use meshly_core_common::protocol::PeerInfo;
+use meshly_core_config::config::ClientConfig;
+use meshly_core_proto::protocol::PeerInfo;
 
 /// Schema version of the `status` JSON document.
 ///
@@ -924,7 +924,7 @@ pub fn exit_code(snapshot: &RuntimeSnapshot) -> ExitCode {
     if is_healthy(snapshot) {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(meshly_core_common::config::EXIT_NOT_READY)
+        ExitCode::from(meshly_core_config::config::EXIT_NOT_READY)
     }
 }
 
@@ -1278,7 +1278,7 @@ pub fn state_file_path_for_identity(identity_file: &Path) -> Result<PathBuf> {
 pub fn state_file_path(identity_path: Option<&Path>) -> Result<PathBuf> {
     match identity_path {
         Some(path) => state_file_path_for_identity(path),
-        None => state_file_path_for_identity(&meshly_core_common::default_key_file_path()?),
+        None => state_file_path_for_identity(&meshly_core_proto::default_key_file_path()?),
     }
 }
 

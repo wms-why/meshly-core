@@ -345,7 +345,7 @@ mod tests {
         iroh::PublicKey::from_bytes(&[0u8; 32]).unwrap()
     }
 
-    /// Hex Ed25519 keys, decoded here rather than through `crate::admin` so
+    /// Hex Ed25519 keys, decoded here rather than through the admin contract so
     /// these tests also run under `--no-default-features` (no `admin`).
     fn key_bytes(hex_str: &str) -> [u8; 32] {
         hex::decode(hex_str.trim())

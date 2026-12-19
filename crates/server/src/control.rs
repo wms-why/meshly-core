@@ -25,23 +25,23 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
-use meshly_core_common::auth::verify_entitlement_token_with_keys;
-use meshly_core_common::group::{Credential, account_group_scope};
-use meshly_core_common::identity::canonical_node_id;
-use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
-use meshly_core_common::policy::{Decision, DenyReason};
-use meshly_core_common::config_edit::{
+use meshly_core_proto::auth::verify_entitlement_token_with_keys;
+use meshly_core_proto::group::{Credential, account_group_scope};
+use meshly_core_proto::identity::canonical_node_id;
+use meshly_core_proto::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
+use crate::policy_model::{Decision, DenyReason};
+use meshly_core_proto::config_edit::{
     CONFIG_EDIT_FORWARD_TIMEOUT_MS, CONFIG_EDIT_RATE_LIMIT_REQUESTS,
     CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS,
 };
-use meshly_core_common::protocol::{
+use meshly_core_proto::protocol::{
     CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM,
     CONTROL_ERR_HELLO_ALREADY_RECEIVED, CONTROL_ERR_PUBLISH_FAILED, CONTROL_ERR_REGISTER_FAILED,
     CONTROL_ERR_UNPUBLISH_FAILED, ConfigEdit, ConfigEditError, ConfigEditErrorKind,
     ConfigEditRequest, ConfigEditResult, ConfigEditState, DiscoverOk, Frame, HelloOk, Publish,
     Register, Subscribe, Unpublish,
 };
-use meshly_core_common::uuid::redact_public_uuid;
+use meshly_core_proto::uuid::redact_public_uuid;
 
 use crate::audit::{AuditLog, DenialEntry};
 use crate::policy::{Action, PolicyEngine, SessionAuth, deny_reason_to_control_code};
@@ -131,7 +131,7 @@ impl ControlHandler {
                 "control hello rejected: account group scope is reserved"
             );
             let _ = Frame::ControlError {
-                code: meshly_core_common::protocol::CONTROL_ERR_UNKNOWN_GROUP,
+                code: meshly_core_proto::protocol::CONTROL_ERR_UNKNOWN_GROUP,
                 reason: "account group scope is reserved".into(),
             }
             .write_to(&mut send)
@@ -416,7 +416,7 @@ impl ControlHandler {
                     kind = reg.kind.as_deref().unwrap_or("tcp"),
                     requires_service_secret = reg.requires_service_secret,
                     "service registered");
-                Frame::RegisterOk(meshly_core_common::protocol::RegisterOk {
+                Frame::RegisterOk(meshly_core_proto::protocol::RegisterOk {
                     service: reg.service.clone(),
                 })
                 .write_to(send)
@@ -559,7 +559,7 @@ impl ControlHandler {
                     provider = %remote.fmt_short(),
                     "public endpoint published"
                 );
-                Frame::PublishOk(meshly_core_common::protocol::PublishOk {
+                Frame::PublishOk(meshly_core_proto::protocol::PublishOk {
                     service: entry.service,
                     uuid: entry.uuid,
                     url,
@@ -596,7 +596,7 @@ impl ControlHandler {
             Ok(()) => {
                 info!(service = %unpub.service, provider = %remote.fmt_short(),
                     "public endpoint revoked");
-                Frame::UnpublishOk(meshly_core_common::protocol::UnpublishOk {
+                Frame::UnpublishOk(meshly_core_proto::protocol::UnpublishOk {
                     service: unpub.service.clone(),
                 })
                 .write_to(send)
@@ -623,10 +623,10 @@ impl ControlHandler {
     ) -> anyhow::Result<()> {
         match state.resolve_service(&sub.service, &group.id) {
             Some(provider) => {
-                let provider_str = meshly_core_common::canonical_node_id(&provider);
+                let provider_str = meshly_core_proto::canonical_node_id(&provider);
                 info!(service = %sub.service, provider = %provider_str,
                     "subscription resolved");
-                Frame::SubscribeOk(meshly_core_common::protocol::SubscribeOk {
+                Frame::SubscribeOk(meshly_core_proto::protocol::SubscribeOk {
                     service: sub.service.clone(),
                     provider_node_id: Some(provider_str),
                     relay_required: false,
@@ -636,7 +636,7 @@ impl ControlHandler {
             }
             None => {
                 warn!(service = %sub.service, "subscription: service not found");
-                Frame::SubscribeOk(meshly_core_common::protocol::SubscribeOk {
+                Frame::SubscribeOk(meshly_core_proto::protocol::SubscribeOk {
                     service: sub.service.clone(),
                     provider_node_id: None,
                     relay_required: false,
@@ -721,7 +721,7 @@ impl ControlHandler {
     ) -> Option<ConfigEditResult> {
         // Without a valid request_id there is nothing safe to echo back; close
         // just this bi-stream without mutating server state.
-        if meshly_core_common::config_edit::validate_request_id(&edit.request_id).is_err() {
+        if meshly_core_proto::config_edit::validate_request_id(&edit.request_id).is_err() {
             debug!(remote = %remote.fmt_short(), "config-edit rejected: invalid request_id");
             return None;
         }
@@ -752,7 +752,7 @@ impl ControlHandler {
             ));
         }
 
-        let Some(target_id) = meshly_core_common::parse_endpoint_id(&edit.target_node_id) else {
+        let Some(target_id) = meshly_core_proto::parse_endpoint_id(&edit.target_node_id) else {
             return Some(fail(
                 ConfigEditErrorKind::InvalidPayload,
                 "invalid target_node_id",
@@ -917,7 +917,7 @@ fn config_edit_failure(
 }
 
 // ---------------------------------------------------------------------------
-// Tag constants are defined in `meshly_core_common::protocol` and used by both
+// Tag constants are defined in `meshly_core_proto::protocol` and used by both
 // the client and server through `Frame::tag()`. No re-exports needed here.
 // ---------------------------------------------------------------------------
 

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use iroh::EndpointId;
 
-use meshly_core_common::config::ServerConfig;
+use crate::server_config::ServerConfig;
 
 /// Resolve the key file `id` should read.
 ///
@@ -41,7 +41,7 @@ pub fn resolve_path(explicit: Option<&Path>, config_path: &Path) -> Result<PathB
             return Ok(path);
         }
     }
-    meshly_core_common::default_key_file_path().context("locate the default identity key")
+    meshly_core_proto::default_key_file_path().context("locate the default identity key")
 }
 
 /// Load the identity at `path`, generating it when absent.
@@ -50,18 +50,18 @@ pub fn resolve_path(explicit: Option<&Path>, config_path: &Path) -> Result<PathB
 /// create the key before `server.toml` mentions it, and the same key is what
 /// the server will use at startup.
 pub fn load(path: &Path) -> Result<(iroh::SecretKey, PathBuf)> {
-    let (key, paths) = meshly_core_common::load_or_generate_at(path)
+    let (key, paths) = meshly_core_proto::load_or_generate_at(path)
         .with_context(|| format!("load or generate identity {}", path.display()))?;
     Ok((key, paths.key_file))
 }
 
 /// Canonical 64-character lowercase hex NodeID.
 pub fn node_id_hex(id: &EndpointId) -> String {
-    meshly_core_common::canonical_node_id(id)
+    meshly_core_proto::canonical_node_id(id)
 }
 
 /// Unpadded RFC 4648 base32, the encoding `meshly-core-client id --base32`
-/// prints and `meshly_core_common::parse_endpoint_id` accepts on input.
+/// prints and `meshly_core_proto::parse_endpoint_id` accepts on input.
 pub fn node_id_base32(id: &EndpointId) -> String {
     data_encoding::BASE32_NOPAD.encode(id.as_bytes())
 }
@@ -127,12 +127,12 @@ mod tests {
 
         // The engine accepts both spellings and they are the same identity.
         assert_eq!(
-            meshly_core_common::discovery::normalize_node_id(&base32).as_deref(),
+            meshly_core_proto::discovery::normalize_node_id(&base32).as_deref(),
             Some(node_id_hex(&id).as_str())
         );
         // And so does the generic EndpointID parser.
         assert_eq!(
-            meshly_core_common::parse_endpoint_id(&base32),
+            meshly_core_proto::parse_endpoint_id(&base32),
             Some(id)
         );
 

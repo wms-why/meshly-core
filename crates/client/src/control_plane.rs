@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use meshly_core_common::config::{ClientConfig, ServerTargetConfig};
-use meshly_core_common::discovery::{
+use meshly_core_config::config::{ClientConfig, ServerTargetConfig};
+use meshly_core_proto::discovery::{
     CacheTrustKind, ServerCache, ServerCacheEntry, normalize_node_id, normalize_server_url,
     now_unix_secs,
 };
@@ -490,8 +490,8 @@ pub async fn trust(profile: &Profile, options: &TrustOptions) -> Result<TrustRep
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::ServerTargetMode;
-    use meshly_core_common::discovery::{DiscoveryDocument, DiscoveryServerEntry};
+    use meshly_core_config::config::ServerTargetMode;
+    use meshly_core_proto::discovery::{DiscoveryDocument, DiscoveryServerEntry};
 
     const SERVER: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
 
@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(report.mode, "official");
         assert_eq!(
             report.url.as_deref(),
-            Some(meshly_core_common::DEFAULT_SERVER_URL)
+            Some(meshly_core_proto::DEFAULT_SERVER_URL)
         );
         assert_eq!(report.declared_node_id, None);
     }

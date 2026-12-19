@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use meshly_core_common::config::ClientConfig;
+use meshly_core_config::config::ClientConfig;
 
 /// A `client.toml` under edit: where it is, what it holds, and whether it
 /// existed before.
@@ -218,9 +218,7 @@ pub fn to_toml(config: &ClientConfig) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshly_core_common::config::{
-        ConsumeConfig, JoinGroupConfig, ServerTargetConfig as Target, ServerTargetMode,
-    };
+    use meshly_core_config::config::{ConsumeConfig, JoinGroupConfig, ServerTargetConfig as Target, ServerTargetMode};
 
     fn sample() -> ClientConfig {
         ClientConfig {

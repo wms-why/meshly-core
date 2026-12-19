@@ -13,14 +13,14 @@ use clap::Parser;
 use iroh::SecretKey;
 use tempfile::tempdir;
 
-use meshly_core_common::config::GroupConfig;
-use meshly_core_common::group::{Credential, GroupId};
-use meshly_core_common::license::{
+use meshly_core_server::server_config::GroupConfig;
+use meshly_core_proto::group::{Credential, GroupId};
+use meshly_core_server::license_file::{
     CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload,
     LicenseState, ServerMode, default_license_path, default_sig_path, load_license_from_disk,
     now_secs, verify_license,
 };
-use meshly_core_common::policy::{Capability, CapabilitySet, Policy, QuotaTable};
+use meshly_core_server::policy_model::{Capability, CapabilitySet, Policy, QuotaTable};
 
 use meshly_core_server::cli::{Cli, Command, LicenseAction};
 use meshly_core_server::policy::{Action, ClockFn, PolicyEngine};
@@ -129,7 +129,7 @@ fn update_release_key_cannot_authorise_a_licence() {
         verify_license(
             &bytes,
             &sig,
-            meshly_core_common::update::MINISIGN_PUBLIC_KEY,
+            meshly_core_update::MINISIGN_PUBLIC_KEY,
             None,
             NOW
         ),
@@ -138,8 +138,8 @@ fn update_release_key_cannot_authorise_a_licence() {
     // Signing with the licence key does not make the document a valid
     // *release* manifest either; the constants are distinct.
     assert_ne!(
-        meshly_core_common::license::LICENSE_PUBLIC_KEY,
-        meshly_core_common::update::MINISIGN_PUBLIC_KEY
+        meshly_core_server::license_file::LICENSE_PUBLIC_KEY,
+        meshly_core_update::MINISIGN_PUBLIC_KEY
     );
 }
 
@@ -193,7 +193,7 @@ fn node_binding_accepts_the_right_server_and_rejects_others() {
 
     // Bound to this server.
     let mut bound = payload(NOW, ServerMode::Standalone, pro_caps());
-    bound.node_ids = vec![meshly_core_common::canonical_node_id(&this)];
+    bound.node_ids = vec![meshly_core_proto::canonical_node_id(&this)];
     assert!(matches!(
         verify(&bound, Some(this)),
         Ok(LicenseState::Valid { .. })
@@ -201,10 +201,10 @@ fn node_binding_accepts_the_right_server_and_rejects_others() {
 
     // Bound to a different server.
     let mut wrong = payload(NOW, ServerMode::Standalone, pro_caps());
-    wrong.node_ids = vec![meshly_core_common::canonical_node_id(&other)];
+    wrong.node_ids = vec![meshly_core_proto::canonical_node_id(&other)];
     match verify(&wrong, Some(this)) {
         Err(LicenseError::NodeNotBound { node_id }) => {
-            assert_eq!(node_id, meshly_core_common::canonical_node_id(&this));
+            assert_eq!(node_id, meshly_core_proto::canonical_node_id(&this));
         }
         other => panic!("expected NodeNotBound, got {other:?}"),
     }
@@ -221,7 +221,7 @@ fn mode_comes_only_from_a_valid_license_payload() {
     assert_eq!(none.effective_mode(), ServerMode::Standalone);
     assert_eq!(
         none.current().source,
-        meshly_core_common::policy::PolicySource::Local
+        meshly_core_server::policy_model::PolicySource::Local
     );
 
     // Standalone payload: metrics/audit granted, remote admin not.
@@ -302,12 +302,12 @@ trait DecisionExt {
     fn is_deny(&self) -> bool;
 }
 
-impl DecisionExt for meshly_core_common::policy::Decision {
+impl DecisionExt for meshly_core_server::policy_model::Decision {
     fn is_allow(&self) -> bool {
-        matches!(self, meshly_core_common::policy::Decision::Allow)
+        matches!(self, meshly_core_server::policy_model::Decision::Allow)
     }
     fn is_deny(&self) -> bool {
-        matches!(self, meshly_core_common::policy::Decision::Deny(_))
+        matches!(self, meshly_core_server::policy_model::Decision::Deny(_))
     }
 }
 
@@ -372,7 +372,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     };
     let state = ServerState::new(
         &[group],
-        &meshly_core_common::config::GroupsPolicyConfig::default(),
+        &meshly_core_server::server_config::GroupsPolicyConfig::default(),
         &[],
     );
     let consumer = SecretKey::generate().public();
@@ -409,7 +409,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
             caps: &caps,
             capability: Capability::Mesh,
         }),
-        meshly_core_common::policy::Decision::Allow
+        meshly_core_server::policy_model::Decision::Allow
     );
     // ...but licensed-only capabilities are no longer granted.
     assert_eq!(
@@ -419,8 +419,8 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
             caps: &caps,
             capability: Capability::Metrics,
         }),
-        meshly_core_common::policy::Decision::Deny(
-            meshly_core_common::policy::DenyReason::NotLicensed
+        meshly_core_server::policy_model::Decision::Deny(
+            meshly_core_server::policy_model::DenyReason::NotLicensed
         )
     );
 }

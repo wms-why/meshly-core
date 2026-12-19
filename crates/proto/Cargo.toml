@@ -1,0 +1,38 @@
+[package]
+name = "meshly-core-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared wire vocabulary, protocol codecs and crypto helpers for meshly-core"
+
+[lib]
+name = "meshly_core_proto"
+path = "src/lib.rs"
+
+[dependencies]
+iroh.workspace = true
+tokio-util.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "macros"] }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json = "1"
+dirs.workspace = true
+tracing.workspace = true
+hmac.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+hex.workspace = true
+bytes.workspace = true
+futures.workspace = true
+rand.workspace = true
+tempfile = "3"
+data-encoding.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+rand.workspace = true

@@ -42,12 +42,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
+use meshly_core_config::config::{ResolvedServerTarget, ServerTargetMode};
 #[cfg(feature = "discovery")]
-use meshly_core_common::discovery::{
+use meshly_core_proto::discovery::{
     self, DiscoveryDocument, DiscoveryError, ServerCache, ServerCacheEntry, TrustRequest,
 };
-use meshly_core_common::discovery::{TrustAnchor, TrustStatus};
+use meshly_core_proto::discovery::{TrustAnchor, TrustStatus};
 #[cfg(feature = "discovery")]
 use tracing::warn;
 
@@ -111,7 +111,7 @@ pub struct ResolvedControlPlane {
 impl ResolvedControlPlane {
     /// The NodeID as an iroh identity.
     pub fn endpoint_id(&self) -> Result<iroh::EndpointId> {
-        meshly_core_common::parse_endpoint_id(&self.node_id)
+        meshly_core_proto::parse_endpoint_id(&self.node_id)
             .with_context(|| format!("resolved server NodeID {:?}", self.node_id))
     }
 
@@ -203,7 +203,7 @@ async fn resolve_via_http(
     url: &str,
     options: &DiscoveryOptions,
 ) -> Result<ResolvedControlPlane> {
-    use meshly_core_common::discovery::now_unix_secs;
+    use meshly_core_proto::discovery::now_unix_secs;
 
     let cache_path = options.resolved_cache_path()?;
     // A corrupt cache is an error, not an empty cache: silently forgetting a
@@ -352,8 +352,8 @@ async fn resolve_via_http(
 #[cfg(feature = "discovery")]
 mod http {
     use super::*;
-    use meshly_core_common::WELL_KNOWN_CONTROL_PATH;
-    use meshly_core_common::discovery::discovery_document_url;
+    use meshly_core_proto::WELL_KNOWN_CONTROL_PATH;
+    use meshly_core_proto::discovery::discovery_document_url;
     use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH};
     use tracing::debug;
 
@@ -553,7 +553,7 @@ pub async fn fetch_document(base: &str) -> Result<(DiscoveryDocument, Option<Str
 mod tests {
     use super::*;
     #[cfg(feature = "discovery")]
-    use meshly_core_common::discovery::{
+    use meshly_core_proto::discovery::{
         CacheTrustKind, DISCOVERY_SCHEMA_VERSION, DiscoveryServerEntry, SERVER_CACHE_FILE,
     };
     // The redirect policy is exercised directly, without a TLS server.
@@ -561,14 +561,14 @@ mod tests {
     use super::http::{MAX_REDIRECT_HOPS, redirect_decision};
 
     fn node_id(seed: u8) -> String {
-        meshly_core_common::canonical_node_id(&iroh::SecretKey::from_bytes(&[seed; 32]).public())
+        meshly_core_proto::canonical_node_id(&iroh::SecretKey::from_bytes(&[seed; 32]).public())
     }
 
     #[cfg(feature = "discovery")]
     fn document(server: &str) -> DiscoveryDocument {
         DiscoveryDocument {
             version: DISCOVERY_SCHEMA_VERSION,
-            generated_at: meshly_core_common::discovery::now_unix_secs(),
+            generated_at: meshly_core_proto::discovery::now_unix_secs(),
             ttl_secs: 300,
             default_server_id: "primary".into(),
             servers: vec![DiscoveryServerEntry {
@@ -603,7 +603,7 @@ mod tests {
             pinned_node_id: server.into(),
             trust_kind: CacheTrustKind::Tofu,
             etag: etag.map(str::to_string),
-            fetched_at: meshly_core_common::discovery::now_unix_secs(),
+            fetched_at: meshly_core_proto::discovery::now_unix_secs(),
             server_id: Some("primary".into()),
             document: document(server),
         }

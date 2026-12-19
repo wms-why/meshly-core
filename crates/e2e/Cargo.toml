@@ -15,7 +15,9 @@ path = "src/lib.rs"
 # Everything these suites need is a dev-dependency: the crate exists only to
 # host tests that span the server, the client and the test helpers.
 [dev-dependencies]
-meshly-core-common.workspace = true
+meshly-core-proto.workspace = true
+meshly-core-config.workspace = true
+meshly-core-update.workspace = true
 meshly-core-server.workspace = true
 meshly-core-client.workspace = true
 meshly-core-test-support.workspace = true

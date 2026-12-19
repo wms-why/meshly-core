@@ -17,12 +17,12 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
-use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::auth::{EntitlementClaims, sign_entitlement_token};
-use meshly_core_common::config::{AuthMode, GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::account_group_scope;
-use meshly_core_common::keyset::KeySet;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_control;
+use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
+use meshly_core_server::server_config::{AuthMode, GroupConfig, GroupsPolicyConfig};
+use meshly_core_proto::group::account_group_scope;
+use meshly_core_proto::keyset::KeySet;
+use meshly_core_proto::protocol::{
     CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, ConfigEdit, ConfigEditError,
     ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse, ConfigEditResult,
     ConfigEditState, Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo,
@@ -210,7 +210,7 @@ async fn discover(conn: &Connection) -> Vec<PeerInfo> {
 async fn request_edit(
     conn: &Connection,
     edit: ConfigEdit,
-) -> Result<Frame, meshly_core_common::protocol::FrameError> {
+) -> Result<Frame, meshly_core_proto::protocol::FrameError> {
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
     Frame::ConfigEdit(edit).write_to(&mut send).await.unwrap();
     let _ = send.shutdown().await;

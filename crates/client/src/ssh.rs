@@ -30,8 +30,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::handshake::{ServeContext, ServerHandshake, server_handshake};
-use meshly_core_common::tunnel::{BiStream, bridge};
+use meshly_core_proto::handshake::{ServeContext, ServerHandshake, server_handshake};
+use meshly_core_proto::tunnel::{BiStream, bridge};
 
 use crate::provider::{AcceptedSecrets, dial_backend};
 
@@ -64,7 +64,7 @@ pub struct SshSpec {
     pub name: String,
     /// Local `sshd` to bridge to.
     pub local_addr: SocketAddr,
-    /// Secrets a peer may prove; see [`meshly_core_common::handshake::ServeContext`].
+    /// Secrets a peer may prove; see [`meshly_core_proto::handshake::ServeContext`].
     pub accepted_secrets: AcceptedSecrets,
     /// Optional login hint, for display only.
     pub user: Option<String>,

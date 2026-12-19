@@ -1976,8 +1976,10 @@ dependencies = [
  "hex",
  "image",
  "iroh",
- "meshly-core-common",
+ "meshly-core-config",
+ "meshly-core-proto",
  "meshly-core-test-support",
+ "meshly-core-update",
  "minisign",
  "qrcode",
  "rand 0.8.7",
@@ -1999,37 +2001,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "meshly-core-common"
+name = "meshly-core-config"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "dirs",
- "ed25519-dalek",
- "flate2",
- "futures",
- "hex",
- "hmac",
- "iroh",
- "minisign",
- "minisign-verify",
- "rand 0.8.7",
- "reqwest",
- "rustls",
- "semver",
+ "meshly-core-proto",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tar",
  "tempfile",
  "thiserror 1.0.69",
- "tokio",
- "tokio-util",
  "toml",
- "tracing",
- "zip",
 ]
 
 [[package]]
@@ -2040,9 +2020,11 @@ dependencies = [
  "ed25519-dalek",
  "iroh",
  "meshly-core-client",
- "meshly-core-common",
+ "meshly-core-config",
+ "meshly-core-proto",
  "meshly-core-server",
  "meshly-core-test-support",
+ "meshly-core-update",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2050,14 +2032,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshly-core-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "data-encoding",
+ "dirs",
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "hmac",
+ "iroh",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "meshly-core-server"
 version = "0.1.8"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "dashmap",
  "data-encoding",
+ "dirs",
  "ed25519-dalek",
  "futures",
  "hex",
@@ -2065,9 +2075,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
- "meshly-core-common",
+ "meshly-core-config",
+ "meshly-core-proto",
  "meshly-core-test-support",
+ "meshly-core-update",
  "minisign",
+ "minisign-verify",
  "qrcode",
  "rand 0.8.7",
  "rcgen",
@@ -2075,11 +2088,13 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2090,6 +2105,28 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "iroh",
+]
+
+[[package]]
+name = "meshly-core-update"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "flate2",
+ "hex",
+ "minisign",
+ "minisign-verify",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "zip",
 ]
 
 [[package]]

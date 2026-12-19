@@ -22,10 +22,10 @@ use iroh::{Endpoint, EndpointAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
-use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::auth::decode_unverified_claims;
-use meshly_core_common::config_edit::CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_control;
+use meshly_core_proto::auth::decode_unverified_claims;
+use meshly_core_proto::config_edit::CONFIG_EDIT_MAX_ERROR_MESSAGE_LEN;
+use meshly_core_proto::protocol::{
     CAPABILITY_CONFIG_EDIT, CAPABILITY_DISCOVER, CAPABILITY_MULTI_STREAM, CONTROL_ERR_CAPABILITY_DENIED,
     ConfigEdit, ConfigEditError, ConfigEditErrorKind, ConfigEditRequest, ConfigEditResponse,
     ConfigEditResult, ConfigEditState, Discover, DiscoverOk, Frame, Hello, HelloOk, PeerInfo,
@@ -239,7 +239,7 @@ async fn dispatch_config_edit(
     request: ConfigEditRequest,
 ) -> Option<ConfigEditResponse> {
     let request_id = request.request_id.clone();
-    if meshly_core_common::config_edit::validate_request_id(&request_id).is_err() {
+    if meshly_core_proto::config_edit::validate_request_id(&request_id).is_err() {
         return None;
     }
     if let Err(error) = request.validate() {
@@ -380,7 +380,7 @@ async fn config_edit_inner(
         payload,
     };
     if let Err(error) = request.validate() {
-        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
+        if meshly_core_proto::config_edit::validate_request_id(request_id).is_err() {
             return Err(ConfigEditCallError::InvalidRequestId);
         }
         return Ok(ConfigEditResult {
@@ -452,7 +452,7 @@ async fn config_edit_with_capabilities_inner(
     payload: serde_json::Value,
 ) -> std::result::Result<ConfigEditResult, ConfigEditCallError> {
     if !capabilities.iter().any(|c| c == CAPABILITY_CONFIG_EDIT) {
-        if meshly_core_common::config_edit::validate_request_id(request_id).is_err() {
+        if meshly_core_proto::config_edit::validate_request_id(request_id).is_err() {
             return Err(ConfigEditCallError::InvalidRequestId);
         }
         return Ok(ConfigEditResult {
@@ -584,7 +584,7 @@ impl std::fmt::Debug for Registration {
         f.debug_struct("Registration")
             .field(
                 "scope_key",
-                &meshly_core_common::group::redact_scope_key(&self.scope_key),
+                &meshly_core_proto::group::redact_scope_key(&self.scope_key),
             )
             .field("client_info", &self.client_info)
             .field("node_label", &self.node_label)
@@ -791,7 +791,7 @@ pub async fn subscribe_on(conn: &Connection, service: &str) -> Result<Option<iro
             provider_node_id, ..
         }) => match provider_node_id {
             Some(id) => Ok(Some(
-                meshly_core_common::parse_endpoint_id(&id)
+                meshly_core_proto::parse_endpoint_id(&id)
                     .with_context(|| format!("invalid provider id {id:?}"))?,
             )),
             None => Ok(None),
@@ -828,7 +828,7 @@ impl std::fmt::Debug for GroupControl {
             .field("name", &self.name)
             .field(
                 "scope_key",
-                &meshly_core_common::group::redact_scope_key(&self.scope_key),
+                &meshly_core_proto::group::redact_scope_key(&self.scope_key),
             )
             .finish()
     }

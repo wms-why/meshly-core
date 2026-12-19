@@ -9,22 +9,18 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use ed25519_dalek::SigningKey;
 use iroh::{EndpointId, SecretKey};
-use meshly_core_common::group::Credential;
-use meshly_core_common::admin::{
+use meshly_core_proto::group::Credential;
+use meshly_core_server::admin_contract::{
     AdminCommandRequest, AdminPolicyBundle, RevocationKind, RevocationRequest, RevokedJtiEntry,
     sign_request,
 };
-use meshly_core_common::config::{
-    AdminConfig, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig, VerifyingKeyConfig,
-};
-use meshly_core_common::keyset::KeyStatus;
-use meshly_core_common::license::{
+use meshly_core_server::server_config::{AdminConfig, GroupConfig, GroupsPolicyConfig, PublishPolicyConfig, VerifyingKeyConfig};
+use meshly_core_proto::keyset::KeyStatus;
+use meshly_core_server::license_file::{
     LICENSE_SCHEMA_VERSION, LicensePayload, LicenseState, ServerMode,
 };
-use meshly_core_common::policy::{
-    Capability, CapabilitySet, Policy, PolicySource, PublishAdmission, QuotaTable,
-};
-use meshly_core_common::protocol::CONTROL_ERR_SCOPE_REVOKED;
+use meshly_core_server::policy_model::{Capability, CapabilitySet, Policy, PolicySource, PublishAdmission, QuotaTable};
+use meshly_core_proto::protocol::CONTROL_ERR_SCOPE_REVOKED;
 use meshly_core_server::{admin, audit, ctl, registry, store};
 use serde_json::Value;
 use tempfile::tempdir;
@@ -49,7 +45,7 @@ fn free_engine() -> Arc<PolicyEngine> {
 }
 
 fn license_payload(mode: ServerMode, caps: CapabilitySet) -> LicensePayload {
-    let now = meshly_core_common::license::now_secs();
+    let now = meshly_core_server::license_file::now_secs();
     LicensePayload {
         schema_version: LICENSE_SCHEMA_VERSION,
         license_id: "lic-admin".into(),
@@ -71,7 +67,7 @@ fn pro_license() -> LicenseState {
             .into_iter()
             .collect(),
     );
-    let remaining_secs = payload.expires_at - meshly_core_common::license::now_secs();
+    let remaining_secs = payload.expires_at - meshly_core_server::license_file::now_secs();
     LicenseState::Valid {
         payload,
         remaining_secs,
@@ -334,7 +330,7 @@ async fn snapshot_works_on_free_but_audit_export_requires_a_license() {
         audit.record_denial(
             audit::DenialEntry::new(
                 "publish_denied",
-                meshly_core_common::policy::DenyReason::PolicyDenied,
+                meshly_core_server::policy_model::DenyReason::PolicyDenied,
             )
             .node(&format!("{i:064x}")),
         );
@@ -536,7 +532,7 @@ async fn commands_kick_unpublish_and_set_rate() {
     let group = seed_session(&state, &policy, SCOPE_A, node).await;
     let token = group.session_cancel(node).unwrap();
     let body = serde_json::to_vec(&AdminCommandRequest::Kick {
-        node_id: meshly_core_common::canonical_node_id(&node),
+        node_id: meshly_core_proto::canonical_node_id(&node),
         scope_key: Some(SCOPE_A.into()),
     })
     .unwrap();
@@ -562,7 +558,7 @@ async fn commands_kick_unpublish_and_set_rate() {
     state.register_relay_rate(stream_id, rate.clone());
     let body = serde_json::to_vec(&AdminCommandRequest::SetRelayRate {
         stream_id: Some(stream_id),
-        node_id: Some(meshly_core_common::canonical_node_id(&node2)),
+        node_id: Some(meshly_core_proto::canonical_node_id(&node2)),
         bytes_per_sec: 4096,
     })
     .unwrap();
@@ -619,7 +615,7 @@ async fn revocations_accept_token_and_node_and_reject_scope() {
     // node: kicks the live node and refuses reconnect
     let body = revoke(
         RevocationKind::Node,
-        &meshly_core_common::canonical_node_id(&node),
+        &meshly_core_proto::canonical_node_id(&node),
     );
     let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
     assert_eq!(status, 200, "{value}");
@@ -686,7 +682,7 @@ async fn revoked_jtis_persist_restart_kick_and_unpublish() {
     let state = test_state();
     let policy = free_engine();
     let store = test_store(dir.path());
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
 
     let node = SecretKey::generate().public();
     let lease = state
@@ -749,7 +745,7 @@ async fn token_revocation_kicks_only_the_matching_jti_and_unpublishes() {
         test_store(dir.path()),
     ))
     .await;
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
 
     let node = SecretKey::generate().public();
     let other = SecretKey::generate().public();
@@ -815,7 +811,7 @@ async fn imperative_revocations_persist_across_restart() {
     ))
     .await;
     let node = SecretKey::generate().public();
-    let node_hex = meshly_core_common::canonical_node_id(&node);
+    let node_hex = meshly_core_proto::canonical_node_id(&node);
 
     for (kind, target) in [
         (RevocationKind::Token, "jti-durable".to_string()),
@@ -857,7 +853,7 @@ async fn bundle_omitting_previously_revoked_jti_does_not_unrevoke_after_restart(
         test_store(dir.path()),
     ))
     .await;
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
 
     let mut first = policy_bundle(1);
     first.revoked_jtis = vec![RevokedJtiEntry {
@@ -926,7 +922,7 @@ async fn expired_revocations_are_swept_and_not_resurrected() {
     let dir = tempdir().unwrap();
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
     let raw = serde_json::json!({
         "entries": [
             {"kind": "token", "target": "jti-expired", "reason": "old", "expires_at": 1, "revoked_at": 1},
@@ -993,7 +989,7 @@ async fn failed_revocation_write_leaves_live_state_unchanged() {
     assert_eq!(status, 500, "{value}");
     assert!(!state.is_token_revoked("jti-blocked"));
 
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
     let mut bundle = policy_bundle(1);
     bundle.revoked_jtis = vec![RevokedJtiEntry {
         jti: "jti-bundle-blocked".into(),
@@ -1017,7 +1013,7 @@ async fn failed_revocation_write_leaves_live_state_unchanged() {
 async fn bundle_with_many_revoked_jtis_kicks_matching_sessions_in_one_pass() {
     let state = test_state();
     let policy = free_engine();
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
 
     let mut matching = Vec::new();
     for i in 0..3 {
@@ -1088,7 +1084,7 @@ async fn token_revocation_target_matching_scope_and_jti_counts_once() {
         test_store(dir.path()),
     ))
     .await;
-    let now = meshly_core_common::admin::now_secs();
+    let now = meshly_core_server::admin_contract::now_secs();
     let node = SecretKey::generate().public();
     let token = state
         .accept_session_with_auth(
@@ -1124,7 +1120,7 @@ async fn revocations_without_expires_at_default_to_thirty_days() {
     let state = test_state();
     let policy = free_engine();
     let node = SecretKey::generate().public();
-    let node_hex = meshly_core_common::canonical_node_id(&node);
+    let node_hex = meshly_core_proto::canonical_node_id(&node);
     let (addr, cancel) = start_http(server(
         state.clone(),
         policy,
@@ -1133,7 +1129,7 @@ async fn revocations_without_expires_at_default_to_thirty_days() {
     ))
     .await;
 
-    let before = meshly_core_common::admin::now_secs();
+    let before = meshly_core_server::admin_contract::now_secs();
     for (kind, target) in [
         (RevocationKind::Token, "jti-no-expiry".to_string()),
         (RevocationKind::Node, node_hex.clone()),
@@ -1148,7 +1144,7 @@ async fn revocations_without_expires_at_default_to_thirty_days() {
         let (status, value) = http(addr, "POST", "/admin/v1/revocations", Some(&body)).await;
         assert_eq!(status, 200, "{value}");
     }
-    let after = meshly_core_common::admin::now_secs();
+    let after = meshly_core_server::admin_contract::now_secs();
     let ttl = meshly_core_server::revocations::DEFAULT_REVOCATION_TTL_SECS;
     let store = meshly_core_server::revocations::RevocationStore::new(&dir.path().join("state"));
     let loaded = store.load(after).unwrap();
@@ -1220,7 +1216,7 @@ async fn remote_fixture(dir: &Path, expires: bool) -> RemoteFixture {
     let (cert, keyfile) = self_signed(dir);
     let key = test_signing_key();
     let node_id = SecretKey::generate().public();
-    let now = Arc::new(AtomicI64::new(meshly_core_common::license::now_secs()));
+    let now = Arc::new(AtomicI64::new(meshly_core_server::license_file::now_secs()));
     let (license, clock) = managed_license_with_clock(now.clone());
     let policy = PolicyEngine::with_clock(Policy::default_free(), license, clock);
     let state = test_state();
@@ -1278,7 +1274,7 @@ fn ctl_target(f: &RemoteFixture) -> ctl::CtlTarget {
         socket: None,
         url: Some(format!("https://localhost:{}", f.addr.port())),
         signing_key: Some(hex::encode(f.key.to_bytes())),
-        server_id: Some(meshly_core_common::canonical_node_id(&f.node_id)),
+        server_id: Some(meshly_core_proto::canonical_node_id(&f.node_id)),
         key_id: None,
         ca_cert: Some(f.cert.clone()),
     }
@@ -1289,7 +1285,7 @@ async fn remote_key_set_fixture(dir: &Path) -> (RemoteFixture, SigningKey) {
     let active = test_signing_key();
     let retiring = SigningKey::from_bytes(&[8u8; 32]);
     let node_id = SecretKey::generate().public();
-    let now = Arc::new(AtomicI64::new(meshly_core_common::license::now_secs()));
+    let now = Arc::new(AtomicI64::new(meshly_core_server::license_file::now_secs()));
     let (license, clock) = managed_license_with_clock(now);
     let policy = PolicyEngine::with_clock(Policy::default_free(), license, clock);
     let state = test_state();
@@ -1446,8 +1442,8 @@ async fn remote_admin_key_set_verifies_active_and_retiring_kids() {
 async fn remote_admin_key_set_rejects_tampering_replay_and_bad_kids() {
     let dir = tempdir().unwrap();
     let (fixture, _retiring) = remote_key_set_fixture(dir.path()).await;
-    let ts = meshly_core_common::admin::now_secs();
-    let server_id = meshly_core_common::canonical_node_id(&fixture.node_id);
+    let ts = meshly_core_server::admin_contract::now_secs();
+    let server_id = meshly_core_proto::canonical_node_id(&fixture.node_id);
     let sign = |nonce: &str| {
         sign_request(
             &fixture.key,
@@ -1562,7 +1558,7 @@ async fn remote_admin_key_set_rejects_tampering_replay_and_bad_kids() {
 async fn remote_admin_rejects_replayed_nonces_and_expired_licenses() {
     let dir = tempdir().unwrap();
     let fixture = remote_fixture(dir.path(), false).await;
-    let timestamp = meshly_core_common::admin::now_secs();
+    let timestamp = meshly_core_server::admin_contract::now_secs();
     let nonce = "fixed-nonce-1";
     let sig = sign_request(
         &fixture.key,
@@ -1571,7 +1567,7 @@ async fn remote_admin_rejects_replayed_nonces_and_expired_licenses() {
         timestamp,
         nonce,
         b"",
-        &meshly_core_common::canonical_node_id(&fixture.node_id),
+        &meshly_core_proto::canonical_node_id(&fixture.node_id),
     );
     let raw = send_signed(
         &fixture,
@@ -1649,7 +1645,7 @@ async fn send_signed_with_key(
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let mut tls = connector.connect(name, stream).await.unwrap();
     let key_id_header = key_id
-        .map(|kid| format!("{}: {kid}\r\n", meshly_core_common::admin::HEADER_KEY_ID))
+        .map(|kid| format!("{}: {kid}\r\n", meshly_core_server::admin_contract::HEADER_KEY_ID))
         .unwrap_or_default();
     let request = format!(
         "{method} {path} HTTP/1.1\r\nhost: localhost\r\nx-meshly-timestamp: {timestamp}\r\nx-meshly-nonce: {nonce}\r\nx-meshly-signature: {sig}\r\n{key_id_header}content-length: {}\r\nconnection: close\r\n\r\n",
@@ -1756,7 +1752,7 @@ async fn ctl_binary_reaches_the_managed_https_binding() {
             "--signing-key".into(),
             hex::encode(fixture.key.to_bytes()),
             "--server-id".into(),
-            meshly_core_common::canonical_node_id(&fixture.node_id),
+            meshly_core_proto::canonical_node_id(&fixture.node_id),
             "--ca-cert".into(),
             fixture.cert.to_string_lossy().into_owned(),
             "snapshot".into(),

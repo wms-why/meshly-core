@@ -50,8 +50,8 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use meshly_core_common::alpn::alpn_for_service;
-use meshly_core_common::protocol::CAPABILITY_MULTI_STREAM;
+use meshly_core_proto::alpn::alpn_for_service;
+use meshly_core_proto::protocol::CAPABILITY_MULTI_STREAM;
 
 /// How long an idle cached connection is kept before the sweeper drops it.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(120);

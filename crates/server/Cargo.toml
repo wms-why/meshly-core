@@ -22,7 +22,9 @@ name = "meshly-core-server"
 path = "src/main.rs"
 
 [dependencies]
-meshly-core-common.workspace = true
+meshly-core-proto.workspace = true
+meshly-core-config.workspace = true
+meshly-core-update.workspace = true
 iroh.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -38,6 +40,10 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 hex.workspace = true
+base64.workspace = true
+sha2.workspace = true
+dirs.workspace = true
+toml.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
@@ -53,6 +59,8 @@ data-encoding.workspace = true
 # `meshly-core-server invite --format qr | svg` (no `image` feature: the server
 # renders to a terminal or an SVG document, never to a raster file).
 qrcode.workspace = true
+# Offline licence signature verification.
+minisign-verify.workspace = true
 
 [dev-dependencies]
 meshly-core-test-support.workspace = true

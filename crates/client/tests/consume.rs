@@ -4,7 +4,7 @@
 //! `consume::dial_stream` end-to-end over real Iroh endpoints, using the
 //! `meshly_core_client` library.
 //!
-//! Protocol summary: see `crates/common/src/protocol.rs`. The
+//! Protocol summary: see `crates/proto/src/protocol.rs`. The
 //! `dial_direct` / `dial_relay` paths use the production handshake —
 //! the only thing inlined here is the test scaffolding for spinning
 //! up an ExposeHandler that mirrors what a real meshly-core-client's
@@ -25,10 +25,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::debug;
 
-use meshly_core_common::alpn::{alpn_data, alpn_for_service};
-use meshly_core_common::config::{ResolvedServerTarget, ServerTargetMode};
-use meshly_core_common::protocol::Frame;
-use meshly_core_common::tunnel::{BiStream, bridge};
+use meshly_core_proto::alpn::{alpn_data, alpn_for_service};
+use meshly_core_config::config::{ResolvedServerTarget, ServerTargetMode};
+use meshly_core_proto::protocol::Frame;
+use meshly_core_proto::tunnel::{BiStream, bridge};
 
 use meshly_core_client::ServerAddrCell;
 use meshly_core_client::consume::{
@@ -158,7 +158,7 @@ async fn make_consume_state(
             ResolvedServerTarget {
                 mode: ServerTargetMode::SelfHosted,
                 url: None,
-                node_id: Some(meshly_core_common::canonical_node_id(&server_node_id)),
+                node_id: Some(meshly_core_proto::canonical_node_id(&server_node_id)),
                 region: None,
                 addrs: Vec::new(),
                 relay_url: None,

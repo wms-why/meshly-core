@@ -31,24 +31,21 @@ jobs:
         with:
           components: clippy
       - run: cargo test --workspace --locked
-      # R5: embedders build these crates with `default-features = false`, so the
-      # non-default feature sets have to compile on their own — including every
-      # `common` feature *alone*, because a feature that quietly needs a sibling
-      # (a test reaching into `update`, a config module calling `admin`) only
-      # breaks for whoever enables that one flag. `--all-targets` covers the
-      # unit and integration tests too.
+      # R5: every library crate and the client's reduced feature sets have to
+      # compile with `--no-default-features`; `--all-targets` covers unit and
+      # integration tests too. The split crates no longer have optional
+      # server/update/licence features to enumerate one by one.
       - name: feature matrix (R5)
         run: |
-          cargo check --locked -p meshly-core-common --no-default-features --all-targets
-          cargo check --locked -p meshly-core-common --no-default-features --features update --all-targets
-          cargo check --locked -p meshly-core-common --no-default-features --features license --all-targets
-          cargo check --locked -p meshly-core-common --no-default-features --features server-config --all-targets
-          cargo check --locked -p meshly-core-common --no-default-features --features admin --all-targets
+          cargo check --locked -p meshly-core-proto --no-default-features --all-targets
+          cargo check --locked -p meshly-core-config --no-default-features --all-targets
+          cargo check --locked -p meshly-core-update --no-default-features --all-targets
+          cargo check --locked -p meshly-core-server --no-default-features --all-targets
           cargo check --locked -p meshly-core-client --no-default-features --all-targets
           cargo check --locked -p meshly-core-client --no-default-features --features pair-image --all-targets
           cargo check --locked -p meshly-core-client --no-default-features --features cli --all-targets
-          # The reduced-feature common set is clippy-clean too, not just check-clean.
-          cargo clippy --locked -p meshly-core-common --no-default-features --all-targets -- -D warnings
+          # The reduced-feature library set is clippy-clean too, not just check-clean.
+          cargo clippy --locked -p meshly-core-proto -p meshly-core-config -p meshly-core-update --no-default-features --all-targets -- -D warnings
       # R4: every target — unit tests, integration tests, benches and the
       # binaries — must be clippy-clean. `--all-targets` is what keeps test
       # scaffolding from rotting behind a green `cargo test`.
@@ -69,7 +66,7 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked -p meshly-core-common -p meshly-core-client
+      - run: cargo test --locked -p meshly-core-proto -p meshly-core-config -p meshly-core-update -p meshly-core-client
 
   check-macos:
     name: clippy & test (macos)
@@ -80,4 +77,4 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked -p meshly-core-common -p meshly-core-client
+      - run: cargo test --locked -p meshly-core-proto -p meshly-core-config -p meshly-core-update -p meshly-core-client
