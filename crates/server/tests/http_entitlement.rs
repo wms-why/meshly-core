@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use iroh::Endpoint;
 use iroh::endpoint::presets;
+use meshly_core_common::group::Credential;
 use meshly_core_common::config::{GroupsPolicyConfig, HttpConfig, ServerConfig};
 use meshly_core_server::http;
 use meshly_core_server::policy::{PolicyEngine, SessionAuth};
@@ -162,7 +163,7 @@ async fn public_ingress_refuses_revoked_and_expired_provider_tokens() {
     let revoked_provider = iroh::SecretKey::generate().public();
     let revoked_lease = state
         .accept_session_with_auth(
-            SCOPE,
+            &Credential::new(SCOPE),
             revoked_provider,
             "revoked".into(),
             policy.session_caps(),
@@ -194,7 +195,7 @@ async fn public_ingress_refuses_revoked_and_expired_provider_tokens() {
     let expired_provider = iroh::SecretKey::generate().public();
     let expired_lease = state
         .accept_session_with_auth(
-            SCOPE,
+            &Credential::new(SCOPE),
             expired_provider,
             "expired".into(),
             policy.session_caps(),
@@ -249,7 +250,7 @@ async fn public_ingress_refuses_revoked_provider_node() {
     let node_provider = iroh::SecretKey::generate().public();
     let node_group = state
         .accept_session(
-            SCOPE_B,
+            &Credential::new(SCOPE_B),
             node_provider,
             "node-revoked".into(),
             policy.session_caps(),

@@ -248,7 +248,7 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
     assert_eq!(group.kind(), GroupKind::Account);
     assert_eq!(
         state
-            .resolve_service("web", &expected_scope)
+            .resolve_service("web", &state.group(&expected_scope).expect("account group").id)
             .map(|id| id.to_string()),
         Some(node_id.clone()),
         "provider registered in the account group",
@@ -399,7 +399,7 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     assert_eq!(snapshot.control_plane.trust, "pinned_by_config");
     assert_eq!(
         state
-            .resolve_service("web", &expected_scope)
+            .resolve_service("web", &state.group(&expected_scope).expect("account group").id)
             .map(|id| id.to_string()),
         Some(node_id.clone()),
         "provider registered after hot login",
@@ -965,7 +965,7 @@ async fn different_subject_token_replaces_the_account_session() {
     let bob_scope = account_group_scope("bob");
     assert_eq!(
         state
-            .resolve_service("web", &bob_scope)
+            .resolve_service("web", &state.group(&bob_scope).expect("bob account group").id)
             .map(|id| id.to_string()),
         Some(node_id.clone()),
         "provider re-registered under the new account scope"

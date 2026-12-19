@@ -46,7 +46,10 @@
 //! separate reserved [`ACCOUNT_SCOPE_PREFIX`] (`"u1:"`), so a client-supplied
 //! `group_token` can never collide with an account group.
 
+use std::fmt;
+
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -66,6 +69,8 @@ pub const SCOPE_DOMAIN: &[u8] = b"meshly/group-scope-v1";
 pub const DATA_DOMAIN: &[u8] = b"meshly/group-data-v1";
 /// Domain-separation key for [`derive_account_data_key`].
 pub const ACCOUNT_DATA_DOMAIN: &[u8] = b"meshly/account-data-v1";
+/// Domain-separation prefix for server-minted static [`GroupId`]s.
+const GROUP_ID_DOMAIN: &[u8] = b"meshly/group-id-v1\0";
 
 /// Maximum group-name length in UTF-8 bytes.
 pub const MAX_NAME_LEN: usize = 64;
@@ -251,6 +256,160 @@ pub fn redact_scope_key(scope_key: &str) -> String {
     }
 }
 
+/// The namespace a presented credential claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredentialKind {
+    /// Canonical derived credential: `g1:` followed by 64 lowercase hex.
+    Derived,
+    /// A legacy operator token (anything not claiming a reserved namespace).
+    Legacy,
+    /// Canonical account-group scope: `u1:` followed by 64 lowercase hex.
+    Account,
+    /// Claims the reserved `u1:` account namespace but is not canonical.
+    ReservedAccount,
+}
+
+impl CredentialKind {
+    /// Whether this credential claims the reserved account namespace, whether
+    /// it is canonical or malformed.
+    pub fn is_account_namespace(self) -> bool {
+        matches!(self, Self::Account | Self::ReservedAccount)
+    }
+}
+
+/// The secret a client presents in `Hello.group_token`.
+///
+/// Its `Debug` and `Display` impls always pass through [`redact_scope_key`], so
+/// the raw credential is never logged whole. Call [`Credential::as_str`] only
+/// at wire/storage boundaries. Deliberately not serializable: it is a secret,
+/// so a response format must never be able to put it on the wire.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Credential(String);
+
+impl Credential {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// The raw credential string. Never log the returned value.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Classify the credential once so call sites do not re-apply the three
+    /// namespace predicates by hand.
+    pub fn kind(&self) -> CredentialKind {
+        if is_derived_scope_key(&self.0) {
+            CredentialKind::Derived
+        } else if is_account_scope_key(&self.0) {
+            CredentialKind::Account
+        } else if has_account_scope_prefix(&self.0) {
+            CredentialKind::ReservedAccount
+        } else {
+            CredentialKind::Legacy
+        }
+    }
+
+    /// The canonical account identity this credential names, when its shape is
+    /// a valid account-group scope.
+    pub fn account_group_id(&self) -> Option<GroupId> {
+        (self.kind() == CredentialKind::Account).then(|| GroupId::new(self.0.clone()))
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&redact_scope_key(&self.0))
+    }
+}
+
+impl fmt::Display for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&redact_scope_key(&self.0))
+    }
+}
+
+impl From<&str> for Credential {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for Credential {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+/// Opaque, non-secret group identity.
+///
+/// Distinct from the [`Credential`] that opens the group: an account group's
+/// id is derived from the verified `sub`, a static entry's id from its config
+/// entry, and an ad-hoc group's id is minted by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GroupId(String);
+
+impl GroupId {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Derive the account group identity from a verified entitlement `sub`.
+    pub fn from_account_subject(subject: &str) -> Self {
+        Self(account_group_scope(subject))
+    }
+
+    /// Derive a stable opaque identity for a static `[[group]]` entry from
+    /// its config-level scope string, without exposing that credential as the
+    /// identity value.
+    pub fn from_config_entry(config_scope_key: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(GROUP_ID_DOMAIN);
+        hasher.update(config_scope_key.as_bytes());
+        Self(format!("id:{}", hex::encode(hasher.finalize())))
+    }
+
+    /// Whether this identity has the canonical account-group shape.
+    pub fn is_account(&self) -> bool {
+        is_account_scope_key(&self.0)
+    }
+}
+
+impl fmt::Display for GroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for GroupId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for GroupId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for GroupId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for GroupId {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +559,43 @@ mod tests {
 
     fn is_prefix(prefix: &str, full: &str) -> bool {
         full.starts_with(prefix)
+    }
+
+    #[test]
+    fn credentials_classify_namespaces_and_never_log_raw() {
+        let derived = derive_scope_key("home", "pw").unwrap();
+        let account = account_group_scope("user-1");
+        assert_eq!(Credential::new(&derived).kind(), CredentialKind::Derived);
+        assert_eq!(Credential::new(&account).kind(), CredentialKind::Account);
+        assert_eq!(
+            Credential::new("u1:not-hex").kind(),
+            CredentialKind::ReservedAccount
+        );
+        assert_eq!(
+            Credential::new("legacy-secret-token").kind(),
+            CredentialKind::Legacy
+        );
+        let credential = Credential::new("legacy-secret-token");
+        assert_eq!(format!("{credential}"), "<redacted>");
+        assert_eq!(format!("{credential:?}"), "<redacted>");
+        assert!(!format!("{credential:?}").contains("legacy-secret-token"));
+        let derived_credential = Credential::new(&derived);
+        assert_eq!(format!("{derived_credential}"), redact_scope_key(&derived));
+        assert!(!format!("{derived_credential:?}").contains(&derived[10..]));
+    }
+
+    #[test]
+    fn group_ids_are_derived_or_minted_separately_from_credentials() {
+        let credential = "super-secret-token";
+        let id = GroupId::from_config_entry(credential);
+        assert_eq!(id, GroupId::from_config_entry(credential));
+        assert_ne!(id.as_str(), credential);
+        assert!(!id.as_str().contains(credential));
+
+        let account = GroupId::from_account_subject("user-1");
+        assert!(account.is_account());
+        assert_eq!(account.as_str(), account_group_scope("user-1"));
+        assert_eq!(account, GroupId::new(account_group_scope("user-1")));
     }
 
     #[test]

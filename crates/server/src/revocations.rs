@@ -62,7 +62,7 @@ pub(crate) struct Revocations {
     /// Revoked nodes (admin API). Checked before admitting a session and before
     /// relaying, and enforced until `expires_at` (if any).
     revoked_nodes: DashMap<EndpointId, RevocationRecord>,
-    /// Revoked legacy tokens by `scope_key` (admin API).
+    /// Revoked legacy tokens / entitlement jti strings (admin API).
     revoked_tokens: DashMap<String, RevocationRecord>,
 }
 
@@ -102,7 +102,7 @@ impl Revocations {
         true
     }
 
-    /// Revoke a legacy token / scope key used as one.
+    /// Revoke a token id / presented credential string.
     pub(crate) fn revoke_token(&self, token: &str, reason: &str, expires_at: i64) -> bool {
         self.try_revoke_token(token, reason, expires_at)
     }

@@ -950,7 +950,7 @@ impl HttpIngress {
             .ok_or(StatusCode::NOT_FOUND)?;
         // Revoked legacy tokens or provider nodes apply to already-published
         // endpoints too, not only to new sessions/relays.
-        if self.state.is_token_revoked(&endpoint.scope_key)
+        if self.state.is_group_credential_revoked(&endpoint.group_id)
             || self.state.is_node_revoked(endpoint.provider_id)
         {
             return Err(StatusCode::FORBIDDEN);
@@ -960,11 +960,11 @@ impl HttpIngress {
         // endpoints immediately, not only to new publishes/relays.
         if let Some(auth) = self
             .state
-            .session_auth(&endpoint.scope_key, endpoint.provider_id)
+            .session_auth(&endpoint.group_id, endpoint.provider_id)
         {
             let policy = &self.limits.policy;
             let skew = policy.auth_config().clock_skew_secs;
-            if self.state.is_token_revoked(&auth.jti)
+            if self.state.is_token_revoked(auth.jti.as_str())
                 || policy.now_secs() > auth.expires_at.saturating_add(skew)
             {
                 return Err(StatusCode::FORBIDDEN);

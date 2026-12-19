@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use iroh::EndpointId;
+use meshly_core_common::group::GroupId;
 use meshly_core_common::identity::canonical_node_id;
 
 use crate::registry::ServerState;
@@ -81,7 +82,10 @@ impl ServerState {
         }
         let mut targets: Vec<(Arc<Group>, EndpointId, u64)> = Vec::new();
         for group in self.registry.groups_snapshot_arcs() {
-            let scope_match = scopes.contains(group.scope_key.as_str());
+            let scope_match = self
+                .registry
+                .credential_for_group(&group.id)
+                .is_some_and(|credential| scopes.contains(credential.as_str()));
             for entry in group.sessions.iter() {
                 let jti_match = entry
                     .value()
@@ -125,7 +129,7 @@ impl ServerState {
         true
     }
 
-    /// Revoke a legacy token / scope key used as one.
+    /// Revoke a legacy token / scope key or entitlement jti string.
     pub fn revoke_token(&self, token: &str, reason: &str, expires_at: i64) {
         let _ = self.try_revoke_token(token, reason, expires_at);
     }
@@ -146,6 +150,14 @@ impl ServerState {
     #[allow(dead_code)] // consumed by entitlement-token verification
     pub fn is_token_revoked(&self, token_id: &str) -> bool {
         self.revocations.is_token_revoked(token_id)
+    }
+
+    /// Whether the credential that opens `group_id` is revoked.
+    pub(crate) fn is_group_credential_revoked(&self, group_id: &GroupId) -> bool {
+        match self.registry.credential_for_group(group_id) {
+            Some(credential) => self.is_token_revoked(credential.as_str()),
+            None => self.is_token_revoked(group_id.as_str()),
+        }
     }
 
     /// Whether `node` is currently revoked (expired entries are swept).

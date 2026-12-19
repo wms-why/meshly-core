@@ -12,7 +12,7 @@ use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
-use meshly_core_common::group::derive_scope_key;
+use meshly_core_common::group::{Credential, derive_scope_key};
 use meshly_core_common::policy::CapabilitySet;
 use meshly_core_common::protocol::{
     CAPABILITY_DISCOVER, CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_UNKNOWN_GROUP, DiscoverOk, Frame,
@@ -476,7 +476,7 @@ async fn relay_is_allowed_across_groups_but_denies_strangers_and_revoked() {
     let home_provider: EndpointId = SecretKey::generate().public();
     let home_group = state
         .accept_session(
-            &home,
+            &Credential::new(home.as_str()),
             home_consumer,
             "home-consumer".into(),
             CapabilitySet::free_defaults(),
@@ -493,7 +493,7 @@ async fn relay_is_allowed_across_groups_but_denies_strangers_and_revoked() {
     let work_provider: EndpointId = SecretKey::generate().public();
     let work_group = state
         .accept_session(
-            &work,
+            &Credential::new(work.as_str()),
             work_consumer,
             "work-consumer".into(),
             CapabilitySet::free_defaults(),
@@ -508,11 +508,11 @@ async fn relay_is_allowed_across_groups_but_denies_strangers_and_revoked() {
     // Same group: the consumer's own group is returned.
     assert_eq!(
         state.verify_relay_target(home_consumer, home_provider, "ssh"),
-        Some(home.clone())
+        Some(home_group.id.clone())
     );
     assert_eq!(
         state.verify_relay_target(work_consumer, work_provider, "ssh"),
-        Some(work.clone())
+        Some(work_group.id.clone())
     );
 
     // Exposure is not bound to a group (G1): a consumer in one group may
@@ -520,11 +520,11 @@ async fn relay_is_allowed_across_groups_but_denies_strangers_and_revoked() {
     // session's group, because that is where its capabilities/auth live.
     assert_eq!(
         state.verify_relay_target(work_consumer, home_provider, "ssh"),
-        Some(work.clone())
+        Some(work_group.id.clone())
     );
     assert_eq!(
         state.verify_relay_target(home_consumer, work_provider, "ssh"),
-        Some(home.clone())
+        Some(home_group.id.clone())
     );
 
     // A consumer with no session at all is refused.
@@ -603,8 +603,18 @@ async fn server_registry_never_holds_the_plaintext_password() {
     let group = state
         .group(&expected)
         .expect("indexed by derived scope key");
-    assert_eq!(group.scope_key, expected);
-    assert!(!group.scope_key.contains(password));
+    assert!(!group.id.as_str().contains(password));
+    assert!(
+        state
+            .group_by_scope_key(&expected)
+            .is_some_and(|g| g.id == group.id),
+        "the credential still resolves to the group identity"
+    );
+    assert_ne!(
+        group.id.as_str(),
+        expected,
+        "identity is distinct from the credential that opens it"
+    );
     // Nothing in the registry's Debug output (what a log line or a panic
     // message would print) contains the password.
     let debug = format!("{state:?}");
@@ -615,7 +625,7 @@ async fn server_registry_never_holds_the_plaintext_password() {
     // The scope key is not the data key and cannot stand in for it.
     let data_key = meshly_core_common::group::derive_data_key("home", password).unwrap();
     assert_ne!(
-        group.scope_key.trim_start_matches("g1:"),
+        expected.trim_start_matches("g1:"),
         hex::encode(data_key)
     );
 }
@@ -659,7 +669,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
     let provider_b: EndpointId = SecretKey::generate().public();
     let group_a = state
         .accept_session(
-            &first,
+            &Credential::new(first.as_str()),
             provider_a,
             "a".into(),
             CapabilitySet::free_defaults(),
@@ -668,7 +678,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
         .expect("first home");
     let group_b = state
         .accept_session(
-            &second,
+            &Credential::new(second.as_str()),
             provider_b,
             "b".into(),
             CapabilitySet::free_defaults(),
@@ -687,7 +697,7 @@ async fn same_named_groups_cannot_interfere_with_publish() {
         .publish(&first, "web", provider_a, uuid)
         .expect("first group publishes");
     assert_eq!(entry.group, "home", "status keeps the display name");
-    assert_eq!(entry.scope_key, first, "ownership is tracked by scope key");
+    assert_eq!(entry.group_id, group_a.id, "ownership is tracked by group identity");
 
     // A uuid is globally unique, so the same-named sibling cannot steal it,
     // even though both groups expose a service called "web".

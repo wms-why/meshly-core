@@ -15,8 +15,7 @@ use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
 use meshly_core_common::group::{
-    account_group_scope, has_account_scope_prefix, is_account_scope_key, is_derived_scope_key,
-    redact_scope_key,
+    Credential, CredentialKind, GroupId, redact_scope_key,
 };
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{CapabilitySet, Decision, DenyReason};
@@ -47,9 +46,14 @@ const ACCOUNT_DISPLAY_PREFIX: &str = "account:";
 /// closing after a reconnect cannot tear down the replacement session's
 /// services or published endpoints.
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ADHOC_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_session_id() -> u64 {
     NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_adhoc_group_id() -> GroupId {
+    GroupId::new(format!("adhoc:{}", NEXT_ADHOC_GROUP_ID.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Groups, live sessions, registered services and the ad-hoc policy.
@@ -109,9 +113,10 @@ impl SessionReject {
 }
 
 struct RegistryInner {
-    /// `scope_key` → group. The key is what `Hello.group_token` carries: a
-    /// derived `g1:<hex>` or a legacy operator token.
-    groups: HashMap<String, Arc<Group>>,
+    /// Opaque group identity → group.
+    groups: HashMap<GroupId, Arc<Group>>,
+    /// Presented group-token credential → the group it opens.
+    credentials: HashMap<Credential, GroupId>,
 }
 
 // Manual Debug impl because the contents are mostly DashMap internals.
@@ -130,11 +135,14 @@ impl std::fmt::Debug for RegistryInner {
     }
 }
 
-/// One group: its identifier, display name, live sessions and services.
+/// One group: its identity, display name, live sessions and services.
 #[derive(Debug)]
 pub struct Group {
-    /// The identifier clients present in `Hello.group_token`. Unique.
-    pub scope_key: String,
+    /// Opaque, non-secret group identity. Unique.
+    pub id: GroupId,
+    /// The credential that opens this group. Kept on the group so identity ->
+    /// credential lookup is O(1) and disappears with the group.
+    credential: Option<Credential>,
     /// Human-readable name for logs and `--status`. For ad-hoc groups this is
     /// a redacted prefix, never the full key.
     display_name: String,
@@ -145,9 +153,15 @@ pub struct Group {
 }
 
 impl Group {
-    fn new(scope_key: String, display_name: String, kind: GroupKind) -> Arc<Self> {
+    fn new(
+        id: GroupId,
+        credential: Option<Credential>,
+        display_name: String,
+        kind: GroupKind,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            scope_key,
+            id,
+            credential,
             display_name,
             kind,
             sessions: DashMap::new(),
@@ -216,20 +230,32 @@ impl Registry {
     /// `[groups]` ad-hoc policy.
     pub(crate) fn new(groups: &[GroupConfig], policy: &GroupsPolicyConfig) -> Self {
         let mut map = HashMap::with_capacity(groups.len());
+        let mut credentials = HashMap::with_capacity(groups.len());
         for g in groups {
-            let Some(scope_key) = g.scope_key() else {
+            let Some(raw_scope) = g.scope_key() else {
                 // `validate_server` rejects this; skip rather than panic so a
                 // hand-built config cannot take the server down at startup.
                 tracing::error!(group = %g.name, "group has neither password nor group_token; skipping");
                 continue;
             };
+            let credential = Credential::new(raw_scope);
+            let id = GroupId::from_config_entry(credential.as_str());
+            credentials.insert(credential.clone(), id.clone());
             map.insert(
-                scope_key.clone(),
-                Group::new(scope_key, g.name.clone(), GroupKind::Static),
+                id.clone(),
+                Group::new(
+                    id,
+                    Some(credential),
+                    g.name.clone(),
+                    GroupKind::Static,
+                ),
             );
         }
         Self {
-            inner: RwLock::new(RegistryInner { groups: map }),
+            inner: RwLock::new(RegistryInner {
+                groups: map,
+                credentials,
+            }),
             allow_adhoc: policy.allow_adhoc,
             max_adhoc_groups: policy.max_adhoc_groups,
         }
@@ -263,10 +289,19 @@ impl Registry {
         }
         let still_ours = inner
             .groups
-            .get(&group.scope_key)
+            .get(&group.id)
             .is_some_and(|cur| Arc::ptr_eq(cur, group));
         if still_ours {
-            inner.groups.remove(&group.scope_key);
+            inner.groups.remove(&group.id);
+            if group.kind() == GroupKind::Adhoc
+                && let Some(credential) = &group.credential
+                && inner
+                    .credentials
+                    .get(credential)
+                    .is_some_and(|id| id == &group.id)
+            {
+                inner.credentials.remove(credential);
+            }
             tracing::info!(
                 group = %group.display_name(),
                 "ephemeral group reclaimed: last session dropped"
@@ -303,13 +338,17 @@ impl Registry {
             .any(|group| group.sessions.contains_key(&provider))
     }
 
-    /// Look up a group by `scope_key`, falling back to its display name.
-    ///
-    /// Production paths always use the `scope_key`; the name fallback exists
-    /// for operator tooling and tests.
+    /// Look up a group by identity or credential, falling back to display
+    /// name for operator tooling and tests.
     pub(crate) fn group(&self, key: &str) -> Option<Arc<Group>> {
         let inner = self.inner.read().ok()?;
-        if let Some(g) = inner.groups.get(key) {
+        let identity = GroupId::new(key);
+        if let Some(g) = inner.groups.get(&identity) {
+            return Some(g.clone());
+        }
+        if let Some(id) = inner.credentials.get(&Credential::new(key))
+            && let Some(g) = inner.groups.get(id)
+        {
             return Some(g.clone());
         }
         inner
@@ -319,44 +358,74 @@ impl Registry {
             .cloned()
     }
 
-    /// Look up a group by `scope_key` only (O(1), no display-name fallback).
+    /// Look up a group by identity only, or by the credential that opens it.
     ///
-    /// This is the identity used by `publish` / `unpublish`: display names
-    /// are not unique (two `"home"` groups with different passwords), so
-    /// resolving a publish target by name could hit the wrong group.
+    /// Display names are not unique (two `"home"` groups with different
+    /// passwords), so this never falls back to them.
     pub(crate) fn group_by_scope_key(&self, scope_key: &str) -> Option<Arc<Group>> {
-        self.inner.read().ok()?.groups.get(scope_key).cloned()
+        let inner = self.inner.read().ok()?;
+        let identity = GroupId::new(scope_key);
+        if let Some(g) = inner.groups.get(&identity) {
+            return Some(g.clone());
+        }
+        let id = inner.credentials.get(&Credential::new(scope_key))?;
+        inner.groups.get(id).cloned()
     }
 
-    /// Authenticate by `scope_key` (O(1)). Returns the matching group.
-    ///
-    /// Production `Hello` goes through [`ServerState::accept_session`] (which
-    /// also creates ad-hoc groups and inserts the session atomically); this
-    /// is the read-only form used by tests and tooling.
+    /// Look up a group by opaque identity (no credential fallback).
+    pub(crate) fn group_by_id(&self, group_id: &GroupId) -> Option<Arc<Group>> {
+        self.inner.read().ok()?.groups.get(group_id).cloned()
+    }
+
+    /// Resolve an identity or credential string to a group identity.
+    pub(crate) fn resolve_group_id(&self, key: &str) -> Option<GroupId> {
+        let inner = self.inner.read().ok()?;
+        let identity = GroupId::new(key);
+        if inner.groups.contains_key(&identity) {
+            return Some(identity);
+        }
+        inner.credentials.get(&Credential::new(key)).cloned()
+    }
+
+    /// Authenticate a presented credential (O(1)). Returns the matching group.
     #[allow(dead_code)]
-    pub(crate) fn authenticate(&self, scope_key: &str) -> Option<Arc<Group>> {
-        self.inner.read().ok()?.groups.get(scope_key).cloned()
+    pub(crate) fn authenticate(&self, credential: &Credential) -> Option<Arc<Group>> {
+        let inner = self.inner.read().ok()?;
+        let id = inner.credentials.get(credential)?;
+        inner.groups.get(id).cloned()
     }
 
-    /// Admit a control session: authenticate `scope_key`, creating an ad-hoc
-    /// group when policy allows, and register the session atomically.
-    ///
-    /// The revocation check, the cap check, the find-or-create, and the
-    /// session insert all happen under **one** write lock, which is what
-    /// makes this safe against a concurrent [`ServerState::drop_session`]
-    /// reclamation.
-    ///
-    /// `caps` is the capability snapshot to store on the session (from
-    /// `PolicyEngine::session_caps`). `policy` is evaluated **under the same
-    /// write lock** that adds the session, so the `max_sessions` quota (and
-    /// any future session-level rule in `PolicyEngine::decide`) is checked
-    /// atomically and two concurrent `Hello`s cannot both slip past the last
-    /// slot. Sessions that already exist for `node` are re-touched, not
-    /// counted twice.
+    /// The credential that opens `group_id`, looked up by identity in O(1).
+    pub(crate) fn credential_for_group(&self, group_id: &GroupId) -> Option<Credential> {
+        let inner = self.inner.read().ok()?;
+        if let Some(credential) = inner
+            .groups
+            .get(group_id)
+            .and_then(|group| group.credential.clone())
+        {
+            return Some(credential);
+        }
+        group_id
+            .is_account()
+            .then(|| Credential::new(group_id.as_str()))
+    }
+
+    pub(crate) fn scope_key_prefix_for_group(&self, group_id: &GroupId) -> String {
+        self.credential_for_group(group_id)
+            .map(|credential| redact_scope_key(credential.as_str()))
+            .unwrap_or_else(|| redact_scope_key(group_id.as_str()))
+    }
+
+}
+
+/// Admission and read surface for groups.
+impl Registry {
+    /// Admit a control session for `credential`, creating an ad-hoc group when
+    /// policy allows, and register the session atomically.
     #[allow(dead_code)] // convenience wrapper kept for tests; production uses `_with_auth`.
     pub(crate) fn accept_session(
         &self,
-        scope_key: &str,
+        credential: &Credential,
         node: EndpointId,
         node_label: String,
         caps: CapabilitySet,
@@ -364,7 +433,7 @@ impl Registry {
         revocations: &Revocations,
     ) -> Result<Arc<Group>, SessionReject> {
         self.accept_session_with_auth(
-            scope_key,
+            credential,
             node,
             node_label,
             caps,
@@ -381,7 +450,7 @@ impl Registry {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept_session_with_auth(
         &self,
-        scope_key: &str,
+        credential: &Credential,
         node: EndpointId,
         node_label: String,
         caps: CapabilitySet,
@@ -406,7 +475,7 @@ impl Registry {
                 deny_reason: None,
             });
         }
-        if let Some(reason) = revocations.revoked_token_reason(scope_key) {
+        if let Some(reason) = revocations.revoked_token_reason(credential.as_str()) {
             return Err(SessionReject {
                 code: CONTROL_ERR_SCOPE_REVOKED,
                 reason: format!("token revoked: {reason}"),
@@ -416,13 +485,18 @@ impl Registry {
 
         // The `u1:` namespace is reserved for account groups. The only way
         // to enter one is a verified entitlement whose `sub` derives exactly
-        // that scope; a raw `group_token` is rejected by `control.rs` and an
-        // internal caller cannot forge one here.
-        let is_account = is_account_scope_key(scope_key);
-        if has_account_scope_prefix(scope_key) {
-            let matches_auth = auth
-                .as_ref()
-                .is_some_and(|a| account_group_scope(&a.user_id) == scope_key);
+        // that identity; a raw `group_token` is rejected by `control.rs` and
+        // an internal caller cannot forge one here.
+        let kind = credential.kind();
+        let is_account = kind == CredentialKind::Account;
+        if kind.is_account_namespace() {
+            let matches_auth = credential
+                .account_group_id()
+                .zip(
+                    auth.as_ref()
+                        .map(|a| GroupId::from_account_subject(&a.user_id)),
+                )
+                .is_some_and(|(credential_id, subject_id)| credential_id == subject_id);
             if !is_account || !matches_auth {
                 return Err(SessionReject {
                     code: CONTROL_ERR_UNKNOWN_GROUP,
@@ -432,10 +506,18 @@ impl Registry {
             }
         }
 
-        if let Some(group) = inner.groups.get(scope_key) {
+        let resolved_id = if is_account {
+            auth.as_ref()
+                .map(|a| GroupId::from_account_subject(&a.user_id))
+        } else {
+            inner.credentials.get(credential).cloned()
+        };
+        if let Some(group_id) = resolved_id
+            && let Some(group) = inner.groups.get(&group_id)
+        {
             let is_new_session = !group.sessions.contains_key(&node);
             if is_new_session {
-                decide_new_session(policy, &inner, scope_key, node, &caps)?;
+                decide_new_session(policy, &inner, &group.id, node, &caps)?;
             }
             let (session_id, cancel) =
                 group.install_session(node, node_label, caps, auth, supports_multi_stream);
@@ -451,15 +533,26 @@ impl Registry {
         // static and not admin-managed, and are reclaimed when their last
         // session ends just like ad-hoc groups.
         if is_account {
-            decide_new_session(policy, &inner, scope_key, node, &caps)?;
+            let Some(group_id) = auth
+                .as_ref()
+                .map(|a| GroupId::from_account_subject(&a.user_id))
+            else {
+                return Err(SessionReject {
+                    code: CONTROL_ERR_UNKNOWN_GROUP,
+                    reason: "account group scope is reserved".into(),
+                    deny_reason: None,
+                });
+            };
+            decide_new_session(policy, &inner, &group_id, node, &caps)?;
             let group = Group::new(
-                scope_key.to_string(),
-                account_display_name(scope_key),
+                group_id.clone(),
+                Some(credential.clone()),
+                account_display_name(group_id.as_str()),
                 GroupKind::Account,
             );
             let (session_id, cancel) =
                 group.install_session(node, node_label, caps, auth, supports_multi_stream);
-            inner.groups.insert(scope_key.to_string(), group.clone());
+            inner.groups.insert(group_id, group.clone());
             tracing::info!(
                 group = %group.display_name(),
                 "account group created on first authenticated hello"
@@ -476,12 +569,12 @@ impl Registry {
         if !self.allow_adhoc {
             return Err(SessionReject::unknown_group());
         }
-        // Ad-hoc groups exist only for derived `(name, password)` keys.
+        // Ad-hoc groups exist only for derived `(name, password)` credentials.
         // A legacy `group_token` must be pre-registered in `[[group]]`, so an
         // arbitrary string (including an empty one) can never mint a group.
-        if !is_derived_scope_key(scope_key) {
+        if kind != CredentialKind::Derived {
             tracing::debug!(
-                scope_key_prefix = %scope_key_prefix(scope_key),
+                scope_key_prefix = %scope_key_prefix(credential.as_str()),
                 "rejecting hello: not a derived scope key, so no ad-hoc group"
             );
             return Err(SessionReject {
@@ -505,15 +598,18 @@ impl Registry {
             }
         }
 
-        decide_new_session(policy, &inner, scope_key, node, &caps)?;
+        let group_id = next_adhoc_group_id();
+        decide_new_session(policy, &inner, &group_id, node, &caps)?;
         let group = Group::new(
-            scope_key.to_string(),
-            adhoc_display_name(scope_key),
+            group_id.clone(),
+            Some(credential.clone()),
+            adhoc_display_name(credential.as_str()),
             GroupKind::Adhoc,
         );
         let (session_id, cancel) =
             group.install_session(node, node_label, caps, auth, supports_multi_stream);
-        inner.groups.insert(scope_key.to_string(), group.clone());
+        inner.credentials.insert(credential.clone(), group_id.clone());
+        inner.groups.insert(group_id, group.clone());
         tracing::info!(
             group = %group.display_name(),
             "ad-hoc group created on first hello"
@@ -562,28 +658,28 @@ impl Registry {
     }
 
     /// Resolve `service` across **all** groups (exposure is not bound to a
-    /// group). Deterministic rule: prefer the caller's `preferred_scope_key`
-    /// group when it holds a live provider for the service, otherwise scan
-    /// the remaining groups in ascending `scope_key` order and pick the first
-    /// live provider.
+    /// group). Deterministic rule: prefer the caller's `preferred_group`
+    /// when it holds a live provider for the service, otherwise scan the
+    /// remaining groups in ascending identity order and pick the first live
+    /// provider.
     ///
     /// Only a provider with a live control session in the owning group is
     /// eligible; orphaned service records are ignored.
     pub(crate) fn resolve_service(
         &self,
         service: &str,
-        preferred_scope_key: &str,
+        preferred_group: &GroupId,
     ) -> Option<EndpointId> {
         let inner = self.inner.read().ok()?;
-        if let Some(group) = inner.groups.get(preferred_scope_key)
+        if let Some(group) = inner.groups.get(preferred_group)
             && let Some(provider) = live_service_provider(group, service)
         {
             return Some(provider);
         }
-        let mut others: Vec<(&String, &Arc<Group>)> = inner
+        let mut others: Vec<(&GroupId, &Arc<Group>)> = inner
             .groups
             .iter()
-            .filter(|(key, _)| key.as_str() != preferred_scope_key)
+            .filter(|(key, _)| *key != preferred_group)
             .collect();
         others.sort_by(|a, b| a.0.cmp(b.0));
         others
@@ -598,48 +694,48 @@ impl Registry {
     /// own a live service named `service` in **any** group. Node revocation
     /// still refuses both ends.
     ///
-    /// The returned `scope_key` is the consumer's session group, because the
-    /// relay policy gate (capabilities/auth/cancellation) belongs to that
-    /// session. When the consumer has sessions in several groups, a group
-    /// that also holds the provider's service is preferred; otherwise the
-    /// smallest `scope_key` wins so the choice is deterministic.
+    /// The returned `GroupId` is the consumer's session group identity,
+    /// because the relay policy gate (capabilities/auth/cancellation) belongs
+    /// to that session. When the consumer has sessions in several groups, a
+    /// group that also holds the provider's service is preferred; otherwise
+    /// the smallest identity wins so the choice is deterministic.
     pub(crate) fn verify_relay_target(
         &self,
         consumer: EndpointId,
         provider: EndpointId,
         service: &str,
         revocations: &Revocations,
-    ) -> Option<String> {
+    ) -> Option<GroupId> {
         // A revoked endpoint must not relay in either direction.
         if revocations.is_node_revoked(consumer) || revocations.is_node_revoked(provider) {
             return None;
         }
         let inner = self.inner.read().ok()?;
-        let mut groups: Vec<(&String, &Arc<Group>)> = inner.groups.iter().collect();
+        let mut groups: Vec<(&GroupId, &Arc<Group>)> = inner.groups.iter().collect();
         groups.sort_by(|a, b| a.0.cmp(b.0));
-        let mut consumer_scopes: Vec<String> = groups
+        let mut consumer_groups: Vec<GroupId> = groups
             .iter()
             .filter(|(_, group)| group.sessions.contains_key(&consumer))
-            .map(|(scope, _)| (*scope).clone())
+            .map(|(id, _)| (*id).clone())
             .collect();
-        if consumer_scopes.is_empty() {
+        if consumer_groups.is_empty() {
             return None;
         }
 
         // Prefer a consumer session in the same group as the provider's
-        // service; otherwise return the first consumer session scope.
-        for scope in &consumer_scopes {
-            if let Some(group) = inner.groups.get(scope)
+        // service; otherwise return the first consumer session group.
+        for group_id in &consumer_groups {
+            if let Some(group) = inner.groups.get(group_id)
                 && provider_owns_service(group, provider, service)
             {
-                return Some(scope.clone());
+                return Some(group_id.clone());
             }
         }
         let provider_has_service = groups
             .iter()
             .any(|(_, group)| provider_owns_service(group, provider, service));
         if provider_has_service {
-            Some(consumer_scopes.remove(0))
+            Some(consumer_groups.remove(0))
         } else {
             None
         }
@@ -733,7 +829,7 @@ impl Registry {
                 services.sort_by(|a, b| a.0.cmp(&b.0));
                 GroupSnapshot {
                     display_name: g.display_name(),
-                    scope_key_prefix: scope_key_prefix(&g.scope_key),
+                    scope_key_prefix: self.scope_key_prefix_for_group(&g.id),
                     kind: g.kind().as_str(),
                     sessions: g.sessions.len(),
                     services,
@@ -760,14 +856,14 @@ impl Registry {
     }
 
     /// The verified entitlement stored for one live session.
-    pub(crate) fn session_auth(&self, scope_key: &str, node: EndpointId) -> Option<SessionAuth> {
-        let group = self.group_by_scope_key(scope_key)?;
+    pub(crate) fn session_auth(&self, group_id: &GroupId, node: EndpointId) -> Option<SessionAuth> {
+        let group = self.group_by_id(group_id)?;
         group.sessions.get(&node).and_then(|s| s.core.auth.clone())
     }
 
     /// The capability snapshot stored for one live session.
-    pub(crate) fn session_caps(&self, scope_key: &str, node: EndpointId) -> Option<CapabilitySet> {
-        let group = self.group_by_scope_key(scope_key)?;
+    pub(crate) fn session_caps(&self, group_id: &GroupId, node: EndpointId) -> Option<CapabilitySet> {
+        let group = self.group_by_id(group_id)?;
         group.sessions.get(&node).map(|s| s.core.caps.clone())
     }
 
@@ -959,12 +1055,12 @@ impl Group {
         revocations: &Revocations,
     ) -> bool {
         self.kind() == GroupKind::Account
-            && is_account_scope_key(&self.scope_key)
+            && self.id.is_account()
             && !revocations.is_node_revoked(*node)
             && session.core.auth.as_ref().is_some_and(|auth| {
-                account_group_scope(&auth.user_id) == self.scope_key
+                self.id == GroupId::from_account_subject(&auth.user_id)
                     && now <= auth.expires_at.saturating_add(skew)
-                    && !revocations.is_token_revoked(&auth.jti)
+                    && !revocations.is_token_revoked(auth.jti.as_str())
             })
     }
 
@@ -1091,7 +1187,7 @@ impl Group {
 fn decide_new_session(
     policy: &PolicyEngine,
     inner: &RegistryInner,
-    scope_key: &str,
+    group_id: &GroupId,
     node: EndpointId,
     caps: &CapabilitySet,
 ) -> Result<(), SessionReject> {
@@ -1102,7 +1198,7 @@ fn decide_new_session(
         .sum();
     match policy.authorize(Action::JoinGroup {
         node,
-        scope_key,
+        group_id,
         caps,
         active_sessions: active,
     }) {

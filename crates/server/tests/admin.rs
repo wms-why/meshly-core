@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use ed25519_dalek::SigningKey;
 use iroh::{EndpointId, SecretKey};
+use meshly_core_common::group::Credential;
 use meshly_core_common::admin::{
     AdminCommandRequest, AdminPolicyBundle, RevocationKind, RevocationRequest, RevokedJtiEntry,
     sign_request,
@@ -228,7 +229,7 @@ async fn seed_session(
     node: EndpointId,
 ) -> Arc<registry::Group> {
     let group = state
-        .accept_session(scope, node, "node".into(), policy.session_caps(), policy)
+        .accept_session(&Credential::new(scope), node, "node".into(), policy.session_caps(), policy)
         .expect("session accepted");
     state
         .register_service(&group, "ssh", node, Some("tcp"), false)
@@ -602,7 +603,7 @@ async fn revocations_accept_token_and_node_and_reject_scope() {
 
     let node = SecretKey::generate().public();
     state
-        .accept_session(SCOPE_A, node, "n".into(), policy.session_caps(), &policy)
+        .accept_session(&Credential::new(SCOPE_A), node, "n".into(), policy.session_caps(), &policy)
         .unwrap();
 
     let revoke = |kind, target: &str| {
@@ -624,7 +625,7 @@ async fn revocations_accept_token_and_node_and_reject_scope() {
     assert_eq!(status, 200, "{value}");
     assert_eq!(value["kicked"], 1);
     let err = state
-        .accept_session(SCOPE_A, node, "n".into(), policy.session_caps(), &policy)
+        .accept_session(&Credential::new(SCOPE_A), node, "n".into(), policy.session_caps(), &policy)
         .unwrap_err();
     assert_eq!(err.code, CONTROL_ERR_SCOPE_REVOKED);
     assert_eq!(err.reason, "node revoked");
@@ -636,7 +637,7 @@ async fn revocations_accept_token_and_node_and_reject_scope() {
     let other = SecretKey::generate().public();
     let err = state
         .accept_session(
-            "legacy-token",
+            &Credential::new("legacy-token"),
             other,
             "n".into(),
             policy.session_caps(),
@@ -690,7 +691,7 @@ async fn revoked_jtis_persist_restart_kick_and_unpublish() {
     let node = SecretKey::generate().public();
     let lease = state
         .accept_session_with_auth(
-            SCOPE_A,
+            &Credential::new(SCOPE_A),
             node,
             "node".into(),
             policy.session_caps(),
@@ -754,7 +755,7 @@ async fn token_revocation_kicks_only_the_matching_jti_and_unpublishes() {
     let other = SecretKey::generate().public();
     let lease = state
         .accept_session_with_auth(
-            SCOPE_A,
+            &Credential::new(SCOPE_A),
             node,
             "node".into(),
             policy.session_caps(),
@@ -774,7 +775,7 @@ async fn token_revocation_kicks_only_the_matching_jti_and_unpublishes() {
     state.publish(SCOPE_A, "ssh", node, UUID).unwrap();
     state
         .accept_session_with_auth(
-            SCOPE_A,
+            &Credential::new(SCOPE_A),
             other,
             "other".into(),
             policy.session_caps(),
@@ -1023,7 +1024,7 @@ async fn bundle_with_many_revoked_jtis_kicks_matching_sessions_in_one_pass() {
         let node = SecretKey::generate().public();
         let lease = state
             .accept_session_with_auth(
-                SCOPE_A,
+                &Credential::new(SCOPE_A),
                 node,
                 format!("node-{i}"),
                 policy.session_caps(),
@@ -1041,7 +1042,7 @@ async fn bundle_with_many_revoked_jtis_kicks_matching_sessions_in_one_pass() {
     let survivor_node = SecretKey::generate().public();
     let survivor = state
         .accept_session_with_auth(
-            SCOPE_A,
+            &Credential::new(SCOPE_A),
             survivor_node,
             "survivor".into(),
             policy.session_caps(),
@@ -1091,7 +1092,7 @@ async fn token_revocation_target_matching_scope_and_jti_counts_once() {
     let node = SecretKey::generate().public();
     let token = state
         .accept_session_with_auth(
-            SCOPE_A,
+            &Credential::new(SCOPE_A),
             node,
             "node".into(),
             policy.session_caps(),

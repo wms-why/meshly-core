@@ -4,25 +4,25 @@ use std::sync::Arc;
 
 use iroh::EndpointId;
 use meshly_core_common::config::PublishPolicyConfig;
+use meshly_core_common::group::GroupId;
 use meshly_core_common::policy::Decision;
 use meshly_core_common::uuid::{redact_public_uuid, validate_public_uuid};
 
 use crate::publish::{PublishError, PublishTable, PublishedEndpoint};
 use crate::registry::{Group, RegisterError, ServerState};
-use crate::registry_core::scope_key_prefix;
 
 impl ServerState {
     /// Remove the published uuid regardless of which node owns it.
     ///
-    /// Returns `false` for an unknown uuid. The owning group is found through
-    /// [`PublishedEndpoint::scope_key`], never the display name.
+    /// Returns `false` for an unknown uuid. The owning group is identified by
+    /// [`PublishedEndpoint::group_id`], never the display name.
     pub fn unpublish_by_uuid(&self, uuid: &str) -> bool {
         let Some(entry) = self.publishes.remove_by_uuid(uuid) else {
             return false;
         };
         tracing::info!(
             uuid_prefix = %redact_public_uuid(uuid),
-            scope_key_prefix = %scope_key_prefix(&entry.scope_key),
+            scope_key_prefix = %self.registry.scope_key_prefix_for_group(&entry.group_id),
             "admin unpublished uuid"
         );
         true
@@ -50,8 +50,7 @@ impl ServerState {
     ) -> Result<Option<EndpointId>, RegisterError> {
         let prev = group.register_service(service, provider, kind, requires_service_secret)?;
         if prev.is_some() {
-            self.publishes
-                .remove_service(&group.scope_key, service, None);
+            self.publishes.remove_service(&group.id, service, None);
         }
         Ok(prev.map(|r| r.provider_id))
     }
@@ -102,15 +101,19 @@ impl ServerState {
     where
         F: FnOnce(bool, u64) -> Decision,
     {
+        let group_id = self
+            .registry
+            .resolve_group_id(group_key)
+            .unwrap_or_else(|| GroupId::new(group_key));
         self.publishes.with_lock(|published| {
             let already_published =
-                published.is_already_published(group_key, service, provider, uuid);
+                published.is_already_published(&group_id, service, provider, uuid);
             let published_count = published.count() as u64;
             if let Decision::Deny(reason) = decide(already_published, published_count) {
                 return Err(PublishError::PolicyDenied(reason));
             }
 
-            self.publish_unlocked(published, group_key, service, provider, uuid)
+            self.publish_unlocked(published, &group_id, service, provider, uuid)
         })
     }
 
@@ -118,7 +121,7 @@ impl ServerState {
     fn publish_unlocked(
         &self,
         published: &PublishTable,
-        group_key: &str,
+        group_id: &GroupId,
         service: &str,
         provider: EndpointId,
         uuid: &str,
@@ -126,7 +129,8 @@ impl ServerState {
         validate_public_uuid(uuid).map_err(|_| PublishError::InvalidUuid)?;
 
         let group = self
-            .group_by_scope_key(group_key)
+            .registry
+            .group_by_id(group_id)
             .ok_or(PublishError::ServiceNotRegistered)?;
         let record = group
             .services
@@ -136,7 +140,7 @@ impl ServerState {
             return Err(PublishError::NotOwner);
         }
         drop(record);
-        if let Some(existing) = published.service_uuid(&group.scope_key, service)
+        if let Some(existing) = published.service_uuid(&group.id, service)
             && existing != uuid
         {
             return Err(PublishError::ServiceAlreadyPublished(existing));
@@ -145,7 +149,7 @@ impl ServerState {
         let entry = PublishedEndpoint {
             uuid: uuid.to_string(),
             group: group.display_name(),
-            scope_key: group.scope_key.clone(),
+            group_id: group.id.clone(),
             service: service.to_string(),
             provider_id: provider,
         };
@@ -163,8 +167,13 @@ impl ServerState {
         service: &str,
         provider: EndpointId,
     ) -> Result<(), PublishError> {
+        let group_id = self
+            .registry
+            .resolve_group_id(group_key)
+            .ok_or(PublishError::ServiceNotRegistered)?;
         let group = self
-            .group_by_scope_key(group_key)
+            .registry
+            .group_by_id(&group_id)
             .ok_or(PublishError::ServiceNotRegistered)?;
         let record = group
             .services
@@ -176,10 +185,10 @@ impl ServerState {
         drop(record);
         // Only remove the entry if it still points at this exact endpoint;
         // a re-publish under the same uuid raced in between is not ours to
-        // delete. Compare the *scope key*, not the display name: two isolated
-        // groups may share a name.
+        // delete. Compare the group identity, not the display name: two
+        // isolated groups may share a name.
         self.publishes
-            .remove_service(&group.scope_key, service, Some(provider));
+            .remove_service(&group.id, service, Some(provider));
         Ok(())
     }
 
@@ -194,9 +203,9 @@ impl ServerState {
         // this `(group, EndpointId)`, leave the new session, its services and
         // its published endpoints untouched.
         for service in self.registry.remove_session(group, client_id, session_id) {
-            if let Some(entry) =
-                self.publishes
-                    .remove_service(&group.scope_key, &service, Some(client_id))
+            if let Some(entry) = self
+                .publishes
+                .remove_service(&group.id, &service, Some(client_id))
             {
                 tracing::info!(service = %service, uuid_prefix = %redact_public_uuid(&entry.uuid),
                     "garbage-collected public endpoint from dropped session");
@@ -234,8 +243,12 @@ impl ServerState {
         provider: EndpointId,
         uuid: &str,
     ) -> bool {
+        let group_id = self
+            .registry
+            .resolve_group_id(scope_key)
+            .unwrap_or_else(|| GroupId::new(scope_key));
         self.publishes
-            .is_already_published(scope_key, service, provider, uuid)
+            .is_already_published(&group_id, service, provider, uuid)
     }
 
     /// Published endpoints whose uuid is absent from `allowlist`, sorted by

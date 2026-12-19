@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::Connection;
 use iroh::{EndpointId, SecretKey};
 use meshly_core_common::config::{GroupConfig, GroupsPolicyConfig};
+use meshly_core_common::group::{Credential, GroupId};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::policy::{CapabilitySet, DenyReason};
 use meshly_core_common::protocol::{ConfigEditState, PeerInfo};
@@ -209,29 +210,40 @@ impl ServerState {
         self.registry.group(key)
     }
 
-    /// Look up a group by `scope_key` only (O(1), no display-name fallback).
+    /// Look up a group by identity or credential (no display-name fallback).
     pub fn group_by_scope_key(&self, scope_key: &str) -> Option<Arc<Group>> {
         self.registry.group_by_scope_key(scope_key)
     }
 
-    /// Authenticate by `scope_key` (O(1)). Returns the matching group.
+    /// Look up a group by opaque identity (no credential fallback).
+    pub fn group_by_id(&self, group_id: &GroupId) -> Option<Arc<Group>> {
+        self.registry.group_by_id(group_id)
+    }
+
+    /// Authenticate by presented credential (O(1)). Returns the matching group.
     #[allow(dead_code)]
     pub fn authenticate(&self, scope_key: &str) -> Option<Arc<Group>> {
-        self.registry.authenticate(scope_key)
+        self.registry.authenticate(&Credential::new(scope_key))
     }
 
     /// Admit a control session and register it atomically.
     #[allow(dead_code)]
     pub fn accept_session(
         &self,
-        scope_key: &str,
+        credential: &Credential,
         node: EndpointId,
         node_label: String,
         caps: CapabilitySet,
         policy: &PolicyEngine,
     ) -> Result<Arc<Group>, SessionReject> {
-        self.registry
-            .accept_session(scope_key, node, node_label, caps, policy, &self.revocations)
+        self.registry.accept_session(
+            credential,
+            node,
+            node_label,
+            caps,
+            policy,
+            &self.revocations,
+        )
     }
 
     /// [`ServerState::accept_session`] with the verified entitlement and the
@@ -239,7 +251,7 @@ impl ServerState {
     #[allow(clippy::too_many_arguments)]
     pub fn accept_session_with_auth(
         &self,
-        scope_key: &str,
+        credential: &Credential,
         node: EndpointId,
         node_label: String,
         caps: CapabilitySet,
@@ -248,7 +260,7 @@ impl ServerState {
         policy: &PolicyEngine,
     ) -> Result<SessionLease, SessionReject> {
         self.registry.accept_session_with_auth(
-            scope_key,
+            credential,
             node,
             node_label,
             caps,
@@ -276,8 +288,8 @@ impl ServerState {
     }
 
     /// Resolve `service` across **all** groups.
-    pub fn resolve_service(&self, service: &str, preferred_scope_key: &str) -> Option<EndpointId> {
-        self.registry.resolve_service(service, preferred_scope_key)
+    pub fn resolve_service(&self, service: &str, preferred_group: &GroupId) -> Option<EndpointId> {
+        self.registry.resolve_service(service, preferred_group)
     }
 
     /// Resolve a relay target safely.
@@ -286,7 +298,7 @@ impl ServerState {
         consumer: EndpointId,
         provider: EndpointId,
         service: &str,
-    ) -> Option<String> {
+    ) -> Option<GroupId> {
         self.registry
             .verify_relay_target(consumer, provider, service, &self.revocations)
     }
@@ -385,13 +397,13 @@ impl ServerState {
     }
 
     /// The verified entitlement stored for one live session.
-    pub fn session_auth(&self, scope_key: &str, node: EndpointId) -> Option<SessionAuth> {
-        self.registry.session_auth(scope_key, node)
+    pub fn session_auth(&self, group_id: &GroupId, node: EndpointId) -> Option<SessionAuth> {
+        self.registry.session_auth(group_id, node)
     }
 
     /// The capability snapshot stored for one live session.
-    pub fn session_caps(&self, scope_key: &str, node: EndpointId) -> Option<CapabilitySet> {
-        self.registry.session_caps(scope_key, node)
+    pub fn session_caps(&self, group_id: &GroupId, node: EndpointId) -> Option<CapabilitySet> {
+        self.registry.session_caps(group_id, node)
     }
 
     /// Number of active sessions across all groups.

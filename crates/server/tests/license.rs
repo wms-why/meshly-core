@@ -14,6 +14,7 @@ use iroh::SecretKey;
 use tempfile::tempdir;
 
 use meshly_core_common::config::GroupConfig;
+use meshly_core_common::group::{Credential, GroupId};
 use meshly_core_common::license::{
     CLOCK_SKEW_SECS, EXPIRY_WARNING_SECS, LICENSE_SCHEMA_VERSION, LicenseError, LicensePayload,
     LicenseState, ServerMode, default_license_path, default_sig_path, load_license_from_disk,
@@ -248,11 +249,12 @@ fn mode_comes_only_from_a_valid_license_payload() {
     assert_eq!(engine.effective_mode(), ServerMode::Managed);
     let node = SecretKey::generate().public();
     let caps = engine.session_caps();
+    let group_id = GroupId::new("g1:test");
     assert!(
         engine
             .authorize(Action::Capability {
                 node,
-                scope_key: "g1:test",
+                group_id: &group_id,
                 caps: &caps,
                 capability: Capability::AdminRemote,
             })
@@ -272,7 +274,7 @@ fn mode_comes_only_from_a_valid_license_payload() {
         engine
             .authorize(Action::Capability {
                 node,
-                scope_key: "g1:test",
+                group_id: &group_id,
                 caps: &caps,
                 capability: Capability::AdminRemote,
             })
@@ -376,7 +378,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     let consumer = SecretKey::generate().public();
     let group = state
         .accept_session(
-            "license-test-token",
+            &Credential::new("license-test-token"),
             consumer,
             "consumer".into(),
             engine.session_caps(),
@@ -395,7 +397,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     assert_eq!(state.session_count(), 1);
     assert!(
         state
-            .group_by_scope_key(&group.scope_key)
+            .group_by_scope_key(group.id.as_str())
             .is_some_and(|g| g.sessions.contains_key(&consumer))
     );
     // ...and may still use the core data plane.
@@ -403,7 +405,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     assert_eq!(
         engine.authorize(Action::Capability {
             node: consumer,
-            scope_key: &group.scope_key,
+            group_id: &group.id,
             caps: &caps,
             capability: Capability::Mesh,
         }),
@@ -413,7 +415,7 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
     assert_eq!(
         engine.authorize(Action::Capability {
             node: consumer,
-            scope_key: &group.scope_key,
+            group_id: &group.id,
             caps: &caps,
             capability: Capability::Metrics,
         }),

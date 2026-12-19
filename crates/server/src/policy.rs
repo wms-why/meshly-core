@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 use iroh::EndpointId;
 
 use meshly_core_common::config::{AuthMode, PublishPolicyConfig};
+use meshly_core_common::group::GroupId;
 use meshly_core_common::keyset::KeySet;
 use meshly_core_common::license::{
     LicenseSnapshot, LicenseState, ServerMode, license_ceiling, licensed_only_capabilities,
@@ -116,7 +117,7 @@ pub enum Action<'a> {
     /// Gate 1 admission: `Mesh` with the measured active session count.
     JoinGroup {
         node: EndpointId,
-        scope_key: &'a str,
+        group_id: &'a GroupId,
         caps: &'a CapabilitySet,
         active_sessions: u64,
     },
@@ -126,7 +127,7 @@ pub enum Action<'a> {
     /// Gate 2 publish capability/quota decision.
     Publish {
         node: EndpointId,
-        scope_key: &'a str,
+        group_id: &'a GroupId,
         caps: &'a CapabilitySet,
         auth: Option<&'a SessionAuth>,
         token_revoked: bool,
@@ -135,7 +136,7 @@ pub enum Action<'a> {
     /// Gate 3 relay capability decision.
     Relay {
         node: EndpointId,
-        scope_key: &'a str,
+        group_id: &'a GroupId,
         caps: &'a CapabilitySet,
         auth: Option<&'a SessionAuth>,
         token_revoked: bool,
@@ -152,7 +153,7 @@ pub enum Action<'a> {
     /// `authorize-caller` in `scripts/arch-baseline` must never use it.
     Capability {
         node: EndpointId,
-        scope_key: &'a str,
+        group_id: &'a GroupId,
         caps: &'a CapabilitySet,
         capability: Capability,
     },
@@ -166,9 +167,9 @@ struct SessionCtx {
     /// snapshot.
     #[allow(dead_code)]
     node_id: EndpointId,
-    /// The session's group scope key. Never logged whole.
+    /// The session's group identity. Never logged whole.
     #[allow(dead_code)]
-    scope_key: String,
+    group_id: GroupId,
     /// The capability snapshot handed out when the session was accepted.
     caps: CapabilitySet,
     /// Verified entitlement, when the client presented a valid token.
@@ -179,10 +180,10 @@ struct SessionCtx {
 }
 
 impl SessionCtx {
-    fn new(node_id: EndpointId, scope_key: String, caps: CapabilitySet) -> Self {
+    fn new(node_id: EndpointId, group_id: GroupId, caps: CapabilitySet) -> Self {
         Self {
             node_id,
-            scope_key,
+            group_id,
             caps,
             auth: None,
             token_revoked: false,
@@ -436,11 +437,11 @@ impl PolicyEngine {
         match action {
             Action::JoinGroup {
                 node,
-                scope_key,
+                group_id,
                 caps,
                 active_sessions,
             } => {
-                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
+                let ctx = SessionCtx::new(node, group_id.clone(), caps.clone());
                 let usage = UsageCheck {
                     active_sessions: Some(active_sessions),
                     published_endpoints: None,
@@ -453,13 +454,13 @@ impl PolicyEngine {
             }
             Action::Publish {
                 node,
-                scope_key,
+                group_id,
                 caps,
                 auth,
                 token_revoked,
                 published_endpoints,
             } => {
-                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone())
+                let ctx = SessionCtx::new(node, group_id.clone(), caps.clone())
                     .with_auth(auth.cloned(), token_revoked);
                 let usage = UsageCheck {
                     active_sessions: None,
@@ -469,26 +470,26 @@ impl PolicyEngine {
             }
             Action::Relay {
                 node,
-                scope_key,
+                group_id,
                 caps,
                 auth,
                 token_revoked,
             } => {
-                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone())
+                let ctx = SessionCtx::new(node, group_id.clone(), caps.clone())
                     .with_auth(auth.cloned(), token_revoked);
                 self.decide(&ctx, Capability::Relay, &UsageCheck::none())
             }
             Action::AuditExport { node, caps } => {
-                let ctx = SessionCtx::new(node, String::new(), caps.clone());
+                let ctx = SessionCtx::new(node, GroupId::new(""), caps.clone());
                 self.decide(&ctx, Capability::AuditExport, &UsageCheck::none())
             }
             Action::Capability {
                 node,
-                scope_key,
+                group_id,
                 caps,
                 capability,
             } => {
-                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
+                let ctx = SessionCtx::new(node, group_id.clone(), caps.clone());
                 self.decide(&ctx, capability, &UsageCheck::none())
             }
         }
@@ -760,7 +761,7 @@ mod tests {
     }
 
     fn ctx_with(caps: CapabilitySet) -> SessionCtx {
-        SessionCtx::new(id(), "g1:test".into(), caps)
+        SessionCtx::new(id(), GroupId::new("g1:test"), caps)
     }
 
     #[test]

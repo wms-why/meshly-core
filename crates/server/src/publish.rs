@@ -11,6 +11,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use iroh::EndpointId;
 use meshly_core_common::config::PublishPolicyConfig;
+use meshly_core_common::group::GroupId;
 use meshly_core_common::policy::DenyReason;
 
 /// One published public endpoint. `provider_id` is redundant with the
@@ -23,10 +24,10 @@ pub struct PublishedEndpoint {
     /// may legitimately share one (decision G2), so this is never an
     /// identity — use `scope_key` for that.
     pub group: String,
-    /// The owning group's `scope_key`. The identity that `publish` /
+    /// The owning group's opaque identity. The value that `publish` /
     /// `unpublish` / `drop_session` compare, so same-named groups can never
     /// interfere with each other's public endpoints.
-    pub scope_key: String,
+    pub group_id: GroupId,
     pub service: String,
     pub provider_id: EndpointId,
 }
@@ -102,13 +103,13 @@ impl PublishTable {
     /// Whether this exact publish call is a no-op reconnect re-publish.
     pub(crate) fn is_already_published(
         &self,
-        scope_key: &str,
+        group_id: &GroupId,
         service: &str,
         provider: EndpointId,
         uuid: &str,
     ) -> bool {
         self.published.get(uuid).is_some_and(|cur| {
-            cur.scope_key == scope_key && cur.service == service && cur.provider_id == provider
+            cur.group_id == *group_id && cur.service == service && cur.provider_id == provider
         })
     }
 
@@ -126,13 +127,13 @@ impl PublishTable {
         out
     }
 
-    /// The public uuid currently attached to `service` in `scope_key`, if any.
-    pub(crate) fn service_uuid(&self, scope_key: &str, service: &str) -> Option<String> {
+    /// The public uuid currently attached to `service` in `group_id`, if any.
+    pub(crate) fn service_uuid(&self, group_id: &GroupId, service: &str) -> Option<String> {
         self.published
             .iter()
             .find(|e| {
                 let cur = e.value();
-                cur.scope_key == scope_key && cur.service == service
+                cur.group_id == *group_id && cur.service == service
             })
             .map(|e| e.key().clone())
     }
@@ -153,7 +154,7 @@ impl PublishTable {
             }
             Entry::Occupied(o) => {
                 let cur = o.get();
-                let same = cur.scope_key == entry.scope_key
+                let same = cur.group_id == entry.group_id
                     && cur.service == entry.service
                     && cur.provider_id == entry.provider_id;
                 if same {
@@ -170,24 +171,24 @@ impl PublishTable {
         self.published.remove(uuid).map(|(_, entry)| entry)
     }
 
-    /// Remove the endpoint currently attached to `service` in `scope_key`.
+    /// Remove the endpoint currently attached to `service` in `group_id`.
     ///
     /// When `provider` is given, only that provider's endpoint is removed.
     pub(crate) fn remove_service(
         &self,
-        scope_key: &str,
+        group_id: &GroupId,
         service: &str,
         provider: Option<EndpointId>,
     ) -> Option<PublishedEndpoint> {
         let uuid = self.published.iter().find_map(|e| {
             let cur = e.value();
-            let matches = cur.scope_key == scope_key
+            let matches = cur.group_id == *group_id
                 && cur.service == service
                 && provider.is_none_or(|p| cur.provider_id == p);
             matches.then(|| e.key().clone())
         })?;
         let (_, removed) = self.published.remove_if(&uuid, |_, cur| {
-            cur.scope_key == scope_key
+            cur.group_id == *group_id
                 && cur.service == service
                 && provider.is_none_or(|p| cur.provider_id == p)
         })?;

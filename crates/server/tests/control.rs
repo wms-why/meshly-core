@@ -11,6 +11,7 @@ use iroh::EndpointId;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 
+use meshly_core_common::group::Credential;
 use meshly_core_common::config::GroupConfig;
 use meshly_core_common::policy::{Capability, Policy, PublishAdmission};
 use meshly_core_common::protocol::{
@@ -1168,7 +1169,7 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
     let caps = policy.session_caps();
 
     state
-        .accept_session(TEST_GROUP_TOKEN, node, "old".into(), caps.clone(), &policy)
+        .accept_session(&Credential::new(TEST_GROUP_TOKEN), node, "old".into(), caps.clone(), &policy)
         .expect("old session");
     let (old_id, old_cancel) = {
         let session = group.sessions.get(&node).expect("old session stored");
@@ -1178,12 +1179,12 @@ async fn reconnect_installs_a_new_session_and_stale_drop_keeps_its_state() {
         .register_service(&group, "web", node, Some("tcp"), false)
         .expect("register web");
     state
-        .publish(&group.scope_key, "web", node, PUBLIC_UUID)
+        .publish(group.id.as_str(), "web", node, PUBLIC_UUID)
         .expect("publish web");
 
     // The same EndpointId reconnects before the old control task exits.
     state
-        .accept_session(TEST_GROUP_TOKEN, node, "new".into(), caps, &policy)
+        .accept_session(&Credential::new(TEST_GROUP_TOKEN), node, "new".into(), caps, &policy)
         .expect("new session");
     assert!(old_cancel.is_cancelled(), "old token is replaced");
     let (new_id, new_cancel) = {

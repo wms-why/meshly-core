@@ -833,11 +833,12 @@ fn concurrent_publishes_cannot_exceed_publish_max_endpoints() {
                     .expect("register");
                 let uuid = meshly_core_common::new_public_uuid();
                 let caps = policy.session_caps();
+                let group_id = group.id.clone();
                 let outcome =
                     state.publish_checked(TOKEN, &service, provider, &uuid, |already, count| {
                         policy.authorize(Action::Publish {
                             node: provider,
-                            scope_key: TOKEN,
+                            group_id: &group_id,
                             caps: &caps,
                             auth: None,
                             token_revoked: false,

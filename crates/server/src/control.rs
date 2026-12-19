@@ -26,7 +26,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 use meshly_core_common::auth::verify_entitlement_token_with_keys;
-use meshly_core_common::group::{account_group_scope, has_account_scope_prefix};
+use meshly_core_common::group::{Credential, account_group_scope};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
 use meshly_core_common::policy::{Decision, DenyReason};
@@ -112,7 +112,7 @@ impl ControlHandler {
             }
         };
 
-        // `group_token` carries a derived scope key (or a legacy token).
+        // `group_token` carries a derived credential (or a legacy token).
         // Admission, ad-hoc creation, and revocation are all decided by the
         // registry under one lock.
         let node_label = hello
@@ -120,11 +120,12 @@ impl ControlHandler {
             .clone()
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| hello.client_info.clone());
+        let presented = Credential::new(hello.group_token.clone());
 
         // The `u1:` namespace is reserved for automatic account groups and
         // must never be accepted as a client-supplied manual `group_token`,
         // authenticated or not.
-        if has_account_scope_prefix(&hello.group_token) {
+        if presented.kind().is_account_namespace() {
             warn!(
                 remote = %remote.fmt_short(),
                 "control hello rejected: account group scope is reserved"
@@ -163,7 +164,7 @@ impl ControlHandler {
                 auth_cfg.clock_skew_secs,
             ) {
                 Ok(verified) => {
-                    if self.state.is_token_revoked(&verified.claims.jti) {
+                    if self.state.is_token_revoked(verified.claims.jti.as_str()) {
                         warn!(remote = %remote.fmt_short(), "auth token is revoked; continuing unauthenticated");
                         None
                     } else {
@@ -196,9 +197,9 @@ impl ControlHandler {
         // (derived from the verified `sub`, ignoring any manual group token);
         // an unauthenticated session keeps the manual `g1:` / legacy token
         // path. An empty `group_token` is therefore fine when auth succeeds.
-        let group_scope = match &session_auth {
-            Some(auth) => account_group_scope(&auth.user_id),
-            None => hello.group_token.clone(),
+        let credential = match &session_auth {
+            Some(auth) => Credential::new(account_group_scope(&auth.user_id)),
+            None => presented,
         };
 
         // Provider capability negotiation: a client that serves many data
@@ -215,7 +216,7 @@ impl ControlHandler {
             .any(|c| c == CAPABILITY_CONFIG_EDIT);
 
         let lease = match self.state.accept_session_with_auth(
-            &group_scope,
+            &credential,
             remote,
             node_label.clone(),
             caps,
@@ -231,7 +232,7 @@ impl ControlHandler {
                     self.audit.record_denial(
                         DenialEntry::new("session_denied", reason)
                             .node(&node)
-                            .scope(&group_scope)
+                            .scope(credential.as_str())
                             .detail(&reject.reason),
                     );
                 }
@@ -354,11 +355,11 @@ impl ControlHandler {
                     self.handle_config_edit_state(&group, remote, session_id, state);
                 }
                 Frame::Publish(pubreq) => {
-                    self.handle_publish(&group.scope_key, remote, &pubreq, &mut s)
+                    self.handle_publish(&group, remote, &pubreq, &mut s)
                         .await?;
                 }
                 Frame::Unpublish(unpub) => {
-                    Self::handle_unpublish(&self.state, &group.scope_key, remote, &unpub, &mut s)
+                    Self::handle_unpublish(&self.state, &group, remote, &unpub, &mut s)
                         .await?;
                 }
                 Frame::Subscribe(sub) => {
@@ -424,10 +425,15 @@ impl ControlHandler {
             Err(e) => {
                 if matches!(e, RegisterError::Full) {
                     let node = canonical_node_id(&remote);
+                    let credential = self.state.registry.credential_for_group(&group.id);
+                    let scope = credential
+                        .as_ref()
+                        .map(|c| c.as_str())
+                        .unwrap_or(group.id.as_str());
                     self.audit.record_denial(
                         DenialEntry::new("register_denied", DenyReason::QuotaExceeded)
                             .node(&node)
-                            .scope(&group.scope_key)
+                            .scope(scope)
                             .detail("group service table full"),
                     );
                 }
@@ -453,7 +459,7 @@ impl ControlHandler {
     ///    the row names one) must be pre-registered.
     async fn handle_publish(
         &self,
-        group_key: &str,
+        group: &Group,
         remote: EndpointId,
         pubreq: &Publish,
         send: &mut iroh::endpoint::SendStream,
@@ -478,7 +484,7 @@ impl ControlHandler {
             uuid: &pubreq.uuid,
             provider: remote,
         }) {
-            self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
+            record_publish_denial(&self.state, &self.audit, remote, group, &pubreq.uuid, reason);
             warn!(
                 service = %pubreq.service,
                 uuid_prefix = %redact_public_uuid(&pubreq.uuid),
@@ -495,21 +501,21 @@ impl ControlHandler {
 
         let caps = self
             .state
-            .session_caps(group_key, remote)
+            .session_caps(&group.id, remote)
             .unwrap_or_default();
-        let auth = self.state.session_auth(group_key, remote);
+        let auth = self.state.session_auth(&group.id, remote);
         let token_revoked = auth
             .as_ref()
-            .is_some_and(|a| self.state.is_token_revoked(&a.jti));
+            .is_some_and(|a| self.state.is_token_revoked(a.jti.as_str()));
         let published = self.state.publish_checked(
-            group_key,
+            group.id.as_str(),
             &pubreq.service,
             remote,
             &pubreq.uuid,
             |already_published, published_count| {
                 self.policy.authorize(Action::Publish {
                     node: remote,
-                    scope_key: group_key,
+                    group_id: &group.id,
                     caps: &caps,
                     auth: auth.as_ref(),
                     token_revoked,
@@ -526,7 +532,7 @@ impl ControlHandler {
 
         match published {
             Err(PublishError::PolicyDenied(reason)) => {
-                self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
+                record_publish_denial(&self.state, &self.audit, remote, group, &pubreq.uuid, reason);
                 let control_reason = match reason {
                     DenyReason::NotAuthenticated => "sign-in required",
                     DenyReason::NotEntitled => "account plan does not entitle this capability",
@@ -577,32 +583,16 @@ impl ControlHandler {
     }
 
     /// Record one publish denial, with the uuid redacted to a prefix.
-    fn record_publish_denial(
-        &self,
-        remote: EndpointId,
-        group_key: &str,
-        uuid: &str,
-        reason: DenyReason,
-    ) {
-        let node = canonical_node_id(&remote);
-        self.audit.record_denial(
-            DenialEntry::new("publish_denied", reason)
-                .node(&node)
-                .scope(group_key)
-                .uuid(uuid),
-        );
-    }
-
     /// `Unpublish`: withdraw a public endpoint. Only the provider that
     /// published it may revoke it; anything else is a `ControlError`.
     async fn handle_unpublish(
         state: &Arc<ServerState>,
-        group_key: &str,
+        group: &Group,
         remote: EndpointId,
         unpub: &Unpublish,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.unpublish(group_key, &unpub.service, remote) {
+        match state.unpublish(group.id.as_str(), &unpub.service, remote) {
             Ok(()) => {
                 info!(service = %unpub.service, provider = %remote.fmt_short(),
                     "public endpoint revoked");
@@ -631,7 +621,7 @@ impl ControlHandler {
         sub: &Subscribe,
         send: &mut iroh::endpoint::SendStream,
     ) -> anyhow::Result<()> {
-        match state.resolve_service(&sub.service, &group.scope_key) {
+        match state.resolve_service(&sub.service, &group.id) {
             Some(provider) => {
                 let provider_str = meshly_core_common::canonical_node_id(&provider);
                 info!(service = %sub.service, provider = %provider_str,
@@ -930,3 +920,25 @@ fn config_edit_failure(
 // Tag constants are defined in `meshly_core_common::protocol` and used by both
 // the client and server through `Frame::tag()`. No re-exports needed here.
 // ---------------------------------------------------------------------------
+
+fn record_publish_denial(
+    state: &ServerState,
+    audit: &AuditLog,
+    remote: EndpointId,
+    group: &Group,
+    uuid: &str,
+    reason: DenyReason,
+) {
+    let node = canonical_node_id(&remote);
+    let credential = state.registry.credential_for_group(&group.id);
+    let scope = credential
+        .as_ref()
+        .map(|c| c.as_str())
+        .unwrap_or(group.id.as_str());
+    audit.record_denial(
+        DenialEntry::new("publish_denied", reason)
+            .node(&node)
+            .scope(scope)
+            .uuid(uuid),
+    );
+}

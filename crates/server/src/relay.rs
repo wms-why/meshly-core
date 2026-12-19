@@ -197,20 +197,20 @@ impl RelayHandler {
             // Exposure is not bound to a group (decision G1): the consumer
             // needs a live session in any group, and the requested provider
             // must own a live service with this name in any group. The
-            // returned scope key is the consumer's session group, which owns
-            // the relay policy gate (capabilities/auth/cancellation).
-            let scope_key = match self.state.verify_relay_target(
+            // returned group identity is the consumer's session group, which
+            // owns the relay policy gate (capabilities/auth/cancellation).
+            let group_id = match self.state.verify_relay_target(
                 consumer_node_id,
                 target_provider,
                 &target_service,
             ) {
-                Some(scope_key) => {
+                Some(group_id) => {
                     debug!(
                         remote = %remote_str, service = %target_service,
-                        consumer_scope = %scope_key_prefix(&scope_key),
+                        consumer_scope = %self.state.registry.scope_key_prefix_for_group(&group_id),
                         "relay: target verified"
                     );
-                    scope_key
+                    group_id
                 }
                 None => {
                     warn!(
@@ -227,15 +227,21 @@ impl RelayHandler {
             // consumer's control session — only this tunnel is refused.
             let caps = self
                 .state
-                .session_caps(&scope_key, consumer_node_id)
+                .session_caps(&group_id, consumer_node_id)
                 .unwrap_or_default();
-            let auth = self.state.session_auth(&scope_key, consumer_node_id);
+            let auth = self.state.session_auth(&group_id, consumer_node_id);
             let token_revoked = auth
                 .as_ref()
-                .is_some_and(|a| self.state.is_token_revoked(&a.jti));
+                .is_some_and(|a| self.state.is_token_revoked(a.jti.as_str()));
+            let audit_scope = self
+                .state
+                .registry
+                .credential_for_group(&group_id)
+                .map(|credential| credential.as_str().to_string())
+                .unwrap_or_else(|| group_id.as_str().to_string());
             if let Decision::Deny(reason) = self.policy.authorize(Action::Relay {
                 node: consumer_node_id,
-                scope_key: &scope_key,
+                group_id: &group_id,
                 caps: &caps,
                 auth: auth.as_ref(),
                 token_revoked,
@@ -244,7 +250,7 @@ impl RelayHandler {
                 self.audit.record_denial(
                     DenialEntry::new("relay_denied", reason)
                         .node(&node)
-                        .scope(&scope_key)
+                        .scope(&audit_scope)
                         .detail("relay not permitted by server policy"),
                 );
                 warn!(
@@ -277,7 +283,7 @@ impl RelayHandler {
             // tunnel even while it is blocked dialing or bridging.
             let Some(cancel) = self
                 .state
-                .group_by_scope_key(&scope_key)
+                .group_by_id(&group_id)
                 .and_then(|group| group.session_cancel(consumer_node_id))
             else {
                 warn!(
@@ -297,7 +303,7 @@ impl RelayHandler {
                 self.audit.record_denial(
                     DenialEntry::new("relay_denied", DenyReason::QuotaExceeded)
                         .node(&node)
-                        .scope(&scope_key)
+                        .scope(&audit_scope)
                         .detail("relay concurrency limit reached"),
                 );
                 warn!(
@@ -367,12 +373,6 @@ impl RelayHandler {
             });
         }
     }
-}
-
-/// Redacted scope-key prefix for log lines. A derived key shows 10 chars; a
-/// legacy token (its own secret) shows nothing.
-fn scope_key_prefix(scope_key: &str) -> String {
-    meshly_core_common::group::redact_scope_key(scope_key)
 }
 
 #[allow(clippy::too_many_arguments)]
