@@ -12,6 +12,7 @@
 #   R10 size ratchet: file and top-level `impl` block line caps
 #   R11 module ownership: a shared-crate module with one consumer belongs to that consumer
 #   R12 policy decisions: `PolicyEngine::authorize` is the only public entry point
+#   R13 admin mutations go through AdminWriter, never straight from admin.rs
 #
 # R8-R12 read their *state* from scripts/arch-baseline, which may only shrink.
 # The rule definitions live here; the known violations live there.
@@ -604,6 +605,28 @@ if [ "$r12_failed" -gt 0 ]; then
     report_failure "FAIL: R12 policy decisions must go through PolicyEngine::authorize"
 else
     printf 'ok: R12 policy decisions go through authorize only\n'
+fi
+
+# --- R13 admin mutations have one writer ---------------------------------
+
+# The HTTP layer in admin.rs parses and maps; AdminWriter is the only place an
+# admin request mutates ServerState / PolicyEngine / the two stores. A direct
+# call from admin.rs would bypass the serialisation the actor provides.
+PAT_ADMIN_MUTATE='(self\.(state|policy)\.(revoke_node|revoke_token|kick_node|kick_tokens|unpublish_by_uuid|set_relay_rate|replace\(|set_|refresh_license))|self\.store\.save|self\.revocations\.append|revocations::persist_bundle|store::apply_bundle|store::validate_bundle'
+r13_failed=0
+if [ -f crates/server/src/admin.rs ]; then
+    r13_hits="$(search "$PAT_ADMIN_MUTATE" crates/server/src/admin.rs \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+    if [ -n "$r13_hits" ]; then
+        printf '%s\n' "$r13_hits" >&2
+        r13_failed=1
+    fi
+fi
+
+if [ "$r13_failed" -gt 0 ]; then
+    report_failure "FAIL: R13 admin.rs mutates state or stores directly — send an AdminCommand to AdminWriter instead"
+else
+    printf 'ok: R13 admin mutations go through AdminWriter only\n'
 fi
 
 # --- verdict --------------------------------------------------------------

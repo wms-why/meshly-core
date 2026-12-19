@@ -152,6 +152,13 @@ mesh gating points plus the admin plane's audit export), fails on a listed file
 that reaches for `Action::Capability` — a non-gating check that skips auth and
 usage — and fails if the private helpers regain public visibility.
 
+**R13 — admin mutations have one writer.** `crates/server/src/admin.rs` parses
+and maps HTTP requests onto `AdminCommand`s; `AdminWriter` is the only place an
+admin request mutates `ServerState`, the `PolicyEngine` or the two on-disk
+stores. `admin.rs` calling a mutator directly would bypass the ordering the
+actor provides (persist before apply, add-only revocation union). The gate fails
+on any direct mutating call in `admin.rs`.
+
 **Startup contract.** Whether startup touches the control plane is decided by
 one predicate: a control session is required when `[[join]]` is non-empty, or
 a legacy top-level `group_token` is set, or startup resolves a usable login
