@@ -1,4 +1,4 @@
-# Ratchet baseline for scripts/check-arch.sh — the *state* half of R8-R11.
+# Ratchet baseline for scripts/check-arch.sh — the *state* half of R8-R12.
 #
 # Every line here records a known violation of a rule. The gate fails when
 #   * a recorded violation grows,
@@ -29,6 +29,7 @@ over-file-lines 1665 crates/client/src/static_http.rs
 over-file-lines 1660 crates/e2e/tests/account_engine.rs
 over-file-lines 1613 crates/common/src/protocol.rs
 over-file-lines 1574 crates/client/src/control_client.rs
+over-file-lines 1522 crates/common/src/license.rs
 over-impl-lines 818 crates/server/src/control.rs impl ControlHandler
 over-impl-lines 787 crates/server/src/admin.rs impl AdminServer
 
@@ -63,4 +64,11 @@ single-consumer policy
 # workaround: it must name a repository that really links the shared crate.
 external-consumer uuid meshly-desktop
 external-consumer defaults meshly-desktop
-over-file-lines 1522 crates/common/src/license.rs
+
+# --- R12 one public policy decision gate ------------------------------------
+# Files allowed to call `PolicyEngine::authorize`; the definition lives in
+# crates/server/src/policy.rs and is not listed here.
+authorize-caller crates/server/src/admin.rs
+authorize-caller crates/server/src/control.rs
+authorize-caller crates/server/src/registry_core.rs
+authorize-caller crates/server/src/relay.rs

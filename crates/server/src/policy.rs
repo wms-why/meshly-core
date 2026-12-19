@@ -6,15 +6,11 @@
 //! licence or a remote bundle swaps it in place, which is why the engine is an
 //! `Arc<RwLock<Policy>>` rather than a value threaded through call sites.
 //!
-//! The engine answers three shapes of question:
-//!
-//! - [`PolicyEngine::decide`] — may this capability be used, and is the
-//!   relevant quota free?
-//! - [`PolicyEngine::check_publish_admission`] — is this particular uuid
-//!   allowed to be published?
-//! - [`PolicyEngine::effective_relay_bps`] /
-//!   [`PolicyEngine::effective_publish_max_conns`] — clamp a locally requested
-//!   number against the policy ceiling.
+//! The engine answers every policy question through
+//! [`PolicyEngine::authorize`], which takes an [`Action`] describing the
+//! gating point. [`PolicyEngine::effective_relay_bps`] and
+//! [`PolicyEngine::effective_publish_max_conns`] clamp locally requested
+//! numbers against the policy ceiling.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -112,28 +108,78 @@ impl std::fmt::Debug for PolicyEngine {
     }
 }
 
+/// One policy question asked by a gating point or caller.
+///
+/// Callers pass only facts; the engine assembles [`SessionCtx`] and
+/// [`UsageCheck`] itself so no caller can change the evaluation order.
+pub enum Action<'a> {
+    /// Gate 1 admission: `Mesh` with the measured active session count.
+    JoinGroup {
+        node: EndpointId,
+        scope_key: &'a str,
+        caps: &'a CapabilitySet,
+        active_sessions: u64,
+    },
+    /// Gate 2 admission: whether this uuid/provider pair is allowed by the
+    /// engine's current `[[publish]]` allowlist.
+    PublishAdmission { uuid: &'a str, provider: EndpointId },
+    /// Gate 2 publish capability/quota decision.
+    Publish {
+        node: EndpointId,
+        scope_key: &'a str,
+        caps: &'a CapabilitySet,
+        auth: Option<&'a SessionAuth>,
+        token_revoked: bool,
+        published_endpoints: Option<u64>,
+    },
+    /// Gate 3 relay capability decision.
+    Relay {
+        node: EndpointId,
+        scope_key: &'a str,
+        caps: &'a CapabilitySet,
+        auth: Option<&'a SessionAuth>,
+        token_revoked: bool,
+    },
+    /// Admin-plane audit export capability decision.
+    AuditExport {
+        node: EndpointId,
+        caps: &'a CapabilitySet,
+    },
+    /// Capability check without auth or usage facts.
+    ///
+    /// This is NOT a gating point: it skips auth, revocation and all usage
+    /// measurements. It is for licence/status tests only; files listed as
+    /// `authorize-caller` in `scripts/arch-baseline` must never use it.
+    Capability {
+        node: EndpointId,
+        scope_key: &'a str,
+        caps: &'a CapabilitySet,
+        capability: Capability,
+    },
+}
+
 /// The identity a decision is evaluated for.
 #[derive(Debug, Clone)]
-pub struct SessionCtx {
+struct SessionCtx {
     /// The session's NodeID; used for per-principal licences and by
     /// audit callers. The gating decision itself only needs the capability
     /// snapshot.
     #[allow(dead_code)]
-    pub node_id: EndpointId,
+    node_id: EndpointId,
     /// The session's group scope key. Never logged whole.
     #[allow(dead_code)]
-    pub scope_key: String,
+    scope_key: String,
     /// The capability snapshot handed out when the session was accepted.
-    pub caps: CapabilitySet,
+    caps: CapabilitySet,
     /// Verified entitlement, when the client presented a valid token.
-    pub auth: Option<SessionAuth>,
+    auth: Option<SessionAuth>,
     /// Whether `auth.jti` is in the server's revocation table. The caller
     /// checks it so this module does not need `ServerState`.
-    pub token_revoked: bool,
+    token_revoked: bool,
 }
 
 impl SessionCtx {
-    pub fn new(node_id: EndpointId, scope_key: String, caps: CapabilitySet) -> Self {
+    fn new(node_id: EndpointId, scope_key: String, caps: CapabilitySet) -> Self {
         Self {
             node_id,
             scope_key,
@@ -144,7 +190,7 @@ impl SessionCtx {
     }
 
     /// Attach the session's verified entitlement (Gate 2 / Gate 3).
-    pub fn with_auth(mut self, auth: Option<SessionAuth>, token_revoked: bool) -> Self {
+    fn with_auth(mut self, auth: Option<SessionAuth>, token_revoked: bool) -> Self {
         self.auth = auth;
         self.token_revoked = token_revoked;
         self
@@ -157,14 +203,14 @@ impl SessionCtx {
 /// caller that can count sessions should pass
 /// `Some(state.session_count() as u64)`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UsageCheck {
-    pub active_sessions: Option<u64>,
-    pub published_endpoints: Option<u64>,
+struct UsageCheck {
+    active_sessions: Option<u64>,
+    published_endpoints: Option<u64>,
 }
 
 impl UsageCheck {
     /// No usage known; only capability checks run.
-    pub fn none() -> Self {
+    fn none() -> Self {
         Self::default()
     }
 }
@@ -381,6 +427,73 @@ impl PolicyEngine {
         caps
     }
 
+    /// Evaluate one policy action at a gating point.
+    ///
+    /// The engine owns the translation from action to capability, usage and
+    /// session context; callers never assemble [`SessionCtx`] or
+    /// [`UsageCheck`] themselves.
+    pub fn authorize(&self, action: Action<'_>) -> Decision {
+        match action {
+            Action::JoinGroup {
+                node,
+                scope_key,
+                caps,
+                active_sessions,
+            } => {
+                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
+                let usage = UsageCheck {
+                    active_sessions: Some(active_sessions),
+                    published_endpoints: None,
+                };
+                self.decide(&ctx, Capability::Mesh, &usage)
+            }
+            Action::PublishAdmission { uuid, provider } => {
+                let allowlist = self.publish_allowlist();
+                self.check_publish_admission(uuid, provider, &allowlist)
+            }
+            Action::Publish {
+                node,
+                scope_key,
+                caps,
+                auth,
+                token_revoked,
+                published_endpoints,
+            } => {
+                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone())
+                    .with_auth(auth.cloned(), token_revoked);
+                let usage = UsageCheck {
+                    active_sessions: None,
+                    published_endpoints,
+                };
+                self.decide(&ctx, Capability::Publish, &usage)
+            }
+            Action::Relay {
+                node,
+                scope_key,
+                caps,
+                auth,
+                token_revoked,
+            } => {
+                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone())
+                    .with_auth(auth.cloned(), token_revoked);
+                self.decide(&ctx, Capability::Relay, &UsageCheck::none())
+            }
+            Action::AuditExport { node, caps } => {
+                let ctx = SessionCtx::new(node, String::new(), caps.clone());
+                self.decide(&ctx, Capability::AuditExport, &UsageCheck::none())
+            }
+            Action::Capability {
+                node,
+                scope_key,
+                caps,
+                capability,
+            } => {
+                let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
+                self.decide(&ctx, capability, &UsageCheck::none())
+            }
+        }
+    }
+
     /// Evaluate one capability for one session.
     ///
     /// Rules, in order:
@@ -391,7 +504,7 @@ impl PolicyEngine {
     ///    snapshot (the snapshot is what the client was told at `Hello`);
     /// 4. `Publish` additionally checks `publish_max_endpoints` when the
     ///    caller measured it.
-    pub fn decide(&self, ctx: &SessionCtx, cap: Capability, usage: &UsageCheck) -> Decision {
+    fn decide(&self, ctx: &SessionCtx, cap: Capability, usage: &UsageCheck) -> Decision {
         // Licensed-only capabilities are gated by the licence ceiling *before*
         // the local policy: no local document (and no expired licence) can
         // conjure them, and the distinct reason lets a UI say "upgrade" rather
@@ -455,7 +568,7 @@ impl PolicyEngine {
     /// inert under `open` (limits only) and become the admission key under
     /// `allowlist`. A row without `provider` admits any provider inside its
     /// group.
-    pub fn check_publish_admission(
+    fn check_publish_admission(
         &self,
         uuid: &str,
         provider: EndpointId,

@@ -29,7 +29,7 @@ use meshly_core_common::auth::verify_entitlement_token_with_keys;
 use meshly_core_common::group::{account_group_scope, has_account_scope_prefix};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, FrameReadError, read_frame_bounded};
-use meshly_core_common::policy::{Capability, Decision, DenyReason};
+use meshly_core_common::policy::{Decision, DenyReason};
 use meshly_core_common::config_edit::{
     CONFIG_EDIT_FORWARD_TIMEOUT_MS, CONFIG_EDIT_RATE_LIMIT_REQUESTS,
     CONFIG_EDIT_RATE_LIMIT_WINDOW_SECS,
@@ -44,9 +44,7 @@ use meshly_core_common::protocol::{
 use meshly_core_common::uuid::redact_public_uuid;
 
 use crate::audit::{AuditLog, DenialEntry};
-use crate::policy::{
-    PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
-};
+use crate::policy::{Action, PolicyEngine, SessionAuth, deny_reason_to_control_code};
 use crate::registry::{Group, PublishError, RegisterError, ServerState};
 
 /// Server-side configuration knobs.
@@ -476,11 +474,10 @@ impl ControlHandler {
         // decision runs under the registry's publish lock (see
         // `publish_checked`), so concurrent frames cannot overshoot
         // `publish_max_endpoints`.
-        if let Decision::Deny(reason) = self.policy.check_publish_admission(
-            &pubreq.uuid,
-            remote,
-            &self.policy.publish_allowlist(),
-        ) {
+        if let Decision::Deny(reason) = self.policy.authorize(Action::PublishAdmission {
+            uuid: &pubreq.uuid,
+            provider: remote,
+        }) {
             self.record_publish_denial(remote, group_key, &pubreq.uuid, reason);
             warn!(
                 service = %pubreq.service,
@@ -504,28 +501,26 @@ impl ControlHandler {
         let token_revoked = auth
             .as_ref()
             .is_some_and(|a| self.state.is_token_revoked(&a.jti));
-        let ctx =
-            SessionCtx::new(remote, group_key.to_string(), caps).with_auth(auth, token_revoked);
         let published = self.state.publish_checked(
             group_key,
             &pubreq.service,
             remote,
             &pubreq.uuid,
             |already_published, published_count| {
-                self.policy.decide(
-                    &ctx,
-                    Capability::Publish,
-                    &UsageCheck {
-                        active_sessions: None,
-                        published_endpoints: if already_published {
-                            // Idempotent reconnect re-publish: the endpoint
-                            // already exists and must not be charged again.
-                            None
-                        } else {
-                            Some(published_count)
-                        },
+                self.policy.authorize(Action::Publish {
+                    node: remote,
+                    scope_key: group_key,
+                    caps: &caps,
+                    auth: auth.as_ref(),
+                    token_revoked,
+                    published_endpoints: if already_published {
+                        // Idempotent reconnect re-publish: the endpoint
+                        // already exists and must not be charged again.
+                        None
+                    } else {
+                        Some(published_count)
                     },
-                )
+                })
             },
         );
 

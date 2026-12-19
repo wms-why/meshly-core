@@ -39,12 +39,12 @@ use tracing::{debug, info, warn};
 use meshly_core_common::identity::canonical_node_id;
 use meshly_core_common::io::{FRAME_READ_TIMEOUT, read_frame_bounded};
 use meshly_core_common::parse_endpoint_id;
-use meshly_core_common::policy::{Capability, Decision, DenyReason};
+use meshly_core_common::policy::{Decision, DenyReason};
 use meshly_core_common::protocol::{AUTH_ERR_QUOTA_EXCEEDED, AuthErr, Frame};
 use meshly_core_common::tunnel::{RateLimitHandle, bridge_split, new_handle};
 
 use crate::audit::{AuditLog, DenialEntry};
-use crate::policy::{PolicyEngine, SessionCtx, UsageCheck, deny_reason_to_auth_code};
+use crate::policy::{Action, PolicyEngine, deny_reason_to_auth_code};
 use crate::pool::ProviderConnPool;
 use crate::registry::ServerState;
 
@@ -233,12 +233,13 @@ impl RelayHandler {
             let token_revoked = auth
                 .as_ref()
                 .is_some_and(|a| self.state.is_token_revoked(&a.jti));
-            let ctx = SessionCtx::new(consumer_node_id, scope_key.clone(), caps)
-                .with_auth(auth, token_revoked);
-            if let Decision::Deny(reason) =
-                self.policy
-                    .decide(&ctx, Capability::Relay, &UsageCheck::none())
-            {
+            if let Decision::Deny(reason) = self.policy.authorize(Action::Relay {
+                node: consumer_node_id,
+                scope_key: &scope_key,
+                caps: &caps,
+                auth: auth.as_ref(),
+                token_revoked,
+            }) {
                 let node = canonical_node_id(&consumer_node_id);
                 self.audit.record_denial(
                     DenialEntry::new("relay_denied", reason)

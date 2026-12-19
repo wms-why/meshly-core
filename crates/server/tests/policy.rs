@@ -23,7 +23,7 @@ use meshly_core_common::tunnel::RateLimitHandle;
 
 use meshly_core_server::audit::AuditLog;
 use meshly_core_server::control::{ControlConfig, ControlHandler};
-use meshly_core_server::policy::{PolicyEngine, SessionCtx, UsageCheck};
+use meshly_core_server::policy::{Action, PolicyEngine};
 use meshly_core_server::registry::{PublishError, ServerState};
 use meshly_core_server::relay::RelayHandler;
 
@@ -832,17 +832,17 @@ fn concurrent_publishes_cannot_exceed_publish_max_endpoints() {
                     .register_service(group.as_ref(), &service, provider, Some("tcp"), false)
                     .expect("register");
                 let uuid = meshly_core_common::new_public_uuid();
-                let ctx = SessionCtx::new(provider, TOKEN.to_string(), policy.session_caps());
+                let caps = policy.session_caps();
                 let outcome =
                     state.publish_checked(TOKEN, &service, provider, &uuid, |already, count| {
-                        policy.decide(
-                            &ctx,
-                            Capability::Publish,
-                            &UsageCheck {
-                                active_sessions: None,
-                                published_endpoints: if already { None } else { Some(count) },
-                            },
-                        )
+                        policy.authorize(Action::Publish {
+                            node: provider,
+                            scope_key: TOKEN,
+                            caps: &caps,
+                            auth: None,
+                            token_revoked: false,
+                            published_endpoints: if already { None } else { Some(count) },
+                        })
                     });
                 match outcome {
                     Ok(_) => {

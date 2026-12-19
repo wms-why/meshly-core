@@ -22,7 +22,7 @@ use meshly_core_common::license::{
 use meshly_core_common::policy::{Capability, CapabilitySet, Policy, QuotaTable};
 
 use meshly_core_server::cli::{Cli, Command, LicenseAction};
-use meshly_core_server::policy::{ClockFn, PolicyEngine};
+use meshly_core_server::policy::{Action, ClockFn, PolicyEngine};
 
 /// A clock the test moves by hand; the engine reads it on every access.
 fn clock_at(start: i64) -> (Arc<AtomicI64>, ClockFn) {
@@ -246,18 +246,16 @@ fn mode_comes_only_from_a_valid_license_payload() {
     let (_, clock) = clock_at(NOW);
     let engine = PolicyEngine::with_clock(Policy::default_free(), managed, clock);
     assert_eq!(engine.effective_mode(), ServerMode::Managed);
-    let ctx = meshly_core_server::policy::SessionCtx::new(
-        SecretKey::generate().public(),
-        "g1:test".into(),
-        engine.session_caps(),
-    );
+    let node = SecretKey::generate().public();
+    let caps = engine.session_caps();
     assert!(
         engine
-            .decide(
-                &ctx,
-                Capability::AdminRemote,
-                &meshly_core_server::policy::UsageCheck::none()
-            )
+            .authorize(Action::Capability {
+                node,
+                scope_key: "g1:test",
+                caps: &caps,
+                capability: Capability::AdminRemote,
+            })
             .is_allow()
     );
 
@@ -272,11 +270,12 @@ fn mode_comes_only_from_a_valid_license_payload() {
     assert_eq!(engine.effective_mode(), ServerMode::Managed);
     assert!(
         engine
-            .decide(
-                &ctx,
-                Capability::AdminRemote,
-                &meshly_core_server::policy::UsageCheck::none()
-            )
+            .authorize(Action::Capability {
+                node,
+                scope_key: "g1:test",
+                caps: &caps,
+                capability: Capability::AdminRemote,
+            })
             .is_deny()
     );
 
@@ -400,19 +399,24 @@ fn expiry_downgrades_new_sessions_but_keeps_existing_ones() {
             .is_some_and(|g| g.sessions.contains_key(&consumer))
     );
     // ...and may still use the core data plane.
-    let ctx =
-        meshly_core_server::policy::SessionCtx::new(consumer, group.scope_key.clone(), engine.session_caps());
+    let caps = engine.session_caps();
     assert_eq!(
-        engine.decide(&ctx, Capability::Mesh, &meshly_core_server::policy::UsageCheck::none()),
+        engine.authorize(Action::Capability {
+            node: consumer,
+            scope_key: &group.scope_key,
+            caps: &caps,
+            capability: Capability::Mesh,
+        }),
         meshly_core_common::policy::Decision::Allow
     );
     // ...but licensed-only capabilities are no longer granted.
     assert_eq!(
-        engine.decide(
-            &ctx,
-            Capability::Metrics,
-            &meshly_core_server::policy::UsageCheck::none()
-        ),
+        engine.authorize(Action::Capability {
+            node: consumer,
+            scope_key: &group.scope_key,
+            caps: &caps,
+            capability: Capability::Metrics,
+        }),
         meshly_core_common::policy::Decision::Deny(
             meshly_core_common::policy::DenyReason::NotLicensed
         )

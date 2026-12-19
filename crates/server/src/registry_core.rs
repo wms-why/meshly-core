@@ -19,7 +19,7 @@ use meshly_core_common::group::{
     redact_scope_key,
 };
 use meshly_core_common::identity::canonical_node_id;
-use meshly_core_common::policy::{Capability, CapabilitySet, Decision, DenyReason};
+use meshly_core_common::policy::{CapabilitySet, Decision, DenyReason};
 use meshly_core_common::protocol::{
     CONTROL_ERR_ADHOC_DISABLED, CONTROL_ERR_SCOPE_REVOKED, CONTROL_ERR_UNKNOWN_GROUP,
     ConfigEditState, PeerInfo, PeerServiceInfo,
@@ -27,9 +27,7 @@ use meshly_core_common::protocol::{
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::unix_now;
-use crate::policy::{
-    PolicyEngine, SessionAuth, SessionCtx, UsageCheck, deny_reason_to_control_code,
-};
+use crate::policy::{Action, PolicyEngine, SessionAuth, deny_reason_to_control_code};
 use crate::revocations::Revocations;
 use crate::session::Session;
 
@@ -1089,7 +1087,7 @@ impl Group {
 /// Runs while holding the group-map write lock, so `active` cannot grow before
 /// the caller inserts the session — the quota check and the insert are
 /// atomic with respect to other `Hello`s. The decision itself still goes
-/// through `PolicyEngine::decide`, so licence and bundle rules run here too.
+/// through `PolicyEngine::authorize`, so licence and bundle rules run here too.
 fn decide_new_session(
     policy: &PolicyEngine,
     inner: &RegistryInner,
@@ -1102,12 +1100,12 @@ fn decide_new_session(
         .values()
         .map(|group| group.sessions.len() as u64)
         .sum();
-    let ctx = SessionCtx::new(node, scope_key.to_string(), caps.clone());
-    let usage = UsageCheck {
-        active_sessions: Some(active),
-        published_endpoints: None,
-    };
-    match policy.decide(&ctx, Capability::Mesh, &usage) {
+    match policy.authorize(Action::JoinGroup {
+        node,
+        scope_key,
+        caps,
+        active_sessions: active,
+    }) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(SessionReject {
             code: deny_reason_to_control_code(reason),

@@ -42,9 +42,10 @@ place, and none of them may drop the control session:
    session's capability snapshot (`PolicyEngine::session_caps`) and enforces
    `max_sessions` atomically inside `ServerState::accept_session`. A missing
    `relay`/`publish` **never** rejects `Hello`.
-2. **`server::control::ControlHandler::handle_publish`** — gate 2. `publish`
-   capability, `publish_max_endpoints` (idempotent re-publish is exempt), then
-   `check_publish_admission`.
+2. **`server::control::ControlHandler::handle_publish`** — gate 2. Publish
+   admission runs first (stateless), then under the registry's publish lock
+   the `publish` capability and `publish_max_endpoints` (idempotent re-publish
+   is exempt). Both decisions go through `PolicyEngine::authorize`.
 3. **`server::relay::RelayHandler::accept_loop`** — gate 3. After
    `verify_relay_target`, `relay` capability (denial answers `AuthErr` on that
    stream only), then `effective_relay_bps` clamps the reply rate — including a

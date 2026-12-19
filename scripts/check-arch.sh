@@ -11,8 +11,9 @@
 #   R9  public API surface: engine entry points and `#[doc(hidden)]` items
 #   R10 size ratchet: file and top-level `impl` block line caps
 #   R11 module ownership: a shared-crate module with one consumer belongs to that consumer
+#   R12 policy decisions: `PolicyEngine::authorize` is the only public entry point
 #
-# R8-R11 read their *state* from scripts/arch-baseline, which may only shrink.
+# R8-R12 read their *state* from scripts/arch-baseline, which may only shrink.
 # The rule definitions live here; the known violations live there.
 #
 # These are hard gates: any hit exits non-zero.
@@ -49,7 +50,7 @@ cd "$(dirname "$0")/.."
 
 BASELINE="scripts/arch-baseline"
 if [ ! -f "$BASELINE" ]; then
-    printf 'check-arch: missing %s (the R8-R11 ratchet state)\n' "$BASELINE" >&2
+    printf 'check-arch: missing %s (the R8-R12 ratchet state)\n' "$BASELINE" >&2
     exit 2
 fi
 
@@ -508,6 +509,70 @@ if [ "$r11_failed" -gt 0 ]; then
     report_failure "FAIL: R11 a shared-crate module has a single consumer"
 else
     printf 'ok: R11 no shared-crate module is owned by one consumer\n'
+fi
+
+# --- R12 policy decisions ------------------------------------------------
+
+# `PolicyEngine::authorize` is the one public decision entry point. A caller
+# must be a gating-point file listed as `authorize-caller` in the baseline; a
+# new caller fails, and a listed file that stops calling it is stale. The
+# definition lives in policy.rs. The private implementation helpers must never
+# regain a public visibility.
+r12_failed=0
+if [ -d crates/server/src ]; then
+    r12_all="$(search '(^|[^A-Za-z0-9_])authorize\(' crates/server/src \
+        | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+    r12_files="$(printf '%s\n' "$r12_all" \
+        | sed -n 's#^\(crates/server/src/[^:]*\):.*#\1#p' \
+        | sort -u)"
+    while IFS=: read -r file line text; do
+        [ -n "${file:-}" ] || continue
+        if [ "$file" = "crates/server/src/policy.rs" ] \
+            && printf '%s\n' "$text" | grep -qE '^[[:space:]]*pub fn authorize\('; then
+            continue
+        fi
+        if awk -v f="$file" '$1 == "authorize-caller" && $2 == f { found = 1 } END { exit found ? 0 : 1 }' "$BASELINE"; then
+            continue
+        fi
+        printf 'R12: %s:%s calls authorize(...) outside a listed authorize-caller:\n  %s\n' \
+            "$file" "$line" "$text" >&2
+        r12_failed=1
+    done <<< "$r12_all"
+
+    if ! grep -qE '^[[:space:]]*pub fn authorize\(' crates/server/src/policy.rs; then
+        printf 'R12: crates/server/src/policy.rs has no public authorize() definition\n' >&2
+        r12_failed=1
+    fi
+
+    while read -r file; do
+        [ -n "${file:-}" ] || continue
+        if ! printf '%s\n' "$r12_files" | grep -Fxq "$file"; then
+            printf 'R12: baseline lists %s as an authorize-caller but it no longer calls authorize(...) — delete the line\n' "$file" >&2
+            r12_failed=1
+        fi
+        if [ -f "$file" ]; then
+            r12_escape="$(grep -nF 'Action::Capability' "$file" || true)"
+            if [ -n "$r12_escape" ]; then
+                printf '%s\n' "$r12_escape" | while IFS= read -r hit; do
+                    printf 'R12: %s:%s uses Action::Capability, which is not a gating point (skips auth and usage)\n' \
+                        "$file" "${hit%%:*}" >&2
+                done
+                r12_failed=1
+            fi
+        fi
+    done < <(awk '$1 == "authorize-caller" { print $2 }' "$BASELINE" | sort -u)
+
+    r12_public="$(search 'pub (fn (decide|check_publish_admission)|struct (SessionCtx|UsageCheck))' crates/server/src || true)"
+    if [ -n "$r12_public" ]; then
+        printf '%s\n' "$r12_public" >&2
+        r12_failed=1
+    fi
+fi
+
+if [ "$r12_failed" -gt 0 ]; then
+    report_failure "FAIL: R12 policy decisions must go through PolicyEngine::authorize"
+else
+    printf 'ok: R12 policy decisions go through authorize only\n'
 fi
 
 # --- verdict --------------------------------------------------------------

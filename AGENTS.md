@@ -74,7 +74,7 @@ that need a compiler. Add a rule here and its gate lands in the same change —
 and if a rule genuinely cannot be gated, say so next to it instead of leaving it
 looking enforced.
 
-R8-R11 are *ratchets*: `scripts/arch-baseline` records the violations that
+R8-R12 are *ratchets*: `scripts/arch-baseline` records the violations that
 exist today, and the gate fails when one grows, when a new one appears, or when
 a recorded one is gone (delete its line). The baseline may only shrink. Adding
 a line is a rule change and needs a reason in the commit message.
@@ -140,6 +140,15 @@ that accumulates single-consumer modules is a junk drawer with a publish flag.
 The gate counts the in-tree production consumers of every module in a shared
 crate, plus any out-of-tree consumer the baseline declares, and fails when a
 module has fewer than two.
+
+**R12 — one public policy decision gate.** `PolicyEngine::authorize` is the only
+way to ask "may this happen?". `decide`, `check_publish_admission`, `SessionCtx`
+and `UsageCheck` are private, so a caller cannot assemble a decision context
+itself and quietly pick a different capability or skip a quota. The gate pins
+the callers to the files the baseline lists as `authorize-caller` (the three
+mesh gating points plus the admin plane's audit export), fails on a listed file
+that reaches for `Action::Capability` — a non-gating check that skips auth and
+usage — and fails if the private helpers regain public visibility.
 
 **Startup contract.** Whether startup touches the control plane is decided by
 one predicate: a control session is required when `[[join]]` is non-empty, or
@@ -259,9 +268,12 @@ loads TOML and picks an exit code; GUI clients embed the same path through
 never in one crate's `tests/` reaching into another crate's sources.
 
 **Capability gating.** A new capability goes into `common::policy::Capability`
-*and* is enforced at exactly one of the three documented gating points (control
-session, publish, relay); no fourth place, and no gate may drop the control
-session. See [`docs/policy-and-licensing.md`](docs/policy-and-licensing.md).
+*and* is enforced at exactly one of the three documented mesh gating points
+(control session, publish, relay); no gate may drop the control session. The
+admin plane's `audit-export` check is the one decision outside those three, and
+[`docs/control-protocol.md`](docs/control-protocol.md) says why. Every decision
+goes through `PolicyEngine::authorize` — see R12. See also
+[`docs/policy-and-licensing.md`](docs/policy-and-licensing.md).
 
 **Licensing fails closed.** A licence with no configured public key is an error,
 never "trust anything". Never empty a key constant to make an unsigned artifact

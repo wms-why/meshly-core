@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::audit::{AuditLog, DenialEntry};
-use crate::policy::{PolicyEngine, SessionCtx, UsageCheck};
+use crate::policy::{Action, PolicyEngine};
 use crate::registry::ServerState;
 use crate::revocations::{self, RevocationStore, StoredRevocation};
 use crate::store::{self, PolicyStore};
@@ -804,11 +804,11 @@ impl AdminServer {
     fn audit_events(&self, query: Option<&str>) -> Result<Response<Full<Bytes>>, ApiError> {
         // §2: `audit-export` is a Pro capability. On Free this answers
         // `403 not_licensed`; Pro and Managed both succeed.
-        let ctx = SessionCtx::new(self.node_id, String::new(), self.policy.session_caps());
-        if let Decision::Deny(reason) =
-            self.policy
-                .decide(&ctx, Capability::AuditExport, &UsageCheck::none())
-        {
+        let caps = self.policy.session_caps();
+        if let Decision::Deny(reason) = self.policy.authorize(Action::AuditExport {
+            node: self.node_id,
+            caps: &caps,
+        }) {
             let code = match reason {
                 meshly_core_common::policy::DenyReason::NotLicensed => "not_licensed",
                 _ => "policy_denied",
