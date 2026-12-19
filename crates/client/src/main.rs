@@ -23,8 +23,8 @@ use meshly_core_client::cli::{
 };
 use meshly_core_client::profile::Profile;
 use meshly_core_client::{
-    ClientEvent, ClientPhase, ControlState, RuntimeSnapshot, control_plane, decode, decode_image,
-    import,
+    ClientEvent, ClientPhase, ControlState, EngineOptions, RuntimeSnapshot, control_plane, decode,
+    decode_image, import,
 };
 use meshly_core_config::config::{ClientConfig, ConfigError, EXIT_CONFIG_INVALID, EXIT_NOT_READY};
 use tokio::sync::mpsc;
@@ -539,13 +539,7 @@ async fn run_client(cli: RunArgs) -> Result<ExitCode> {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = meshly_core_client::CancellationToken::new();
-    let mut engine = tokio::spawn(meshly_core_client::run_with_auth_and_config_path(
-        cfg.clone(),
-        Some(config_path.clone()),
-        auth,
-        cancel.clone(),
-        tx,
-    ));
+    let mut engine = tokio::spawn(meshly_core_client::run(cfg.clone(), EngineOptions::default().with_auth(auth).with_config_path(Some(config_path.clone())), cancel.clone(), tx));
 
     eprintln!("meshly-core-client node id: {}", node_id);
     eprintln!("{}: ctrl-c to stop", command_name());
@@ -895,13 +889,7 @@ async fn run_status(args: StatusArgs) -> Result<ExitCode> {
     let started = Instant::now();
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = meshly_core_client::CancellationToken::new();
-    let engine = tokio::spawn(meshly_core_client::run_with_auth_and_config_path(
-        cfg.clone(),
-        Some(config_path.clone()),
-        resolve_auth()?,
-        cancel.clone(),
-        tx,
-    ));
+    let engine = tokio::spawn(meshly_core_client::run(cfg.clone(), EngineOptions::default().with_auth(resolve_auth()?).with_config_path(Some(config_path.clone())), cancel.clone(), tx));
     let snapshot = collect_snapshot(&mut rx, args.timeout_secs).await;
     cancel.cancel();
     let stopped = join_engine(engine.await);
@@ -957,7 +945,7 @@ async fn run_peers(args: PeersArgs) -> Result<()> {
         let node_id = meshly_core_client::node_id(cfg.common.identity_path.as_deref())?;
         let (tx, mut rx) = mpsc::channel(64);
         let cancel = meshly_core_client::CancellationToken::new();
-        let engine = tokio::spawn(meshly_core_client::run(cfg, cancel.clone(), tx));
+        let engine = tokio::spawn(meshly_core_client::run(cfg, EngineOptions::default(), cancel.clone(), tx));
         let snapshot = collect_snapshot(&mut rx, args.timeout_secs).await;
         cancel.cancel();
         let stopped = join_engine(engine.await);

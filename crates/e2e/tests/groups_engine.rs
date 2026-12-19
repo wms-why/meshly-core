@@ -4,7 +4,7 @@
 //! `ControlHandler`/`ServerState` (or a scripted old server), over a shared
 //! in-memory address lookup so no DNS or relay is involved.
 //!
-//! `run_with_address_lookup` is the doc-hidden test seam that lets the engine
+//! `EngineOptions::address_lookup` is the test seam that lets the engine
 //! resolve a same-host server; production `run` is unchanged.
 
 
@@ -22,7 +22,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use meshly_core_client::{
-    CancellationToken, ClientEvent, GroupStatus, RuntimeSnapshot, run_with_address_lookup,
+    CancellationToken, ClientEvent, EngineOptions, GroupStatus, RuntimeSnapshot, run,
 };
 use meshly_core_config::config::{ClientConfig, CommonConfig, ExposeConfig, JoinGroupConfig};
 use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig};
@@ -170,7 +170,7 @@ async fn engine_isolates_two_groups_and_populates_discovery_on_registered() {
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     // The key assertion for the `peers` / `--status` race: by the time the
     // engine reports this group `Registered`, its peers are already filled in.
@@ -317,7 +317,7 @@ async fn old_server_never_receives_a_discover_frame() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = wait_for_status(
         &mut rx,

@@ -18,9 +18,8 @@ use tokio::sync::mpsc;
 
 use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
-    AuthCredential, CancellationToken, ClientEvent, ConsumerState, ControlState, RuntimeSnapshot,
-    run_with_address_lookup, run_with_auth_and_address_lookup,
-    run_with_auth_discovery_options_and_address_lookup,
+    AuthCredential, CancellationToken, ClientEvent, ConsumerState, ControlState, EngineOptions,
+    RuntimeSnapshot, run,
 };
 use meshly_core_proto::alpn::alpn_for_service;
 use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
@@ -199,13 +198,7 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_and_address_lookup(
-        cfg,
-        AuthCredential::Bearer(token),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::Bearer(token)).with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = wait_for_status(
         &mut rx,
@@ -334,13 +327,7 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_and_address_lookup(
-        cfg,
-        AuthCredential::File(auth_path.clone()),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::File(auth_path.clone())).with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let startup = wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
         snap.groups.is_empty()
@@ -493,13 +480,7 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_and_address_lookup(
-        cfg,
-        AuthCredential::File(auth_path.clone()),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::File(auth_path.clone())).with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
         snap.groups.is_empty()
@@ -690,13 +671,7 @@ async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
 
     let (ptx, mut prx) = mpsc::channel(128);
     let pcancel = CancellationToken::new();
-    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        provider_cfg,
-        AuthCredential::File(provider_auth.clone()),
-        pcancel.clone(),
-        ptx,
-        lookup.clone(),
-    ));
+    let provider_engine = tokio::spawn(run(provider_cfg, EngineOptions::default().with_auth(AuthCredential::File(provider_auth.clone())).with_address_lookup(Some(lookup.clone())), pcancel.clone(), ptx));
     wait_for_status(&mut prx, "provider account registered", |snap| {
         snap.groups.get("account").is_some_and(|group| {
             group.control.state == ControlState::Registered && group.has_data_key
@@ -716,13 +691,7 @@ async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
     .expect("write consumer auth.json");
     let (ctx, mut crx) = mpsc::channel(128);
     let ccancel = CancellationToken::new();
-    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        consumer_cfg,
-        AuthCredential::File(consumer_auth.clone()),
-        ccancel.clone(),
-        ctx,
-        lookup.clone(),
-    ));
+    let consumer_engine = tokio::spawn(run(consumer_cfg, EngineOptions::default().with_auth(AuthCredential::File(consumer_auth.clone())).with_address_lookup(Some(lookup.clone())), ccancel.clone(), ctx));
     let initial = wait_for_status(
         &mut crx,
         "consumer bound with the initial akid key",
@@ -901,13 +870,7 @@ async fn different_subject_token_replaces_the_account_session() {
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_and_address_lookup(
-        cfg,
-        AuthCredential::File(auth_path.clone()),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::File(auth_path.clone())).with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
         snap.groups.is_empty()
@@ -1020,14 +983,7 @@ async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() 
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_discovery_options_and_address_lookup(
-        cfg,
-        AuthCredential::File(auth_path.clone()),
-        discovery,
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::File(auth_path.clone())).with_address_lookup(Some(lookup)).with_discovery_options(Some(discovery)), cancel.clone(), tx));
 
     let startup = wait_for_status(&mut rx, "signed-out startup deferred consumer", |snap| {
         snap.groups.is_empty()
@@ -1137,13 +1093,7 @@ async fn same_account_akid_connects_provider_and_consumer_without_shared_secret(
 
     let (ptx, mut prx) = mpsc::channel(128);
     let pcancel = CancellationToken::new();
-    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        provider_cfg,
-        AuthCredential::Bearer(provider_token),
-        pcancel.clone(),
-        ptx,
-        lookup.clone(),
-    ));
+    let provider_engine = tokio::spawn(run(provider_cfg, EngineOptions::default().with_auth(AuthCredential::Bearer(provider_token)).with_address_lookup(Some(lookup.clone())), pcancel.clone(), ptx));
 
     // Wait until the provider is registered before starting the consumer: the
     // control loop refreshes peers lazily, so a consumer that registers and
@@ -1167,13 +1117,7 @@ async fn same_account_akid_connects_provider_and_consumer_without_shared_secret(
 
     let (ctx, mut crx) = mpsc::channel(128);
     let ccancel = CancellationToken::new();
-    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        consumer_cfg,
-        AuthCredential::Bearer(consumer_token),
-        ccancel.clone(),
-        ctx,
-        lookup.clone(),
-    ));
+    let consumer_engine = tokio::spawn(run(consumer_cfg, EngineOptions::default().with_auth(AuthCredential::Bearer(consumer_token)).with_address_lookup(Some(lookup.clone())), ccancel.clone(), ctx));
 
     let consumer_snapshot = wait_for_status(
         &mut crx,
@@ -1264,13 +1208,7 @@ async fn account_token_without_akid_reports_provider_unavailable_and_defers_cons
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_and_address_lookup(
-        cfg.clone(),
-        AuthCredential::Bearer(token),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg.clone(), EngineOptions::default().with_auth(AuthCredential::Bearer(token)).with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = wait_for_status(
         &mut rx,
@@ -1352,12 +1290,7 @@ async fn signed_out_group_less_without_shared_secret_starts_and_reports_gaps() {
 
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(
-        cfg.clone(),
-        cancel.clone(),
-        tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg.clone(), EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = wait_for_status(&mut rx, "signed-out startup defers consumer", |snap| {
         snap.groups.is_empty()
@@ -1478,22 +1411,10 @@ async fn hot_login_refreshes_provider_secrets_and_logout_drops_them() {
 
     let (ptx, mut prx) = mpsc::channel(128);
     let pcancel = CancellationToken::new();
-    let provider_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        provider_cfg.clone(),
-        AuthCredential::File(provider_auth.clone()),
-        pcancel.clone(),
-        ptx,
-        lookup.clone(),
-    ));
+    let provider_engine = tokio::spawn(run(provider_cfg.clone(), EngineOptions::default().with_auth(AuthCredential::File(provider_auth.clone())).with_address_lookup(Some(lookup.clone())), pcancel.clone(), ptx));
     let (ctx, mut crx) = mpsc::channel(128);
     let ccancel = CancellationToken::new();
-    let consumer_engine = tokio::spawn(run_with_auth_and_address_lookup(
-        consumer_cfg.clone(),
-        AuthCredential::File(consumer_auth.clone()),
-        ccancel.clone(),
-        ctx,
-        lookup.clone(),
-    ));
+    let consumer_engine = tokio::spawn(run(consumer_cfg.clone(), EngineOptions::default().with_auth(AuthCredential::File(consumer_auth.clone())).with_address_lookup(Some(lookup.clone())), ccancel.clone(), ctx));
 
     let provider_startup = wait_for_status(&mut prx, "provider signed-out startup", |snap| {
         snap.groups.is_empty()

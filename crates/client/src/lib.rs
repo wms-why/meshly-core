@@ -126,7 +126,7 @@ pub enum ClientEvent {
 }
 
 /// An outbound command an embedder can send to a running engine through
-/// [`run_with_config_edit_commands`].
+/// [`run`] with [`EngineOptions::commands`].
 ///
 /// Commands are processed off the heartbeat/control loops. A
 /// [`ClientCommand::ConfigEdit`] runs in a bounded background task and always
@@ -179,6 +179,78 @@ pub enum ClientPhase {
     Stopped,
 }
 
+/// Optional inputs for one engine run.
+///
+/// [`EngineOptions::default()`] is a plain run. Each `with_*` builder sets one
+/// field and returns `self`.
+pub struct EngineOptions {
+    /// Managed-auth credential source to re-read before control reconnects.
+    pub auth: crate::auth::AuthCredential,
+    /// Optional config-edit target endpoint advertised to a capable server.
+    pub config_edit: Option<Arc<ConfigEditEndpoint>>,
+    /// Optional embedder command channel.
+    pub commands: Option<mpsc::UnboundedReceiver<ClientCommand>>,
+    /// Optional config path recorded in the status state file.
+    pub config_path: Option<PathBuf>,
+    /// Optional in-memory address lookup (test seam).
+    pub address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
+    /// Optional discovery cache/trust overrides.
+    pub discovery_options: Option<crate::discovery::DiscoveryOptions>,
+    /// Timeout applied to embedder commands.
+    pub command_timeout: Duration,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            auth: crate::auth::AuthCredential::None,
+            config_edit: None,
+            commands: None,
+            config_path: None,
+            address_lookup: None,
+            discovery_options: None,
+            command_timeout: CLIENT_CONFIG_EDIT_TIMEOUT,
+        }
+    }
+}
+
+impl EngineOptions {
+    pub fn with_auth(mut self, auth: crate::auth::AuthCredential) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_config_edit(mut self, config_edit: impl Into<Option<Arc<ConfigEditEndpoint>>>) -> Self {
+        self.config_edit = config_edit.into();
+        self
+    }
+
+    pub fn with_commands(mut self, commands: impl Into<Option<mpsc::UnboundedReceiver<ClientCommand>>>) -> Self {
+        self.commands = commands.into();
+        self
+    }
+
+    pub fn with_config_path(mut self, config_path: impl Into<Option<PathBuf>>) -> Self {
+        self.config_path = config_path.into();
+        self
+    }
+
+    pub fn with_address_lookup(mut self, address_lookup: impl Into<Option<Arc<iroh::address_lookup::memory::MemoryLookup>>>) -> Self {
+        self.address_lookup = address_lookup.into();
+        self
+    }
+
+    pub fn with_discovery_options(mut self, discovery_options: impl Into<Option<crate::discovery::DiscoveryOptions>>) -> Self {
+        self.discovery_options = discovery_options.into();
+        self
+    }
+
+    pub fn with_command_timeout(mut self, command_timeout: Duration) -> Self {
+        self.command_timeout = command_timeout;
+        self
+    }
+}
+
 /// Run the client engine until `cancel` fires.
 ///
 /// Requirements this satisfies, because embedders depend on them:
@@ -206,340 +278,11 @@ pub enum ClientPhase {
 /// runtime condition: it is reported as a `Status` event and retried.
 pub async fn run(
     config: ClientConfig,
+    options: EngineOptions,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
 ) -> Result<()> {
-    run_with_auth(config, crate::auth::AuthCredential::None, cancel, events).await
-}
-
-/// [`run`] with an explicit managed-auth credential source.
-///
-/// `AuthCredential::File` is re-read before every control reconnect, so a
-/// `login` performed while the engine is running is picked up without a
-/// restart. The token itself is never stored in `ClientConfig`.
-pub async fn run_with_auth(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        None,
-        None,
-        None,
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// [`run_with_auth`] with an optional config-edit target endpoint.
-///
-/// When `config_edit` is `Some`, the client advertises `"config-edit"` in
-/// `Hello.capabilities`, reports its `ConfigEditState` to a server that
-/// advertises the capability, and dispatches forwarded requests to the
-/// endpoint's handler. When `None`, the client never advertises the
-/// capability and never sends a config-edit frame.
-pub async fn run_with_config_edit(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        None,
-        None,
-        None,
-        config_edit,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// [`run_with_config_edit`] plus an embedder command channel.
-///
-/// Commands can trigger an outbound config edit or an immediate peer
-/// discovery refresh while the engine keeps running. Config edits execute
-/// concurrently off the heartbeat/control loop in bounded tasks, and every
-/// command outcome is reported via [`ClientEvent::ConfigEditResult`] with its
-/// `request_id` preserved. Existing `run*` entry points are unchanged.
-pub async fn run_with_config_edit_commands(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    commands: mpsc::UnboundedReceiver<ClientCommand>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        None,
-        None,
-        None,
-        config_edit,
-        Some(commands),
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// [`run_with_auth`] that also records where the config came from.
-///
-/// The path is written into the status state file beside the identity key, so
-/// `meshly-core-client status` can name the file the running process used. The
-/// binary calls this; embedders that load their own TOML may pass `None`
-/// ([`run`] / [`run_with_auth`] do), and the state file then carries no config
-/// path but is still written.
-pub async fn run_with_auth_and_config_path(
-    config: ClientConfig,
-    config_path: Option<PathBuf>,
-    auth: crate::auth::AuthCredential,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        None,
-        config_path,
-        None,
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run`] that adds an address lookup to the endpoint.
-///
-/// The production engine dials the `EndpointAddr` that discovery resolved
-/// (identity plus any `addrs` / `relay_url` hints), which otherwise resolves
-/// through n0's DNS/pkarr — unreachable from a sandboxed test. Integration
-/// tests that run a real `ControlHandler` on the same host need an in-memory
-/// lookup for the engine to find it. This is **not** part of the embedding
-/// API and exists only so group behaviour can be tested end to end.
-#[doc(hidden)]
-pub async fn run_with_address_lookup(
-    config: ClientConfig,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        crate::auth::AuthCredential::None,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_auth`] with an address lookup, so
-/// account-session tests can dial an in-process control plane.
-#[doc(hidden)]
-pub async fn run_with_auth_and_address_lookup(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_auth_and_address_lookup`] that also pins
-/// the discovery cache file, so a hot-login test can point at an unreachable
-/// discovery URL without touching the platform cache.
-#[doc(hidden)]
-pub async fn run_with_auth_discovery_options_and_address_lookup(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    discovery: crate::discovery::DiscoveryOptions,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        Some(discovery),
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_config_edit_commands`] with an explicit
-/// auth credential and address lookup (account-session command tests).
-#[doc(hidden)]
-pub async fn run_with_auth_config_edit_commands_and_address_lookup(
-    config: ClientConfig,
-    auth: crate::auth::AuthCredential,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    commands: mpsc::UnboundedReceiver<ClientCommand>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        auth,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        config_edit,
-        Some(commands),
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run`] that also pins the discovery cache file.
-///
-/// The production resolver writes `server-cache.json` under the platform
-/// config directory; a test that exercised discovery against that path would
-/// read and overwrite a real user's TOFU pins. Everything else is the
-/// production path — this only says *where* the cache lives.
-#[doc(hidden)]
-pub async fn run_with_discovery_options(
-    config: ClientConfig,
-    discovery: crate::discovery::DiscoveryOptions,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-) -> Result<()> {
-    run_inner(
-        config,
-        crate::auth::AuthCredential::None,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        Some(discovery),
-        None,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_address_lookup`] with an optional
-/// config-edit target endpoint.
-#[doc(hidden)]
-pub async fn run_with_config_edit_and_address_lookup(
-    config: ClientConfig,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        crate::auth::AuthCredential::None,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        config_edit,
-        None,
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_config_edit_commands`] with an address
-/// lookup so the engine can reach an in-process fake server.
-#[doc(hidden)]
-pub async fn run_with_config_edit_commands_and_address_lookup(
-    config: ClientConfig,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    commands: mpsc::UnboundedReceiver<ClientCommand>,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        crate::auth::AuthCredential::None,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        config_edit,
-        Some(commands),
-        CLIENT_CONFIG_EDIT_TIMEOUT,
-    )
-    .await
-}
-
-/// Test-only variant of [`run_with_config_edit_commands_and_address_lookup`]
-/// with an explicit command timeout, so timeout/cancellation paths stay fast.
-#[doc(hidden)]
-pub async fn run_with_config_edit_commands_and_address_lookup_with_timeout(
-    config: ClientConfig,
-    config_edit: Option<std::sync::Arc<ConfigEditEndpoint>>,
-    commands: mpsc::UnboundedReceiver<ClientCommand>,
-    command_timeout: Duration,
-    cancel: CancellationToken,
-    events: mpsc::Sender<ClientEvent>,
-    lookup: Arc<iroh::address_lookup::memory::MemoryLookup>,
-) -> Result<()> {
-    run_inner(
-        config,
-        crate::auth::AuthCredential::None,
-        cancel,
-        events,
-        Some(lookup),
-        None,
-        None,
-        config_edit,
-        Some(commands),
-        command_timeout,
-    )
-    .await
+    run_inner(config, options, cancel, events).await
 }
 
 /// Local name of the implicit account group used for a zero-config
@@ -1609,21 +1352,21 @@ fn startup_network_mode(
     EndpointNetworkMode::for_relay(relay_url)
 }
 
-#[allow(clippy::too_many_arguments)] // internal seam; public run_* variants stay small
 async fn run_inner(
     config: ClientConfig,
-    auth: crate::auth::AuthCredential,
+    options: EngineOptions,
     cancel: CancellationToken,
     events: mpsc::Sender<ClientEvent>,
-    address_lookup: Option<Arc<iroh::address_lookup::memory::MemoryLookup>>,
-    config_path: Option<PathBuf>,
-    // Embedders and cross-crate tests may point the resolver at a specific
-    // cache file / trust roots; `None` uses the platform defaults.
-    discovery_options: Option<crate::discovery::DiscoveryOptions>,
-    config_edit: Option<Arc<ConfigEditEndpoint>>,
-    commands: Option<mpsc::UnboundedReceiver<ClientCommand>>,
-    command_timeout: Duration,
 ) -> Result<()> {
+    let EngineOptions {
+        auth,
+        config_edit,
+        commands,
+        config_path,
+        address_lookup,
+        discovery_options,
+        command_timeout,
+    } = options;
     let started_at_ms = crate::status::now_ms();
     emit(&events, ClientEvent::Phase(ClientPhase::Starting));
     if cancel.is_cancelled() {
@@ -1748,7 +1491,7 @@ async fn run_inner(
         .map_err(|e| startup_not_ready(anyhow::Error::new(e).context("bind Iroh endpoint")))?;
     if let Some(lookup) = lookup_for_register {
         // Test seam only (`address_lookup` is `Some` solely in the
-        // doc-hidden `run_with_*_address_lookup` entry points): make this
+        // `EngineOptions::address_lookup` test seam): make this
         // engine dialable by peers sharing the in-memory lookup, mirroring
         // `test_support::test_endpoint_in_lookup`.
         lookup.add_endpoint_info(endpoint.addr());

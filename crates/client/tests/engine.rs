@@ -15,8 +15,8 @@ use meshly_core_client::expose::{ExposeHandler, ExposeSpec};
 use meshly_core_client::status::{FeatureKind, feature_statuses};
 use meshly_core_client::{
     AuthCredential, CancellationToken, ClientEvent, ClientPhase, ConsumerState, ControlState,
-    RuntimeSnapshot, is_config_invalid, is_server_unreachable, is_startup_not_ready,
-    run_with_address_lookup, run_with_auth_and_address_lookup,
+    EngineOptions, RuntimeSnapshot, is_config_invalid, is_server_unreachable,
+    is_startup_not_ready, run,
 };
 use meshly_core_proto::alpn::{alpn_control, alpn_for_service};
 use meshly_core_config::config::{ClientConfig, ConsumeConfig, JoinGroupConfig, ServerTargetConfig, StaticConfig};
@@ -75,7 +75,7 @@ async fn run_emits_phase_and_status_then_stops_on_cancel() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     // Starting → EndpointBound is the proof the config started successfully.
     let mut phase_started = false;
@@ -136,7 +136,7 @@ async fn unreachable_control_plane_fails_startup() {
     let cancel = CancellationToken::new();
     let err = tokio::time::timeout(
         Duration::from_secs(20),
-        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel, tx),
     )
     .await
     .expect("unreachable server fails startup promptly")
@@ -169,12 +169,7 @@ async fn direct_consumer_starts_when_the_control_plane_is_unreachable() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(
-        cfg,
-        cancel.clone(),
-        tx,
-        Arc::new(MemoryLookup::new()),
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -234,12 +229,7 @@ async fn group_less_signed_out_config_starts_without_a_reachable_control_plane()
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(
-        cfg,
-        cancel.clone(),
-        tx,
-        Arc::new(MemoryLookup::new()),
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -296,7 +286,7 @@ async fn self_hosted_url_without_relay_fails_startup_when_discovery_is_unreachab
     let cancel = CancellationToken::new();
     let err = tokio::time::timeout(
         Duration::from_secs(25),
-        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel, tx),
     )
     .await
     .expect("unreachable discovery fails startup promptly")
@@ -326,7 +316,7 @@ async fn join_group_still_fails_when_the_control_plane_is_unreachable() {
     let cancel = CancellationToken::new();
     let err = tokio::time::timeout(
         Duration::from_secs(25),
-        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel, tx),
     )
     .await
     .expect("unreachable server fails startup promptly")
@@ -349,13 +339,7 @@ async fn signed_in_group_less_client_still_fails_when_the_control_plane_is_unrea
     let cancel = CancellationToken::new();
     let err = tokio::time::timeout(
         Duration::from_secs(25),
-        run_with_auth_and_address_lookup(
-            cfg,
-            AuthCredential::Bearer("signed-in-token".into()),
-            cancel,
-            tx,
-            Arc::new(MemoryLookup::new()),
-        ),
+        run(cfg, EngineOptions::default().with_auth(AuthCredential::Bearer("signed-in-token".into())).with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel, tx),
     )
     .await
     .expect("unreachable server fails startup promptly")
@@ -374,7 +358,7 @@ async fn pre_cancelled_token_returns_promptly() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        run_with_address_lookup(cfg, cancel, tx, Arc::new(MemoryLookup::new())),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(Arc::new(MemoryLookup::new()))), cancel, tx),
     )
     .await
     .expect("run returned promptly for a pre-cancelled token");
@@ -443,7 +427,7 @@ async fn engine_rejects_unvalidated_multi_group_config_with_unknown_group() {
     let cancel = CancellationToken::new();
     let err = tokio::time::timeout(
         Duration::from_secs(20),
-        run_with_address_lookup(cfg, cancel, tx, lookup),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel, tx),
     )
     .await
     .expect("engine validates config before any discovery/probe")
@@ -493,7 +477,7 @@ async fn engine_accepts_unvalidated_multi_group_consumer_with_valid_group() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -554,7 +538,7 @@ async fn missing_static_root_dir_starts_and_is_reported_unavailable() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -622,7 +606,7 @@ async fn group_less_config_starts_and_defers_consumers() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -690,7 +674,7 @@ async fn direct_consumer_starts_without_a_group_or_session() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -754,7 +738,7 @@ async fn multi_group_config_reports_every_group_without_secrets() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let snapshot = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -900,7 +884,7 @@ async fn direct_consumer_forwards_to_a_real_provider_without_a_group() {
 
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_address_lookup(cfg, cancel.clone(), tx, lookup));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)), cancel.clone(), tx));
 
     let local_addr = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

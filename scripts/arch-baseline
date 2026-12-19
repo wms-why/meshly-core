@@ -19,7 +19,7 @@ cap-file-lines 1500
 cap-impl-lines 600
 over-file-lines 3736 crates/config/src/config/client.rs
 over-file-lines 2858 crates/server/src/server_config.rs
-over-file-lines 2693 crates/client/src/lib.rs
+over-file-lines 2436 crates/client/src/lib.rs
 over-file-lines 2436 crates/server/src/http.rs
 over-file-lines 2360 crates/client/src/status.rs
 over-file-lines 2088 crates/proto/src/discovery.rs
@@ -47,8 +47,8 @@ home invite-codec crates/proto/src/invite.rs
 # --- R9 public API surface --------------------------------------------------
 # Engine entry points in `meshly_core_client`, and `#[doc(hidden)]` items in any
 # library source. Both are test seams leaking into the published API.
-max-client-run-entries 13
-max-doc-hidden 20
+max-client-run-entries 1
+max-doc-hidden 12
 
 # --- R11 module ownership ---------------------------------------------------
 # A module in a shared crate with a single production consumer belongs to that

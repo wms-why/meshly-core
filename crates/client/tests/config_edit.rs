@@ -23,10 +23,7 @@ use meshly_core_client::control_client::{
 use meshly_core_client::{
     AuthCredential, CAPABILITY_CONFIG_EDIT, CancellationToken, ClientCommand, ClientEvent,
     ClientPhase, ConfigEditEndpoint, ConfigEditError, ConfigEditErrorKind, ConfigEditHandler,
-    ConfigEditRequest, ConfigEditResponse, ConfigEditState, config_edit,
-    run_with_auth_config_edit_commands_and_address_lookup, run_with_config_edit_and_address_lookup,
-    run_with_config_edit_commands_and_address_lookup,
-    run_with_config_edit_commands_and_address_lookup_with_timeout,
+    ConfigEditRequest, ConfigEditResponse, ConfigEditState, EngineOptions, config_edit, run,
 };
 use meshly_core_proto::alpn::alpn_control;
 use meshly_core_proto::auth::{EntitlementClaims, sign_entitlement_token};
@@ -588,13 +585,7 @@ async fn engine_target_handles_requests_state_updates_and_failures() {
     let cfg = base_config(&cfg_dir, &server);
     let (events_tx, _events_rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_config_edit_and_address_lookup(
-        cfg,
-        Some(endpoint),
-        cancel.clone(),
-        events_tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_config_edit(Some(endpoint)).with_address_lookup(Some(lookup)), cancel.clone(), events_tx));
 
     wait_event(&mut event_rx, "initial_state").await;
     {
@@ -663,7 +654,7 @@ async fn engine_target_handles_requests_state_updates_and_failures() {
 }
 
 // ---------------------------------------------------------------------
-// Embedder command channel (`run_with_config_edit_commands`).
+// Embedder command channel (`EngineOptions::commands`).
 // ---------------------------------------------------------------------
 
 async fn wait_client_event<F>(
@@ -734,14 +725,7 @@ async fn engine_command_config_edit_success_errors_and_old_server() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
-        cfg,
-        None,
-        cmd_rx,
-        cancel.clone(),
-        events_tx,
-        lookup.clone(),
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(cmd_rx)).with_address_lookup(Some(lookup.clone())), cancel.clone(), events_tx));
     wait_registered(&mut events_rx).await;
 
     let target = "b".repeat(64);
@@ -822,14 +806,7 @@ async fn engine_command_config_edit_success_errors_and_old_server() {
     let (old_cmd_tx, old_cmd_rx) = mpsc::unbounded_channel();
     let (old_events_tx, mut old_events_rx) = mpsc::channel(128);
     let old_cancel = CancellationToken::new();
-    let old_engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
-        old_cfg,
-        None,
-        old_cmd_rx,
-        old_cancel.clone(),
-        old_events_tx,
-        lookup,
-    ));
+    let old_engine = tokio::spawn(run(old_cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(old_cmd_rx)).with_address_lookup(Some(lookup)), old_cancel.clone(), old_events_tx));
     wait_registered(&mut old_events_rx).await;
     old_cmd_tx
         .send(ClientCommand::ConfigEdit {
@@ -874,15 +851,7 @@ async fn engine_command_config_edit_timeout_and_offline() {
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
     let engine = tokio::spawn(
-        run_with_config_edit_commands_and_address_lookup_with_timeout(
-            cfg,
-            None,
-            cmd_rx,
-            Duration::from_millis(150),
-            cancel.clone(),
-            events_tx,
-            lookup.clone(),
-        ),
+        run(cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(cmd_rx)).with_address_lookup(Some(lookup.clone())).with_command_timeout(Duration::from_millis(150)), cancel.clone(), events_tx),
     );
     wait_registered(&mut events_rx).await;
     cmd_tx
@@ -932,15 +901,7 @@ async fn engine_command_config_edit_timeout_and_offline() {
     let (offline_events_tx, _offline_events_rx) = mpsc::channel(128);
     let offline_cancel = CancellationToken::new();
     let offline_engine = tokio::spawn(
-        run_with_config_edit_commands_and_address_lookup_with_timeout(
-            offline_cfg,
-            None,
-            offline_cmd_rx,
-            Duration::from_millis(200),
-            offline_cancel.clone(),
-            offline_events_tx,
-            offline_lookup,
-        ),
+        run(offline_cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(offline_cmd_rx)).with_address_lookup(Some(offline_lookup)).with_command_timeout(Duration::from_millis(200)), offline_cancel.clone(), offline_events_tx),
     );
     let err = tokio::time::timeout(Duration::from_secs(20), offline_engine)
         .await
@@ -986,14 +947,7 @@ async fn engine_command_refresh_peers_triggers_immediate_discover() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_config_edit_commands_and_address_lookup(
-        cfg,
-        None,
-        cmd_rx,
-        cancel.clone(),
-        events_tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(cmd_rx)).with_address_lookup(Some(lookup)), cancel.clone(), events_tx));
     wait_registered(&mut events_rx).await;
 
     let discover_count = |handler: &Arc<ScriptedControlServer>| {
@@ -1058,15 +1012,7 @@ async fn engine_command_cancel_aborts_pending_config_edit() {
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
     let engine = tokio::spawn(
-        run_with_config_edit_commands_and_address_lookup_with_timeout(
-            cfg,
-            None,
-            cmd_rx,
-            Duration::from_secs(30),
-            cancel.clone(),
-            events_tx,
-            lookup,
-        ),
+        run(cfg, EngineOptions::default().with_config_edit(None).with_commands(Some(cmd_rx)).with_address_lookup(Some(lookup)).with_command_timeout(Duration::from_secs(30)), cancel.clone(), events_tx),
     );
     wait_registered(&mut events_rx).await;
     cmd_tx
@@ -1155,15 +1101,7 @@ async fn account_session_serves_config_edit_commands_without_a_configured_group(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (events_tx, mut events_rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    let engine = tokio::spawn(run_with_auth_config_edit_commands_and_address_lookup(
-        cfg,
-        AuthCredential::Bearer(token.clone()),
-        None,
-        cmd_rx,
-        cancel.clone(),
-        events_tx,
-        lookup,
-    ));
+    let engine = tokio::spawn(run(cfg, EngineOptions::default().with_auth(AuthCredential::Bearer(token.clone())).with_config_edit(None).with_commands(Some(cmd_rx)).with_address_lookup(Some(lookup)), cancel.clone(), events_tx));
     wait_registered(&mut events_rx).await;
 
     {

@@ -333,8 +333,7 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   `node_id` / `node_id_hex` / `node_id_base32` / `node_id_to_base32` /
   `load_identity` (identical output to `meshly-core-client id` and
   `id --base32`, and it persists a generated key).
-- **Every engine run writes a state file.** `run`, `run_with_auth` and
-  `run_with_auth_and_config_path` write `identity-state.json` beside the
+- **Every engine run writes a state file.** `run` writes `identity-state.json` beside the
   configured identity key (`identity.key` becomes `identity-state.json` in the
   same directory), atomically and `0600`, every five seconds and on every
   state change. There is no config switch: the path derives from the identity
@@ -343,8 +342,8 @@ pub async fn run(config: ClientConfig, cancel: CancellationToken,
   `status::read_state`; `status::state_file_path` resolves the path from
   `[common].identity_path` (or the default identity), and
   `status::state_file_path_for_identity` from an explicit key.
-  `run_with_auth_and_config_path` exists only to record which TOML the process
-  used; a `None` path still writes the file.
+  `EngineOptions::with_config_path` exists only to record which TOML the
+  process used; a `None` path still writes the file.
 - **`RuntimeSnapshot` grows.** It gained `groups` (per-group control state
   + discovered peers). `control` is an aggregate for
   embedders that predate multi-group support: `Registered` only when every

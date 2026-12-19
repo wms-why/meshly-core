@@ -3,7 +3,7 @@
 //! refuses a swapped identity until an operator trusts it.
 //!
 //! Everything below is the production path: the real
-//! [`meshly_core_client::run_with_discovery_options`] engine, the real control
+//! [`meshly_core_client::run`] with discovery options engine, the real control
 //! handler, and the real `meshly-core-server` HTTP ingress bound to loopback in
 //! plaintext (which is exactly what the URL validator allows for `127.0.0.1`).
 //! The only test seams are the in-memory address lookup (no DNS or relay in a
@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use meshly_core_client::discovery::DiscoveryOptions;
 use meshly_core_client::{
-    CancellationToken, ClientEvent, ControlState, RuntimeSnapshot, run_with_discovery_options,
+    CancellationToken, ClientEvent, ControlState, EngineOptions, RuntimeSnapshot, run,
 };
 use meshly_core_config::config::{ClientConfig, CommonConfig, ExposeConfig, JoinGroupConfig, ServerTargetConfig};
 use meshly_core_server::server_config::{GroupConfig, GroupsPolicyConfig, HttpConfig, ServerConfig};
@@ -245,13 +245,7 @@ async fn run_until_ready(
 ) -> RuntimeSnapshot {
     let (tx, mut rx) = mpsc::channel(64);
     let cancel = CancellationToken::new();
-    let mut task = tokio::spawn(run_with_discovery_options(
-        cfg,
-        discovery,
-        lookup,
-        cancel.clone(),
-        tx,
-    ));
+    let mut task = tokio::spawn(run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)).with_discovery_options(Some(discovery)), cancel.clone(), tx));
 
     let snapshot = loop {
         tokio::select! {
@@ -285,7 +279,7 @@ async fn run_expect_startup_error(
     let cancel = CancellationToken::new();
     match tokio::time::timeout(
         WAIT,
-        run_with_discovery_options(cfg, discovery, lookup, cancel.clone(), tx),
+        run(cfg, EngineOptions::default().with_address_lookup(Some(lookup)).with_discovery_options(Some(discovery)), cancel.clone(), tx),
     )
     .await
     {
