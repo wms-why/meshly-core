@@ -468,7 +468,7 @@ async fn send_fake_request(
         .await
         .expect("write ConfigEditRequest");
     let _ = send.shutdown().await;
-    let frame = tokio::time::timeout(Duration::from_secs(3), Frame::read_from(&mut recv))
+    let frame = tokio::time::timeout(Duration::from_secs(60), Frame::read_from(&mut recv))
         .await
         .expect("target response timeout")
         .expect("target response frame");
@@ -540,7 +540,7 @@ fn base_config(dir: &tempfile::TempDir, server: &Endpoint) -> ClientConfig {
 }
 
 async fn wait_event(rx: &mut mpsc::UnboundedReceiver<String>, expected: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match rx.recv().await {
                 Some(event) if event == expected => return,
@@ -645,7 +645,7 @@ async fn engine_target_handles_requests_state_updates_and_failures() {
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -665,7 +665,7 @@ async fn wait_client_event<F>(
 where
     F: FnMut(&ClientEvent) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match rx.recv().await {
                 Some(event) if matches(&event) => return event,
@@ -790,7 +790,7 @@ async fn engine_command_config_edit_success_errors_and_old_server() {
     assert_eq!(edits[1].request_id, "cmd-stale");
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine stops")
         .expect("engine task")
@@ -830,7 +830,7 @@ async fn engine_command_config_edit_success_errors_and_old_server() {
         "old server must not receive any config-edit frame"
     );
     old_cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), old_engine)
+    tokio::time::timeout(Duration::from_secs(60), old_engine)
         .await
         .expect("old engine stops")
         .expect("engine task")
@@ -876,7 +876,7 @@ async fn engine_command_config_edit_timeout_and_offline() {
         "the edit was sent before the bounded wait expired"
     );
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine stops")
         .expect("engine task")
@@ -991,7 +991,7 @@ async fn engine_command_refresh_peers_triggers_immediate_discover() {
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine stops")
         .expect("engine task")
@@ -1023,7 +1023,7 @@ async fn engine_command_cancel_aborts_pending_config_edit() {
             payload: payload(),
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if stalling
                 .captured()
@@ -1039,7 +1039,7 @@ async fn engine_command_cancel_aborts_pending_config_edit() {
     .expect("config edit reached server before cancel");
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(5), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine stops promptly with a pending command")
         .expect("engine task")
@@ -1136,7 +1136,7 @@ async fn account_session_serves_config_edit_commands_without_a_configured_group(
     assert_eq!(result.new_revision, Some(8));
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(10), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")

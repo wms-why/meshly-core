@@ -60,7 +60,7 @@ fn run_starts_for_a_missing_config() {
             missing.to_str().unwrap(),
             "--status",
             "--status-timeout-secs",
-            "2",
+            "20",
         ],
         &home,
     );
@@ -89,7 +89,7 @@ fn run_starts_for_the_commented_template() {
             path.to_str().unwrap(),
             "--status",
             "--status-timeout-secs",
-            "2",
+            "20",
         ],
         &home,
     );

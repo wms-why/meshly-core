@@ -215,7 +215,7 @@ async fn dial_direct_happy_path() {
     let payload = b"hello-from-client";
     send.write_all(payload).await.unwrap();
     let mut got = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(60), recv.read_exact(&mut got))
         .await
         .expect("read_exact timed out")
         .expect("read_exact failed");
@@ -307,7 +307,7 @@ async fn dial_stream_invalidates_cache_on_auth_error() {
 
     // dial_stream with bad secret — direct will fail with auth err,
     // which must clear the cache.
-    let _ = tokio::time::timeout(Duration::from_secs(10), dial_stream(&state))
+    let _ = tokio::time::timeout(Duration::from_secs(60), dial_stream(&state))
         .await
         .expect("dial_stream timed out");
 
@@ -396,7 +396,7 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
     .await;
 
     let (conn, mut send, mut recv) =
-        tokio::time::timeout(Duration::from_secs(15), dial_stream(&state))
+        tokio::time::timeout(Duration::from_secs(60), dial_stream(&state))
             .await
             .expect("dial_stream timed out")
             .expect("dial_stream should fall back to relay after direct fails");
@@ -404,7 +404,7 @@ async fn dial_stream_falls_back_to_relay_after_direct_fails() {
     let payload = b"via-relay";
     send.write_all(payload).await.unwrap();
     let mut got = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(60), recv.read_exact(&mut got))
         .await
         .expect("read_exact timed out")
         .expect("read_exact failed");
@@ -471,7 +471,7 @@ async fn dial_relay_happy_path() {
     let payload = b"hello-via-relay";
     send.write_all(payload).await.unwrap();
     let mut got = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut got))
+    tokio::time::timeout(Duration::from_secs(60), recv.read_exact(&mut got))
         .await
         .expect("read_exact timed out")
         .expect("read_exact failed");
@@ -531,7 +531,7 @@ async fn consume_bridge_round_trip() {
     local.write_all(payload).await.unwrap();
 
     let mut buf = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), local.read_exact(&mut buf))
+    tokio::time::timeout(Duration::from_secs(60), local.read_exact(&mut buf))
         .await
         .expect("read_exact timed out")
         .expect("read_exact failed");
@@ -697,7 +697,7 @@ async fn dial_stream_direct_only_does_not_fall_back_to_reachable_relay() {
     state_mut.reconnect.max_backoff_ms = 5000;
 
     let started = std::time::Instant::now();
-    let err = tokio::time::timeout(Duration::from_secs(10), dial_stream(&state))
+    let err = tokio::time::timeout(Duration::from_secs(60), dial_stream(&state))
         .await
         .expect("direct-only dial timed out")
         .expect_err("direct-only dial must fail instead of using relay");

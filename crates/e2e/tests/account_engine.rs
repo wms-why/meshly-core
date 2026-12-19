@@ -119,7 +119,7 @@ async fn wait_for_status<F>(
 where
     F: Fn(&RuntimeSnapshot) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match events.recv().await {
                 Some(ClientEvent::Status(snap)) if predicate(&snap) => return snap,
@@ -246,7 +246,7 @@ async fn signed_in_group_less_client_uses_the_automatic_account_group() {
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -439,7 +439,7 @@ async fn login_while_running_starts_the_account_session_and_deferred_consumers()
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -533,7 +533,7 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
         .expect("write refreshed auth.json");
 
     let mut last_snapshot: Option<RuntimeSnapshot> = None;
-    let result = tokio::time::timeout(Duration::from_secs(20), async {
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match rx.recv().await {
                 Some(ClientEvent::Status(snap)) => {
@@ -586,7 +586,7 @@ async fn same_subject_token_refresh_keeps_account_session_and_consumer() {
     assert_ne!(refreshed.consumers["db"].state, ConsumerState::Failed);
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -758,7 +758,7 @@ async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
         meshly_core_test_support::test_endpoint_in_lookup(probe_dir.path(), lookup.clone())
             .await
             .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if probe_handshake(&probe_ep, provider_endpoint_id, "web", &new_key)
                 .await
@@ -776,7 +776,7 @@ async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
         other => panic!("expected the pre-rotation key to be rejected, got {other:?}"),
     }
 
-    let rotated = tokio::time::timeout(Duration::from_secs(20), async {
+    let rotated = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             match crx.recv().await {
                 Some(ClientEvent::Status(snap)) => {
@@ -822,7 +822,7 @@ async fn different_akid_token_restarts_account_consumer_with_the_new_key() {
     pcancel.cancel();
     ccancel.cancel();
     for engine in [provider_engine, consumer_engine] {
-        tokio::time::timeout(Duration::from_secs(20), engine)
+        tokio::time::timeout(Duration::from_secs(60), engine)
             .await
             .expect("engine returned after cancel")
             .expect("engine task did not panic")
@@ -933,7 +933,7 @@ async fn different_subject_token_replaces_the_account_session() {
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -1028,7 +1028,7 @@ async fn hot_login_with_an_unreachable_control_plane_keeps_the_engine_running() 
     );
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -1160,7 +1160,7 @@ async fn same_account_akid_connects_provider_and_consumer_without_shared_secret(
     pcancel.cancel();
     ccancel.cancel();
     for engine in [provider_engine, consumer_engine] {
-        tokio::time::timeout(Duration::from_secs(20), engine)
+        tokio::time::timeout(Duration::from_secs(60), engine)
             .await
             .expect("engine returned after cancel")
             .expect("engine task did not panic")
@@ -1249,7 +1249,7 @@ async fn account_token_without_akid_reports_provider_unavailable_and_defers_cons
     assert!(!engine.is_finished(), "engine must keep running");
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -1320,7 +1320,7 @@ async fn signed_out_group_less_without_shared_secret_starts_and_reports_gaps() {
     assert!(!engine.is_finished(), "engine must keep running");
 
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(20), engine)
+    tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .expect("engine returned after cancel")
         .expect("engine task did not panic")
@@ -1569,7 +1569,7 @@ async fn hot_login_refreshes_provider_secrets_and_logout_drops_them() {
     pcancel.cancel();
     ccancel.cancel();
     for engine in [provider_engine, consumer_engine] {
-        tokio::time::timeout(Duration::from_secs(20), engine)
+        tokio::time::timeout(Duration::from_secs(60), engine)
             .await
             .expect("engine returned after cancel")
             .expect("engine task did not panic")

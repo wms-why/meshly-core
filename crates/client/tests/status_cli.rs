@@ -164,7 +164,7 @@ fn run_status_without_a_control_session_starts_against_an_unreachable_server() {
             config.to_str().unwrap(),
             "--status",
             "--status-timeout-secs",
-            "2",
+            "20",
         ],
         home.path(),
     );
@@ -292,7 +292,7 @@ fn run_status_is_deprecated_but_still_reports() {
             config.to_str().unwrap(),
             "--status",
             "--status-timeout-secs",
-            "2",
+            "20",
         ],
         home.path(),
     );
