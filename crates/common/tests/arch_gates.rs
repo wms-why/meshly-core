@@ -31,6 +31,14 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
         root.join("scripts/check-arch.sh"),
     )
     .unwrap();
+    // The gate reads its ratchet state from `scripts/arch-baseline` and treats
+    // a missing or incomplete one as a hard error. A fixture tree has no
+    // recorded violations, so it gets the scalars and nothing else.
+    fs::write(
+        root.join("scripts/arch-baseline"),
+        "cap-file-lines 1500\ncap-impl-lines 600\nmax-client-run-entries 13\nmax-doc-hidden 20\n",
+    )
+    .unwrap();
     // Legitimate 64-char hex test vectors in every scanned directory: the
     // phase-tag and default-origin gates must not fire on them.
     let node_id = "0123456789abcdef".repeat(4);

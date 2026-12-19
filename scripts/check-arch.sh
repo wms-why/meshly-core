@@ -105,6 +105,16 @@ baseline_value() {
     awk -v k="$1" '$1 == k { print $2; exit }' "$BASELINE"
 }
 
+# The ratchet state is part of the gate's contract: a baseline missing a scalar
+# would turn a comparison into a shell error and let a rule pass silently.
+for required_key in cap-file-lines cap-impl-lines max-client-run-entries max-doc-hidden; do
+    if [ -z "$(baseline_value "$required_key")" ]; then
+        printf 'check-arch: %s has no `%s` line — the ratchet state is incomplete\n' \
+            "$BASELINE" "$required_key" >&2
+        exit 2
+    fi
+done
+
 failures=0
 
 report_failure() {
@@ -239,7 +249,10 @@ fi
 
 # --- R9: public API surface -----------------------------------------------
 
-r9_run_entries="$(grep -c '^pub async fn run' crates/client/src/lib.rs || true)"
+r9_run_entries=0
+if [ -f crates/client/src/lib.rs ]; then
+    r9_run_entries="$(grep -c '^pub async fn run' crates/client/src/lib.rs || true)"
+fi
 r9_run_max="$(baseline_value max-client-run-entries)"
 r9_hidden="$(count_records "$(search "$PAT_DOC_HIDDEN" crates/*/src)")"
 r9_hidden_max="$(baseline_value max-doc-hidden)"
@@ -273,10 +286,19 @@ r10_file_cap="$(baseline_value cap-file-lines)"
 r10_impl_cap="$(baseline_value cap-impl-lines)"
 r10_failed=0
 
+# Only directories that exist are scanned: a tree without `tests/` or without a
+# crate's `src/` is not a gate failure, and `find` on a missing path would abort
+# the script under `pipefail`.
+: > "$tmp/rslist"
+for dir in crates/*/src crates/*/tests tests; do
+    [ -d "$dir" ] || continue
+    find "$dir" -name '*.rs' -print
+done | sort -u > "$tmp/rslist"
+
 : > "$tmp/files"
-find crates/*/src crates/*/tests tests -name '*.rs' 2>/dev/null | sort | while read -r f; do
+while read -r f; do
     printf '%s\t%s\n' "$(wc -l < "$f" | tr -d ' ')" "$f"
-done > "$tmp/files"
+done < "$tmp/rslist" > "$tmp/files"
 
 while IFS="$(printf '\t')" read -r lines file; do
     [ -n "${lines:-}" ] || continue
@@ -301,7 +323,11 @@ done < "$tmp/files"
 # Top-level `impl` blocks: a header is everything from `impl` up to the brace,
 # whitespace-collapsed, and the block ends at the first column-0 `}`.
 : > "$tmp/impls"
-for f in $(find crates/*/src -name '*.rs' | sort); do
+while read -r f; do
+    case "$f" in
+        crates/*/src/*) ;;
+        *) continue ;;
+    esac
     awk -v F="$f" -v cap="$r10_impl_cap" '
         /^impl /{ if (inb == 0) { hdr = $0; start = NR; inb = 1 } }
         inb && /^}/{
@@ -313,7 +339,7 @@ for f in $(find crates/*/src -name '*.rs' | sort); do
             inb = 0
         }
     ' "$f"
-done > "$tmp/impls"
+done < "$tmp/rslist" > "$tmp/impls"
 
 while IFS="$(printf '\t')" read -r lines file header; do
     [ -n "${lines:-}" ] || continue
@@ -405,6 +431,7 @@ r11_symbols() {
 r11_tokens() {
     dir="$1"
     shared="$2"
+    [ -d "$dir" ] || return 0
     find "$dir" -name '*.rs' -print0 | xargs -0 awk -v shared="$shared" '
         { buf = buf " " $0 }
         END {
