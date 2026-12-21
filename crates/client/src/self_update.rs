@@ -209,16 +209,23 @@ impl Progress {
 
     fn report(&mut self, done: u64, total: u64) {
         let (step, text) = if total == 0 {
-            // No Content-Length: report by whole mebibyte.
+            // No Content-Length: report by whole megabyte.
             let mib = done / (1024 * 1024);
-            (mib, format!("downloaded {mib} MiB"))
+            (
+                mib,
+                format!("downloaded {}", update::format_megabytes(mib * 1024 * 1024)),
+            )
         } else {
             // `checked_div` rather than a `/` guarded by `total != 0` above:
             // clippy cannot see through the tuple-returning `if`.
             let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
             (
                 percent,
-                format!("downloading {percent}% ({done}/{total} bytes)"),
+                format!(
+                    "downloading {percent}% ({}/{})",
+                    update::format_megabytes(done),
+                    update::format_megabytes(total)
+                ),
             )
         };
         if step == self.last || (total == 0 && done != 0 && step == 0) {

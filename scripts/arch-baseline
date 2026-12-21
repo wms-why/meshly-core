@@ -23,7 +23,7 @@ over-file-lines 2436 crates/client/src/lib.rs
 over-file-lines 2436 crates/server/src/http.rs
 over-file-lines 2360 crates/client/src/status.rs
 over-file-lines 2088 crates/proto/src/discovery.rs
-over-file-lines 2083 crates/update/src/lib.rs
+over-file-lines 1516 crates/update/src/lib.rs
 over-file-lines 1815 crates/server/tests/admin.rs
 over-file-lines 1665 crates/client/src/static_http.rs
 over-file-lines 1660 crates/e2e/tests/account_engine.rs

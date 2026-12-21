@@ -102,7 +102,11 @@ pub async fn run_update(flags: UpdateFlags<'_>) -> Result<ExitCode> {
             }
             last_percent = percent;
             drew_progress = true;
-            eprint!("\r  downloading {percent}% ({done}/{total} bytes)");
+            eprint!(
+                "\r  downloading {percent}% ({}/{})",
+                update::format_megabytes(done),
+                update::format_megabytes(total)
+            );
             let _ = std::io::stderr().flush();
         };
         update::download_and_install(&plan, &target, &mut tick).await
