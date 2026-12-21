@@ -85,6 +85,67 @@ fn clean_fixture_with_64_hex_node_ids_passes() {
 }
 
 #[test]
+fn shared_crate_test_module_is_not_owned_by_a_consumer() {
+    // R11 counts production consumers. A `#[cfg(test)] mod tests;` file with no
+    // `pub` items used to abort the whole gate (grep exit 1 under `set -e`),
+    // and once that was fixed it still looked like an orphan module.
+    let (_dir, root) = fixture();
+    fs::create_dir_all(root.join("crates/proto/src")).unwrap();
+    fs::write(
+        root.join("crates/proto/Cargo.toml"),
+        "[package]\nname = \"meshly-core-proto\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/proto/src/lib.rs"),
+        "#[cfg(test)]\nmod tests;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/proto/src/tests.rs"),
+        "fn helper() -> u8 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/arch-baseline"),
+        "cap-file-lines 1500\ncap-impl-lines 600\nmax-client-run-entries 13\nmax-doc-hidden 20\nshared-crate crates/proto\n",
+    )
+    .unwrap();
+    let out = run_gate(&root);
+    assert!(out.status.success(), "{}", combined(&out));
+    assert!(combined(&out).contains("ok: R11"), "{}", combined(&out));
+}
+
+#[test]
+fn shared_crate_module_without_pub_items_fails_r11_loudly() {
+    let (_dir, root) = fixture();
+    fs::create_dir_all(root.join("crates/proto/src")).unwrap();
+    fs::write(
+        root.join("crates/proto/Cargo.toml"),
+        "[package]\nname = \"meshly-core-proto\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("crates/proto/src/lib.rs"), "mod internal;\n").unwrap();
+    fs::write(
+        root.join("crates/proto/src/internal.rs"),
+        "fn helper() -> u8 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/arch-baseline"),
+        "cap-file-lines 1500\ncap-impl-lines 600\nmax-client-run-entries 13\nmax-doc-hidden 20\nshared-crate crates/proto\n",
+    )
+    .unwrap();
+    let out = run_gate(&root);
+    assert!(!out.status.success(), "{}", combined(&out));
+    let rendered = combined(&out);
+    assert!(
+        rendered.contains("R11: meshly_core_proto::internal"),
+        "R11 must name the offending module instead of dying silently: {rendered}"
+    );
+}
+
+#[test]
 fn phase_tags_are_rejected_in_docs_examples_and_scripts() {
     for dir in ["docs", "examples", "scripts"] {
         let (_dir, root) = fixture();

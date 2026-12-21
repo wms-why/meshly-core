@@ -407,6 +407,25 @@ r11_modules() {
     fi
 }
 
+# A module declared under `#[cfg(test)]` is test scaffolding, not production
+# API: R11 counts production consumers, so it has no scoreboard for one.
+r11_is_test_module() {
+    crate_dir="$1"
+    mod="$2"
+    [ -f "$crate_dir/src/lib.rs" ] || return 1
+    awk -v m="$mod" '
+        /^[[:space:]]*#\[/ {
+            if ($0 ~ /^[[:space:]]*#\[cfg\(test\)\]/) test_attr = 1
+            next
+        }
+        $0 ~ "^[[:space:]]*(pub([[:space:]]*\\([^)]*\\))?[[:space:]]+)?mod[[:space:]]+" m "[[:space:]]*;" {
+            if (test_attr) found = 1
+        }
+        { test_attr = 0 }
+        END { exit found ? 0 : 1 }
+    ' "$crate_dir/src/lib.rs"
+}
+
 # Public item names a module defines, plus the names it re-exports from the
 # crate root — that is how a consumer usually reaches it.
 r11_symbols() {
@@ -425,8 +444,10 @@ r11_symbols() {
     fi
     {
         if [ -f "$file" ]; then
+            # A module with no `pub` items is legal (test helpers, private
+            # impls): grep's exit 1 on no match must not kill the whole gate.
             grep -oE '^pub (async )?(fn|struct|enum|const|type|trait|static|mod) [A-Za-z_][A-Za-z0-9_]*' "$file" \
-                | awk '{ print $NF }'
+                | awk '{ print $NF }' || true
             if [ "$root_module" -eq 1 ]; then
                 awk '
                     { buf = buf " " $0 }
@@ -503,6 +524,9 @@ for shared_dir in $(awk '$1 == "shared-crate" { print $2 }' "$BASELINE"); do
     r11_tokens crates/server/src "$shared_path" > "$tmp/tok-server"
 
     for mod in $(r11_modules "$shared_dir"); do
+        if r11_is_test_module "$shared_dir" "$mod"; then
+            continue
+        fi
         r11_symbols "$shared_dir" "$mod" > "$tmp/sym"
         printf '%s\n' "$mod" >> "$tmp/sym"
         consumers=0
