@@ -146,7 +146,8 @@ impl StoredAuth {
 /// adopted (moved) rather than ignored, so an upgrade does not silently sign the
 /// user out.
 pub fn default_auth_path() -> Result<PathBuf> {
-    let base = dirs::config_dir().context("could not determine the user config directory")?;
+    let base = meshly_core_proto::config_dir()
+        .context("could not determine the user config directory")?;
     Ok(meshly_core_proto::adopt_legacy_file(&base, "auth.json"))
 }
 

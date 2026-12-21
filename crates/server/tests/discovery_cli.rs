@@ -22,6 +22,8 @@ fn binary(args: &[&str], cwd: &Path) -> std::process::Output {
         // XDG_CONFIG_HOME would otherwise put the identity outside the
         // isolated HOME, which is the whole point of the override.
         .env("XDG_CONFIG_HOME", cwd.join(".config"))
+        // `dirs` ignores HOME on Windows (known-folder API).
+        .env("MESHLY_CONFIG_DIR", cwd.join(".config"))
         .env_remove("MESHLY_LICENSE_PUBKEY")
         .args(args)
         .output()
@@ -232,6 +234,8 @@ fn invite_password_can_come_from_stdin() {
         .env("HOME", dir.path())
         // Keep `dirs` predictable on Linux too (see discovery_cli.rs).
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        // `dirs` ignores HOME on Windows (known-folder API).
+        .env("MESHLY_CONFIG_DIR", dir.path().join(".config"))
         .args([
             "invite",
             "--group",

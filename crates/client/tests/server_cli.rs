@@ -51,6 +51,9 @@ fn cli(home: &Path, args: &[&str]) -> std::process::Output {
         // Keep `dirs` predictable on Linux too, so a stray default config in a
         // developer's real home cannot change the outcome.
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        // `dirs` ignores HOME on Windows (known-folder API), so the config
+        // dir override is what actually isolates the run there.
+        .env("MESHLY_CONFIG_DIR", home.join(".config"))
         .output()
         .expect("run meshly-core-client")
 }

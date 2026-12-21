@@ -52,8 +52,9 @@ pub use handshake::{
     relay_allowed, relay_open_handshake, server_handshake,
 };
 pub use identity::{
-    CONFIG_DIR_NAME, IdentityPaths, adopt_legacy_file, canonical_node_id, default_key_file,
-    default_key_file_path, key_file_candidates, load_or_generate, load_or_generate_at,
+    CONFIG_DIR_ENV, CONFIG_DIR_NAME, IdentityPaths, adopt_legacy_file, canonical_node_id,
+    config_dir, default_key_file, default_key_file_path, key_file_candidates, load_or_generate,
+    load_or_generate_at,
 };
 pub use invite::{
     GroupInvite, INVITE_PREFIX_V2, INVITE_SCHEMA_VERSION, InviteError,

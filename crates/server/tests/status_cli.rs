@@ -69,6 +69,8 @@ fn run_binary(cwd: &Path, args: &[&str]) -> std::process::Output {
         .env("HOME", cwd)
         // Keep `dirs` predictable on Linux too (see discovery_cli.rs).
         .env("XDG_CONFIG_HOME", cwd.join(".config"))
+        // `dirs` ignores HOME on Windows (known-folder API).
+        .env("MESHLY_CONFIG_DIR", cwd.join(".config"))
         .env_remove("MESHLY_LICENSE_PUBKEY")
         .args(args)
         .output()

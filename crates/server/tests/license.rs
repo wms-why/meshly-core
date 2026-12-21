@@ -699,6 +699,8 @@ fn cli_status_needs_no_config_and_creates_no_identity() {
         .env("HOME", dir.path())
         // Keep `dirs` predictable on Linux too (see discovery_cli.rs).
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        // `dirs` ignores HOME on Windows (known-folder API).
+        .env("MESHLY_CONFIG_DIR", dir.path().join(".config"))
         .env("MESHLY_LICENSE_PUBKEY", test_pubkey())
         .output()
         .expect("run meshly-core-server");

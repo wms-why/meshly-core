@@ -1118,7 +1118,7 @@ impl Default for ServerCache {
 impl ServerCache {
     /// `<config_dir>/meshly/server-cache.json`, beside the identity key.
     pub fn default_path() -> Result<PathBuf, DiscoveryError> {
-        let base = dirs::config_dir().ok_or_else(|| DiscoveryError::CacheIo {
+        let base = crate::identity::config_dir().ok_or_else(|| DiscoveryError::CacheIo {
             path: PathBuf::from(SERVER_CACHE_FILE),
             source: std::io::Error::new(
                 std::io::ErrorKind::NotFound,

@@ -81,6 +81,13 @@ committed constants are inert `.invalid` placeholders; production origins are
 supplied at build time and never committed. No other crate spells a production
 domain out.
 
+Paths under `<config_dir>` — identity key, client state file, auth token,
+discovery cache, client config, server state and licence — all resolve through
+`meshly_core_proto::config_dir()`, which honours `MESHLY_CONFIG_DIR` before
+falling back to `dirs::config_dir()`. On Windows `dirs` reads the known-folder
+API and ignores `HOME` / `XDG_CONFIG_HOME`, so tests and sandboxes must isolate
+with `MESHLY_CONFIG_DIR`.
+
 `crates/client/src/profile.rs` is the only writer of `client.toml`.
 `import` and `server` mutate it through that type, which (a) starts from
 `ClientConfig::default()` when the file is missing or still the template, (b)

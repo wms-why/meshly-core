@@ -24,7 +24,7 @@ pub const FILE_NAME: &str = "client.toml";
 
 /// Directory holding the user-level config: `<config_dir>/meshly`.
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|base| base.join(meshly_core_proto::CONFIG_DIR_NAME))
+    meshly_core_proto::config_dir().map(|base| base.join(meshly_core_proto::CONFIG_DIR_NAME))
 }
 
 /// `<config_dir>/meshly/client.toml`, the second candidate.

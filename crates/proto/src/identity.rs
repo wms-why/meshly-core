@@ -9,8 +9,10 @@
 //! - macOS:   `$HOME/Library/Application Support/meshly/identity.key`
 //! - Windows: `%APPDATA%\meshly\identity.key`
 //!
-//! `config_dir` comes from the `dirs` crate: on Windows that is the known
-//! Roaming AppData folder (not the `APPDATA` environment variable).
+//! `config_dir` comes from [`config_dir`]: `MESHLY_CONFIG_DIR` when set, else
+//! the `dirs` crate — on Windows that is the known Roaming AppData folder (not
+//! the `APPDATA` environment variable), so tests must isolate themselves with
+//! `MESHLY_CONFIG_DIR` rather than `HOME`.
 //!
 //! Installs from before 0.1.4 kept it in `<config_dir>/meshly-core/`; see
 //! [`adopt_legacy_file`] for how an existing key is carried over instead of
@@ -52,14 +54,38 @@ fn decode_key(bytes: &[u8]) -> Result<SecretKey> {
 /// file, the identity key and the login token.
 pub const CONFIG_DIR_NAME: &str = "meshly";
 
+/// Environment variable overriding the platform config directory.
+///
+/// The value replaces what `dirs::config_dir()` returns (the directory that
+/// *contains* `meshly/`), and is honoured on every platform. Tests point it at
+/// a temp directory: `HOME` / `XDG_CONFIG_HOME` alone do not isolate them on
+/// Windows, where `dirs` queries the known-folder API instead.
+pub const CONFIG_DIR_ENV: &str = "MESHLY_CONFIG_DIR";
+
+/// The user config directory, honouring [`CONFIG_DIR_ENV`].
+///
+/// Every path this workspace resolves under `<config_dir>` — identity key,
+/// state file, auth token, discovery cache, client config, server state and
+/// licence — goes through here, so the override covers all of them.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os(CONFIG_DIR_ENV) {
+        let trimmed = value.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::config_dir()
+}
+
 /// Where 0.1.3 and earlier kept the identity key and the login token.
 ///
 /// Only ever read (and moved away from), never written: see
 /// [`adopt_legacy_file`].
 const LEGACY_CONFIG_DIR_NAME: &str = "meshly-core";
 
-/// `<config_dir>/meshly/identity.key`, where `config_dir` comes from the
-/// `dirs` crate. Does not touch the filesystem; [`default_key_file`] adds the
+/// `<config_dir>/meshly/identity.key`, where `config_dir` comes from
+/// [`config_dir`]. Does not touch the filesystem; [`default_key_file`] adds the
 /// legacy-file adoption.
 pub fn default_key_file_path() -> Result<PathBuf> {
     Ok(config_base()?.join(CONFIG_DIR_NAME).join("identity.key"))
@@ -139,7 +165,7 @@ fn leave_legacy_pointer(legacy: &Path, new: &Path) {
 }
 
 fn config_base() -> Result<PathBuf> {
-    dirs::config_dir().ok_or_else(|| anyhow::anyhow!("could not determine user config directory"))
+    config_dir().ok_or_else(|| anyhow::anyhow!("could not determine user config directory"))
 }
 
 /// Paths used by identity persistence.

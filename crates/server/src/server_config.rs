@@ -312,7 +312,7 @@ impl AdminConfig {
     pub fn state_dir(&self) -> Option<PathBuf> {
         self.state_dir
             .clone()
-            .or_else(|| dirs::config_dir().map(|base| base.join("meshly-core").join("state")))
+            .or_else(|| meshly_core_proto::config_dir().map(|base| base.join("meshly-core").join("state")))
     }
 
     /// Resolve the local Unix socket path (`None` on platforms without one).
