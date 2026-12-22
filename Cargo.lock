@@ -1962,7 +1962,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "meshly-core-client"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-core-server"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
